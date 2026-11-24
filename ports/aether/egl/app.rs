@@ -19,6 +19,7 @@ use servo::{
 };
 use url::Url;
 
+use crate::bookmarks_page::BookmarksPage;
 use crate::egl::host_trait::HostTrait;
 use crate::history::open_places;
 use crate::prefs::ServoShellPreferences;
@@ -332,6 +333,7 @@ impl App {
             .protocol_registry(crate::protocols::protocol_registry(
                 history_page,
                 content_filter_page,
+                BookmarksPage::new(places.bookmarks_editor(), false),
             ))
             .event_loop_waker(init.event_loop_waker.clone());
         let servo = servo_builder.build();
