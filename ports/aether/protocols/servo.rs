@@ -21,6 +21,7 @@
 //! - about:content-filter
 //! - about:history-data
 //! - about:bookmarks-data
+//! - about:bookmarks-bar
 
 use std::future::Future;
 use std::pin::Pin;
@@ -34,6 +35,8 @@ use servo::protocol_handler::{
 };
 
 use crate::bookmarks_page::BookmarksPage;
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
+use crate::desktop::bookmarks_bar::BarVisibilitySetting;
 use crate::history::HistoryPage;
 use crate::prefs::EXPERIMENTAL_PREFS;
 use crate::protocols::processes::ProcessSampler;
@@ -43,14 +46,23 @@ pub struct ServoProtocolHandler {
     process_sampler: Mutex<ProcessSampler>,
     history_page: Mutex<HistoryPage>,
     bookmarks_page: BookmarksPage,
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+    bookmarks_bar: BarVisibilitySetting,
 }
 
 impl ServoProtocolHandler {
-    pub fn new(history_page: HistoryPage, bookmarks_page: BookmarksPage) -> Self {
+    pub(crate) fn new(
+        history_page: HistoryPage,
+        bookmarks_page: BookmarksPage,
+        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+        bookmarks_bar: BarVisibilitySetting,
+    ) -> Self {
         Self {
             process_sampler: Mutex::new(ProcessSampler::default()),
             history_page: Mutex::new(history_page),
             bookmarks_page,
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            bookmarks_bar,
         }
     }
 }
@@ -142,6 +154,17 @@ impl ProtocolHandler for ServoProtocolHandler {
                     return forbidden_response();
                 }
                 json_response_when_ready(request, self.bookmarks_page.handle_request(url.query()))
+            },
+
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            "bookmarks-bar" => {
+                if internal_endpoint_is_hidden(request) ||
+                    !(request_is_from_bookmarks_page(request) ||
+                        request_is_from_settings_page(request))
+                {
+                    return forbidden_response();
+                }
+                json_response(request, self.bookmarks_bar.handle_request(url.query()))
             },
 
             "process-list" => {
