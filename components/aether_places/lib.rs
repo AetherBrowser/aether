@@ -21,5 +21,6 @@ mod service;
 pub use bookmarks::{BookmarkEdit, BookmarkError, BookmarkNode, bookmarked_urls};
 pub use database::{PlacesStore, without_credentials};
 pub use service::{
-    CleanerReply, HistoryCleaner, HistoryVisit, PlacesService, SavedBookmarks, VisitsReply,
+    BookmarksEditor, BookmarksReply, CleanerReply, HistoryCleaner, HistoryVisit, PlacesReply,
+    PlacesService, SavedBookmarks, VisitsReply,
 };
