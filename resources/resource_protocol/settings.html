@@ -15,6 +15,7 @@
       #home .card,
       #search .card,
       #network .card,
+      #appearance .card,
       #about .card {
         margin-top: 16px;
       }
@@ -42,13 +43,15 @@
       #search-error,
       #home-error,
       #homepage-url-error,
-      #network-error {
+      #network-error,
+      #appearance-error {
         margin: 0;
         color: var(--error);
       }
 
       #home-error:empty,
-      #search-error:empty {
+      #search-error:empty,
+      #appearance-error:empty {
         display: none;
       }
 
@@ -240,8 +243,17 @@
         <section class="card" id="download" hidden>
           <h2>Downloads</h2>
         </section>
-        <section class="card" id="appearance" hidden>
+        <section id="appearance" hidden>
           <h2>Appearance</h2>
+          <p id="appearance-error" role="alert"></p>
+          <div class="card" id="bookmarks-bar-card" hidden>
+            <label for="bookmarks-bar">Bookmarks bar</label>
+            <select id="bookmarks-bar">
+              <option value="always">Always show</option>
+              <option value="newtab">Only show on new tab</option>
+              <option value="never">Never show</option>
+            </select>
+          </div>
         </section>
         <section id="about" hidden>
           <h2>About</h2>
@@ -447,6 +459,43 @@
 
       showLogo.addEventListener("change", () => {
         applyHome("showLogo=" + showLogo.checked);
+      });
+
+      const bookmarksBar = document.getElementById("bookmarks-bar");
+      const bookmarksBarCard = document.getElementById("bookmarks-bar-card");
+      const appearanceError = document.getElementById("appearance-error");
+      let lastAppearanceRequest = Promise.resolve();
+
+      function applyAppearance(query) {
+        lastAppearanceRequest = lastAppearanceRequest.then(() => sendAppearance(query));
+      }
+
+      // Only the desktop browser has a bookmarks bar, and answers this request.
+      async function sendAppearance(query) {
+        const url = query ? "about:bookmarks-bar?" + query : "about:bookmarks-bar";
+        try {
+          const response = await fetch(url);
+          const data = await response.json();
+          appearanceError.textContent = data.error || "";
+          if (data.visibility) {
+            bookmarksBar.value = data.visibility;
+            bookmarksBarCard.hidden = false;
+          }
+        } catch (error) {
+          if (query) {
+            appearanceError.textContent = "Could not update the bookmarks bar.";
+          }
+        }
+      }
+
+      bookmarksBar.addEventListener("change", () => {
+        applyAppearance("visibility=" + encodeURIComponent(bookmarksBar.value));
+      });
+
+      window.addEventListener("focus", () => {
+        if (location.hash === "#appearance") {
+          applyAppearance();
+        }
       });
 
       const searchPane = document.getElementById("search");
@@ -715,6 +764,9 @@
           } else {
             link.removeAttribute("aria-current");
           }
+        }
+        if (current === "appearance") {
+          applyAppearance();
         }
         if (current === "home" && !homePane.dataset.loaded) {
           homePane.dataset.loaded = "1";
