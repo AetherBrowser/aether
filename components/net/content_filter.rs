@@ -2,24 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Blocks HTTP requests that match a list of sites and URLs.
-//!
-//! The profile directory holds two files:
-//! - `blocklist.txt` — one site, URL, or network filter per line
-//! - `content_filter.json` for tracking protection settings:
-//!   - `privacy.trackingprotection.enabled`
-//!   - `urlclassifier.trackingWhitelistTable` — hosts that are never blocked
-//!   - `urlclassifier.trackingTable` — extra filter files, beside `blocklist.txt`.
-//!     Predefined lists are files under `filter-lists/`, copied in by hand.
-//!
-//! `servo:settings#network` writes those files. The resource thread reads them
-//! when a request is about to be sent, and again when either file changes.
-//!
-//! Accepted lines are hosts (`example.com`), URLs (`example.com/ads`),
-//! and the network rules used by the earlier adblock prototype (`||tracker.com^`,
-//! `@@||tracker.com/ok^`, `$script`, `$third-party`, `$domain=`). Cosmetic
-//! rules (`##`) are skipped: this filter only refuses network requests.
-
 use std::fs::{self, File};
 use std::hash::Hasher;
 use std::io::Read;
