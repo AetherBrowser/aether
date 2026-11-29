@@ -42,7 +42,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // Version 4: a tree of folders and bookmarks, ordered within each folder. The table is rebuilt
     // because a folder has no place.
     "CREATE TABLE new_bookmarks (
-        id INTEGER PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         place_id INTEGER UNIQUE REFERENCES places(id),
         parent_id INTEGER REFERENCES new_bookmarks(id) ON DELETE CASCADE,
         position INTEGER NOT NULL,
