@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::SystemTime;
 
+use log::warn;
 use rusqlite::{Connection, OptionalExtension, params};
 use url::Url;
 
@@ -124,8 +125,9 @@ impl PlacesStore {
         if matches!(
             edit,
             BookmarkEdit::Update { .. } | BookmarkEdit::Delete { .. }
-        ) {
-            self.erase_deleted_rows()?;
+        ) && let Err(error) = self.erase_deleted_rows()
+        {
+            warn!("Could not erase the deleted bookmarks: {error}");
         }
         Ok(())
     }
@@ -1065,6 +1067,23 @@ mod tests {
         assert!(!files_contain(directory.path(), "Very secret folder"));
         assert!(!files_contain(directory.path(), "Very secret title"));
         assert!(!files_contain(directory.path(), "example.com/test"));
+    }
+
+    #[test]
+    fn a_deletion_is_kept_when_another_connection_delays_its_erasure() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("places.sqlite");
+        let mut store = PlacesStore::open(&path).unwrap();
+        store.connection.busy_timeout(Duration::ZERO).unwrap();
+        let id = bookmark(&mut store, "page", 1);
+        let reader = Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM bookmarks;")
+            .unwrap();
+
+        edit(&mut store, BookmarkEdit::Delete { id });
+
+        assert!(outline(&store).is_empty());
     }
 
     #[test]
