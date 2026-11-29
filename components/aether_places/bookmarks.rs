@@ -901,6 +901,20 @@ mod tests {
     }
 
     #[test]
+    fn the_id_of_a_deleted_item_is_not_reused() {
+        let mut store = PlacesStore::open_in_memory().unwrap();
+        bookmark(&mut store, "first", 1);
+        let deleted = bookmark(&mut store, "deleted", 2);
+        edit(&mut store, BookmarkEdit::Delete { id: deleted });
+        bookmark(&mut store, "new", 3);
+
+        let message = refused(&mut store, BookmarkEdit::Delete { id: deleted });
+
+        assert_eq!(message, "This item no longer exists.");
+        assert_eq!(outline(&store), ["first", "new"]);
+    }
+
+    #[test]
     fn a_folder_needs_a_name() {
         let mut store = PlacesStore::open_in_memory().unwrap();
         let id = folder(&mut store, None, "Folder");
