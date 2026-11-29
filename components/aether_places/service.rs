@@ -56,9 +56,8 @@ struct BookmarksPublisher {
 }
 
 impl BookmarksPublisher {
-    /// Sends the saved `tree`, after handling the interface's change `revision`, if any.
-    fn publish(&mut self, tree: Vec<BookmarkNode>, revision: Option<u64>) {
-        self.revision = self.revision.max(revision.unwrap_or_default());
+    /// Sends the saved `tree`.
+    fn publish(&self, tree: Vec<BookmarkNode>) {
         let _ = self.sender.send(SavedBookmarks {
             urls: bookmarked_urls(&tree),
             tree,
@@ -203,7 +202,7 @@ impl PlacesService {
         let (cleaner_sender, cleaner_receiver) = unbounded();
         let (editor_sender, editor_receiver) = unbounded();
         let (bookmarks_sender, bookmarks) = unbounded();
-        let mut publisher = BookmarksPublisher {
+        let publisher = BookmarksPublisher {
             sender: bookmarks_sender,
             notify: Box::new(notify),
             revision: 0,
@@ -213,7 +212,7 @@ impl PlacesService {
             .spawn(move || match open_store() {
                 Ok(store) => {
                     if let Some(tree) = read_bookmarks(&store) {
-                        publisher.publish(tree, None);
+                        publisher.publish(tree);
                     }
                     run(
                         store,
@@ -370,7 +369,7 @@ fn run(
                         clean(&mut store, cleaner_request, &mut retention);
                     }
                     for editor_request in editor_receiver.try_iter() {
-                        answer_editor(&mut store, editor_request, &mut publisher);
+                        answer_editor(&mut store, editor_request, &publisher);
                     }
                     return;
                 };
@@ -389,18 +388,14 @@ fn run(
                     return;
                 };
                 write(&mut store, receiver.try_iter().collect(), &mut publisher);
-                answer_editor(&mut store, request, &mut publisher);
+                answer_editor(&mut store, request, &publisher);
             },
             recv(expiration_timer) -> _ => expire_or_warn(&mut store, retention),
         }
     }
 }
 
-fn answer_editor(
-    store: &mut PlacesStore,
-    request: EditorRequest,
-    publisher: &mut BookmarksPublisher,
-) {
+fn answer_editor(store: &mut PlacesStore, request: EditorRequest, publisher: &BookmarksPublisher) {
     let (edited, reply) = match request {
         EditorRequest::Read(reply) => (false, reply),
         EditorRequest::Edit(edit, reply) => {
@@ -416,7 +411,7 @@ fn answer_editor(
         .bookmark_tree()
         .map_err(|error| format!("Could not read the bookmarks: {error}"));
     if edited && let Ok(tree) = &result {
-        publisher.publish(tree.clone(), None);
+        publisher.publish(tree.clone());
     }
     let _ = reply.send(result);
 }
@@ -486,10 +481,13 @@ fn write(
     // The revision is the newest bookmark change of this attempt. The read includes that attempt
     // only if it succeeded, and the interface keeps the changes it sent afterwards. A visit of a
     // bookmarked page sends its icon again, which only needs a read when it changed.
+    if let Some(revision) = revision {
+        publisher.revision = publisher.revision.max(revision);
+    }
     if (icon_changed || commands.iter().any(PlacesCommand::toggles_bookmark)) &&
         let Some(tree) = read_bookmarks(store)
     {
-        publisher.publish(tree, revision);
+        publisher.publish(tree);
     }
 }
 
@@ -870,6 +868,37 @@ mod tests {
         block_on(service.bookmarks_editor().edit(new_folder("Folder"))).unwrap();
 
         assert_eq!(service.take_bookmarks().unwrap().revision, 9);
+    }
+
+    #[test]
+    fn an_edit_keeps_the_revision_of_a_change_whose_read_failed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("places.sqlite");
+        let (service, notifications) = open_notified(path.clone(), Duration::MAX);
+        next_bookmarks(&service, &notifications);
+        // A title that is not text makes the reads of the tree fail.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO bookmarks (id, position, title, date_added, guid)
+                 VALUES (42, 0, x'00', 0, 'guid')",
+            )
+            .unwrap();
+
+        service.add_bookmark(
+            Url::parse("https://servo.org/").unwrap(),
+            None,
+            UNIX_EPOCH,
+            5,
+        );
+        block_on(
+            service
+                .bookmarks_editor()
+                .edit(BookmarkEdit::Delete { id: 42 }),
+        )
+        .unwrap();
+
+        assert_eq!(next_bookmarks(&service, &notifications).revision, 5);
     }
 
     #[test]
