@@ -626,6 +626,8 @@ pub(crate) struct Document {
     media_controls: DomRefCell<HashMap<String, Dom<ShadowRoot>>>,
     /// Text nodes that currently carry find-in-page highlights, so the next search can clear them.
     find_highlight_nodes: DomRefCell<Vec<Dom<Text>>>,
+    /// Token of the newest find-in-page search. A late result with an older token does not paint.
+    find_generation: Cell<u64>,
     /// Find-in-page ranges keyed by text-node address, in UTF-32 offsets of that node's data.
     /// Kept off [`Text`] so the DOM struct stays the size `size_of` expects. Layout reads this
     /// while rebuilding a text run.
@@ -4213,6 +4215,14 @@ impl Document {
         std::ptr::from_ref(text) as usize
     }
 
+    pub(crate) fn find_generation(&self) -> u64 {
+        self.find_generation.get()
+    }
+
+    pub(crate) fn set_find_generation(&self, generation: u64) {
+        self.find_generation.set(generation);
+    }
+
     /// Store find-in-page ranges for `text`. An empty list removes the entry.
     pub(crate) fn set_find_highlights_for(
         &self,
@@ -4511,6 +4521,7 @@ impl Document {
             shadow_roots_styles_changed: Cell::new(false),
             media_controls: DomRefCell::new(HashMap::new()),
             find_highlight_nodes: DomRefCell::new(Vec::new()),
+            find_generation: Cell::new(0),
             find_highlights: AtomicRefCell::new(FxHashMap::default()),
             dirty_canvases: DomRefCell::new(Default::default()),
             has_pending_animated_image_update: Cell::new(false),
@@ -7740,6 +7751,17 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         }
         *self.find_highlight_nodes.borrow_mut() = stored.iter().cloned().collect();
         self.window().layout().set_needs_new_display_list();
+    }
+
+    /// Search the visible page text, select the 1-based match, and optionally mark every match.
+    fn AetherFind(
+        &self,
+        query: DOMString,
+        index: u32,
+        highlight_all: bool,
+        generation: u64,
+    ) -> DOMString {
+        self.find_in_page(&query.str(), index, highlight_all, generation)
     }
 
     /// <https://w3c.github.io/selection-api/#dom-document-getselection>

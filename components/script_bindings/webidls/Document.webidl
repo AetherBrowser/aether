@@ -236,6 +236,9 @@ partial interface Document {
   ShadowRoot servoGetMediaControls(DOMString id);
   // Aether find-in-page. Painted under the glyphs, the same way selection is.
   undefined aetherSetFindHighlights(sequence<Range> ranges);
+  // Search the visible page text. `index` is 1-based. Returns "active/total".
+  // `generation` drops a result that lost the race with a newer search.
+  DOMString aetherFind(DOMString query, unsigned long index, boolean highlightAll, unsigned long long generation);
 };
 
 // https://html.spec.whatwg.org/multipage/#dom-document-nameditem-filter
