@@ -75,6 +75,11 @@ impl fmt::Display for BookmarkError {
 
 const NOT_FOUND: BookmarkError = BookmarkError::Invalid("This item no longer exists.");
 
+/// The deepest a folder can be, well below the SQLite limit on the cascade that deletes a folder.
+const MAX_FOLDER_DEPTH: usize = 100;
+const TOO_DEEP: BookmarkError =
+    BookmarkError::Invalid("Folders cannot be nested more than 100 levels deep.");
+
 impl PlacesStore {
     pub fn bookmark_tree(&self) -> rusqlite::Result<Vec<BookmarkNode>> {
         let mut statement = self.connection.prepare(
@@ -234,6 +239,38 @@ fn write_order(connection: &Connection, ids: &[i64]) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// The folders from `folder` up to the root.
+fn ancestors(connection: &Connection, folder: Option<i64>) -> rusqlite::Result<Vec<i64>> {
+    let mut ancestors = Vec::new();
+    let mut ancestor = folder;
+    while let Some(id) = ancestor {
+        ancestors.push(id);
+        ancestor = connection.query_row(
+            "SELECT parent_id FROM bookmarks WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+    }
+    Ok(ancestors)
+}
+
+/// The number of folder levels from the folder `id` down to its deepest subfolder.
+fn folder_height(connection: &Connection, id: i64) -> rusqlite::Result<usize> {
+    let height: i64 = connection.query_row(
+        "WITH RECURSIVE subfolders (id, level) AS (
+             SELECT ?1, 1
+             UNION ALL
+             SELECT bookmarks.id, level + 1
+             FROM bookmarks JOIN subfolders ON bookmarks.parent_id = subfolders.id
+             WHERE bookmarks.place_id IS NULL
+         )
+         SELECT max(level) FROM subfolders",
+        [id],
+        |row| row.get(0),
+    )?;
+    Ok(height as usize)
+}
+
 fn create_folder(
     connection: &Connection,
     parent: Option<i64>,
@@ -241,6 +278,9 @@ fn create_folder(
     now: SystemTime,
 ) -> Result<(), BookmarkError> {
     check_folder(connection, parent)?;
+    if ancestors(connection, parent)?.len() >= MAX_FOLDER_DEPTH {
+        return Err(TOO_DEEP);
+    }
     let title = title.trim();
     if title.is_empty() {
         return Err(BookmarkError::Invalid("A folder needs a name."));
@@ -313,18 +353,14 @@ fn move_item(
     parent: Option<i64>,
     index: usize,
 ) -> Result<(), BookmarkError> {
-    place_of(connection, id)?;
+    let place = place_of(connection, id)?;
     check_folder(connection, parent)?;
-    let mut ancestor = parent;
-    while let Some(folder) = ancestor {
-        if folder == id {
-            return Err(BookmarkError::Invalid("A folder cannot go inside itself."));
-        }
-        ancestor = connection.query_row(
-            "SELECT parent_id FROM bookmarks WHERE id = ?1",
-            [folder],
-            |row| row.get(0),
-        )?;
+    let ancestors = ancestors(connection, parent)?;
+    if ancestors.contains(&id) {
+        return Err(BookmarkError::Invalid("A folder cannot go inside itself."));
+    }
+    if place.is_none() && ancestors.len() + folder_height(connection, id)? > MAX_FOLDER_DEPTH {
+        return Err(TOO_DEEP);
     }
     let mut siblings = child_ids(connection, parent)?;
     siblings.retain(|sibling| *sibling != id);
@@ -351,7 +387,7 @@ mod tests {
     use rusqlite::Connection;
     use url::Url;
 
-    use super::{BookmarkEdit, BookmarkNode, bookmarked_urls};
+    use super::{BookmarkEdit, BookmarkNode, MAX_FOLDER_DEPTH, bookmarked_urls};
     use crate::database::{MIGRATIONS, PlacesCommand, PlacesStore, files_contain};
 
     fn url(url: &str) -> Url {
@@ -914,6 +950,52 @@ mod tests {
 
         assert_eq!(message, "This item no longer exists.");
         assert_eq!(outline(&store), ["first", "new"]);
+    }
+
+    #[test]
+    fn folders_cannot_be_nested_too_deep() {
+        let mut store = PlacesStore::open_in_memory().unwrap();
+        let top = folder(&mut store, None, "1");
+        let mut deepest = top;
+        for depth in 2..=MAX_FOLDER_DEPTH {
+            deepest = folder(&mut store, Some(deepest), &depth.to_string());
+        }
+        let other = folder(&mut store, None, "Other");
+        let page = bookmark(&mut store, "page", 1);
+
+        let created = refused(
+            &mut store,
+            BookmarkEdit::CreateFolder {
+                parent: Some(deepest),
+                title: "Deeper".to_owned(),
+            },
+        );
+        let moved_inside = refused(
+            &mut store,
+            BookmarkEdit::Move {
+                id: other,
+                parent: Some(deepest),
+                index: 0,
+            },
+        );
+        let moved_under = refused(
+            &mut store,
+            BookmarkEdit::Move {
+                id: top,
+                parent: Some(other),
+                index: 0,
+            },
+        );
+        move_to(&mut store, page, Some(deepest), 0);
+
+        for message in [created, moved_inside, moved_under] {
+            assert_eq!(
+                message,
+                "Folders cannot be nested more than 100 levels deep."
+            );
+        }
+        edit(&mut store, BookmarkEdit::Delete { id: top });
+        assert_eq!(outline(&store), ["Other/"]);
     }
 
     #[test]
