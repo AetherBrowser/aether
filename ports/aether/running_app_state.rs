@@ -523,10 +523,11 @@ impl RunningAppState {
         self.refresh_bookmark_stars();
     }
 
-    /// Saves the icon of the page shown in `webview`, if that page is bookmarked.
+    /// Saves the icon of the page shown in `webview`, unless that page is known not to be
+    /// bookmarked.
     fn save_bookmark_icon(&self, webview: &WebView) {
-        if let Some(url) = webview.url() &&
-            self.bookmark_state(&url) == Some(true) &&
+        if let Some(url) = webview.url().filter(can_bookmark) &&
+            self.bookmark_state(&url) != Some(false) &&
             let Some(icon) = webview.favicon().and_then(|favicon| icon_png(&favicon))
         {
             self.places.set_bookmark_icon(url, icon);
