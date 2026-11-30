@@ -332,7 +332,7 @@ impl DocumentEmbedderControls {
 
             items.extend(vec![
                 ContextMenuItem::Item {
-                    label: "Open Image in New View".into(),
+                    label: "Open Image in New Tab".into(),
                     action: ContextMenuAction::OpenImageInNewView,
                     enabled: true,
                 },
