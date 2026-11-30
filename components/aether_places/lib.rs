@@ -19,4 +19,6 @@ mod history;
 mod service;
 
 pub use database::{PlacesStore, without_credentials};
-pub use service::{CleanerReply, HistoryCleaner, PlacesService, SavedBookmarks};
+pub use service::{
+    CleanerReply, HistoryCleaner, HistoryVisit, PlacesService, SavedBookmarks, VisitsReply,
+};
