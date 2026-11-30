@@ -39,6 +39,7 @@ type Reply = oneshot::Sender<Result<(), String>>;
 enum CleanerRequest {
     SetRetention(Duration, Reply),
     DeleteVisitsSince(SystemTime, Reply),
+    ListVisits(oneshot::Sender<Result<Vec<HistoryVisit>, String>>),
 }
 
 /// Sends the saved bookmarks to the owner of a [`PlacesService`], and tells it to take them.
@@ -83,10 +84,39 @@ impl HistoryCleaner {
         self.request(|reply| CleanerRequest::DeleteVisitsSince(date, reply))
     }
 
+    /// Reads every visit after the changes already sent to the service.
+    pub fn list_visits(&self) -> VisitsReply {
+        let (reply, receiver) = oneshot::channel();
+        let _ = self.0.send(CleanerRequest::ListVisits(reply));
+        VisitsReply(receiver)
+    }
+
     fn request(&self, request: impl FnOnce(Reply) -> CleanerRequest) -> CleanerReply {
         let (reply, receiver) = oneshot::channel();
         let _ = self.0.send(request(reply));
         CleanerReply(receiver)
+    }
+}
+
+/// One visit returned by [`HistoryCleaner::list_visits`].
+pub struct HistoryVisit {
+    pub url: String,
+    pub title: Option<String>,
+    /// Microseconds since the Unix epoch.
+    pub visit_date: i64,
+}
+
+/// Resolves when [`HistoryCleaner::list_visits`] has read the database.
+#[must_use]
+pub struct VisitsReply(oneshot::Receiver<Result<Vec<HistoryVisit>, String>>);
+
+impl Future for VisitsReply {
+    type Output = Result<Vec<HistoryVisit>, String>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0)
+            .poll(context)
+            .map(|result| result.unwrap_or_else(|_| Err(HISTORY_UNAVAILABLE.to_owned())))
     }
 }
 
@@ -288,18 +318,42 @@ fn run(
 }
 
 fn clean(store: &mut PlacesStore, request: CleanerRequest, retention: &mut Duration) {
-    let (result, reply) = match request {
-        CleanerRequest::SetRetention(new_retention, reply) => {
-            *retention = new_retention;
-            (expire(store, *retention), reply)
+    match request {
+        CleanerRequest::ListVisits(reply) => {
+            let result = store.list_visits().map_err(|error| {
+                warn!("Could not read the history: {error}");
+                format!("Could not read the history: {error}")
+            });
+            let result = result.map(|visits| {
+                visits
+                    .into_iter()
+                    .map(|visit| HistoryVisit {
+                        url: visit.url,
+                        title: visit.title,
+                        visit_date: visit.visit_date,
+                    })
+                    .collect()
+            });
+            let _ = reply.send(result);
         },
-        CleanerRequest::DeleteVisitsSince(date, reply) => (store.delete_visits_since(date), reply),
-    };
-    let result = result.map_err(|error| {
-        warn!("Could not delete the history: {error}");
-        format!("Could not delete the history: {error}")
-    });
-    let _ = reply.send(result);
+        request => {
+            let (result, reply) = match request {
+                CleanerRequest::SetRetention(new_retention, reply) => {
+                    *retention = new_retention;
+                    (expire(store, *retention), reply)
+                },
+                CleanerRequest::DeleteVisitsSince(date, reply) => {
+                    (store.delete_visits_since(date), reply)
+                },
+                CleanerRequest::ListVisits(_) => unreachable!(),
+            };
+            let result = result.map_err(|error| {
+                warn!("Could not delete the history: {error}");
+                format!("Could not delete the history: {error}")
+            });
+            let _ = reply.send(result);
+        },
+    }
 }
 
 fn write(store: &mut PlacesStore, requests: Vec<PlacesRequest>, publisher: &BookmarksPublisher) {

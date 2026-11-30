@@ -9,7 +9,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aether_places::{CleanerReply, HistoryCleaner, PlacesService};
+use aether_places::{CleanerReply, HistoryCleaner, HistoryVisit, PlacesService};
 use log::warn;
 use serde_json::Value;
 use servo::{EventLoopWaker, NavigationType, Opts};
@@ -151,11 +151,16 @@ impl HistoryPage {
             }
         }
         let retention_days = self.retention_days;
+        let visits = self.cleaner.list_visits();
         async move {
             for deletion in deletions {
                 error = error.or(deletion.await.err());
             }
             let mut response = serde_json::json!({ "retentionDays": retention_days });
+            match visits.await {
+                Ok(visits) => response["visits"] = visits_json(&visits),
+                Err(read_error) => error = error.or(Some(read_error)),
+            }
             if let Some(error) = error {
                 response["error"] = Value::String(error);
             }
@@ -180,6 +185,21 @@ impl HistoryPage {
         };
         Ok(self.cleaner.delete_visits_since(start))
     }
+}
+
+fn visits_json(visits: &[HistoryVisit]) -> Value {
+    Value::Array(
+        visits
+            .iter()
+            .map(|visit| {
+                serde_json::json!({
+                    "url": visit.url,
+                    "title": visit.title,
+                    "visitDate": visit.visit_date,
+                })
+            })
+            .collect(),
+    )
 }
 
 fn retention_period(days: u32) -> Duration {
@@ -446,9 +466,12 @@ mod tests {
 
         assert_eq!(
             response(&mut page, Some("retentionDays=7")),
-            json!({ "retentionDays": 7 })
+            json!({ "retentionDays": 7, "visits": [] })
         );
-        assert_eq!(response(&mut page, None), json!({ "retentionDays": 7 }));
+        assert_eq!(
+            response(&mut page, None),
+            json!({ "retentionDays": 7, "visits": [] })
+        );
         assert_eq!(load_retention_days(directory.path()), 7);
     }
 
@@ -500,7 +523,29 @@ mod tests {
         assert!(response(&mut page, Some("delete=hour"))["error"].is_string());
         assert_eq!(
             response(&mut page, Some("delete=60")),
-            json!({ "retentionDays": 90 })
+            json!({ "retentionDays": 90, "visits": [] })
+        );
+    }
+
+    #[test]
+    fn the_history_page_lists_stored_visits_newest_first() {
+        let places = PlacesService::open_in_memory(Duration::MAX, || {});
+        let earlier = Url::parse("https://example.com/earlier").unwrap();
+        let later = Url::parse("https://example.com/later").unwrap();
+        places.record_visit(earlier, date(10), Some("Earlier".to_owned()));
+        places.record_visit(later, date(20), None);
+        let mut page = HistoryPage {
+            config_dir: None,
+            retention_days: 90,
+            cleaner: places.cleaner(),
+        };
+
+        assert_eq!(
+            response(&mut page, None)["visits"],
+            json!([
+                { "url": "https://example.com/later", "title": null, "visitDate": 20_000_000 },
+                { "url": "https://example.com/earlier", "title": "Earlier", "visitDate": 10_000_000 }
+            ])
         );
     }
 
