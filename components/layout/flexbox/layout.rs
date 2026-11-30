@@ -35,7 +35,7 @@ use crate::dom::WeakLayoutBox;
 use crate::formatting_contexts::Baselines;
 use crate::fragment_tree::{
     BoxFragment, CollapsedBlockMargins, Fragment, FragmentAndLogicalRect, FragmentChildren,
-    FragmentFlags, SpecificLayoutInfo,
+    FragmentFlags, PhysicalBoxSides, SpecificLayoutInfo,
 };
 use crate::geom::{AuOrAuto, LogicalRect, LogicalSides, LogicalVec2};
 use crate::layout_box_base::IndependentFormattingContextLayoutResult;
@@ -45,7 +45,7 @@ use crate::positioned::{
 };
 use crate::sizing::{
     ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, IntrinsicSizingMode,
-    LazySize, Size, SizeConstraint, Sizes,
+    LazySize, Size, SizeConstraint, Sizes, compute_ratio_dependent_block_size,
 };
 use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle};
 
@@ -182,7 +182,7 @@ impl FlexLineItem<'_> {
         flex_context: &mut FlexContext,
         all_baselines: &mut Baselines,
         main_position_cursor: &mut Au,
-    ) -> (Arc<BoxFragment>, LogicalRect<Au>, PositioningContext) {
+    ) -> (FragmentAndLogicalRect, PositioningContext) {
         // https://drafts.csswg.org/css-flexbox/#algo-main-align
         // “Align the items along the main-axis”
         *main_position_cursor +=
@@ -270,20 +270,19 @@ impl FlexLineItem<'_> {
         let container_writing_mode = containing_block.style.writing_mode;
         let style = self.item.box_.style();
 
+        let physical_content_rect =
+            content_rect.as_physical_deprecated(flex_context.containing_block);
         let mut fragment = BoxFragment::new(
             fragment_info,
             style.clone(),
             self.layout_result.fragments,
-            Default::default(),
-            flex_context
-                .sides_to_flow_relative(self.item.padding)
-                .to_physical(container_writing_mode),
-            flex_context
-                .sides_to_flow_relative(self.item.border)
-                .to_physical(container_writing_mode),
-            flex_context
-                .sides_to_flow_relative(item_margin)
-                .to_physical(container_writing_mode),
+            physical_content_rect,
+            PhysicalBoxSides::from_logical(
+                flex_context.sides_to_flow_relative(self.item.padding),
+                flex_context.sides_to_flow_relative(self.item.border),
+                flex_context.sides_to_flow_relative(item_margin),
+                container_writing_mode,
+            ),
             self.layout_result.specific_layout_info,
         );
 
@@ -291,11 +290,6 @@ impl FlexLineItem<'_> {
         // descendants, then lay out any relevant absolutely-positioned children. This
         // will remove those children from `self.positioning_context`.
         if style.establishes_containing_block_for_absolute_descendants(flags) {
-            // `layout_collected_children()` assumes that the physical content rect
-            // has already been resolved.
-            fragment
-                .base
-                .set_rect(content_rect.as_physical_deprecated(flex_context.containing_block));
             self.layout_result
                 .positioning_context
                 .layout_collected_children(flex_context.layout_context, &mut fragment);
@@ -305,15 +299,14 @@ impl FlexLineItem<'_> {
             content_rect.start_corner += relative_adjustement(style, containing_block);
         }
 
-        let fragment = Arc::new(fragment);
+        let fragment = Fragment::Box(Arc::new(fragment));
         self.item
             .box_
             .independent_formatting_context
             .base
-            .set_fragment(Fragment::Box(fragment.clone()));
+            .set_fragment(fragment.clone());
         (
-            fragment,
-            content_rect,
+            FragmentAndLogicalRect::new(fragment, content_rect),
             self.layout_result.positioning_context,
         )
     }
@@ -324,9 +317,9 @@ impl FlexLineItem<'_> {
 struct FinalFlexLineLayout {
     /// The final cross size of this flex line.
     cross_size: Au,
-    /// The [`BoxFragment`]s and [`PositioningContext`]s of all flex items,
+    /// The [`FragmentAndLogicalRect`]s and [`PositioningContext`]s of all flex items,
     /// one per flex item in "order-modified document order."
-    item_fragments: Vec<(Arc<BoxFragment>, LogicalRect<Au>, PositioningContext)>,
+    item_fragments: Vec<(FragmentAndLogicalRect, PositioningContext)>,
     /// The 'shared alignment baseline' of this flex line. This is the baseline used for
     /// baseline-aligned items if there are any, otherwise `None`.
     shared_alignment_baseline: Option<Au>,
@@ -901,8 +894,8 @@ impl FlexContainer {
                     all_baselines.last = line_all_baselines.last;
                 }
 
-                for (_, content_rect, _) in &mut final_line_layout.item_fragments {
-                    content_rect.start_corner += flow_relative_line_position;
+                for (fragment_and_rect, _) in &mut final_line_layout.item_fragments {
+                    fragment_and_rect.logical_rect.start_corner += flow_relative_line_position;
                 }
                 final_line_layout.item_fragments
             },
@@ -925,15 +918,15 @@ impl FlexContainer {
                 FlexContent::FlexItemPlaceholder => {
                     // The `flex_item_fragments` iterator yields one fragment
                     // per flex item, in the original order.
-                    let (fragment, content_rect, mut child_positioning_context) =
+                    let (fragment_and_rect, mut child_positioning_context) =
                         flex_item_fragments.next().unwrap();
                     child_positioning_context.adjust_static_position_of_hoisted_fragments(
-                        &content_rect,
+                        &fragment_and_rect.logical_rect,
                         self.style.writing_mode,
                         PositioningContextLength::zero(),
                     );
                     positioning_context.append(child_positioning_context);
-                    FragmentAndLogicalRect::new(Fragment::Box(fragment), content_rect)
+                    fragment_and_rect
                 },
             })
             .collect::<Vec<_>>();
@@ -1583,9 +1576,19 @@ impl InitialFlexLineLayout<'_> {
                     .item
                     .inline_content_sizes(flex_context, item.used_main_size),
             };
-            let used_cross_size =
-                item.item
-                    .used_cross_size(cross_axis, final_line_cross_size, get_content_size);
+            let ratio_dependent_block_size = match cross_axis {
+                LogicalAxis::Block => compute_ratio_dependent_block_size(
+                    item.item.preferred_aspect_ratio,
+                    item.used_main_size,
+                ),
+                LogicalAxis::Inline => None,
+            };
+            let used_cross_size = item.item.used_cross_size(
+                cross_axis,
+                final_line_cross_size,
+                get_content_size,
+                ratio_dependent_block_size,
+            );
             item_used_cross_sizes.push(used_cross_size);
 
             // “If the flex item has `align-self: stretch`, redo layout for its contents,
@@ -1830,6 +1833,22 @@ impl FlexItem<'_> {
                             block_stretch_size,
                             || block_content_size,
                             is_table,
+                            || None, /* ratio_dependent_block_size */
+                        ))
+                    } else if let Some(ratio_dependent_block_size) =
+                        compute_ratio_dependent_block_size(
+                            self.preferred_aspect_ratio,
+                            used_main_size,
+                        )
+                    {
+                        SizeConstraint::Definite(self.content_cross_sizes.resolve(
+                            LogicalAxis::Block,
+                            Size::FitContent,
+                            Au::zero,
+                            block_stretch_size,
+                            ContentSizes::default,
+                            is_table,
+                            || Some(ratio_dependent_block_size),
                         ))
                     } else {
                         self.content_cross_sizes.resolve_extrinsic(
@@ -1852,6 +1871,7 @@ impl FlexItem<'_> {
                     stretch_size,
                     || self.inline_content_sizes(flex_context, used_main_size),
                     is_table,
+                    || None, /* ratio_dependent_block_size */
                 )
             });
             // The main size of a flex item is considered to be definite if its flex basis is definite
@@ -1896,6 +1916,7 @@ impl FlexItem<'_> {
                 Au::zero,
                 stretch_size,
                 is_table,
+                compute_ratio_dependent_block_size(self.preferred_aspect_ratio, inline_size),
             )
         };
 
@@ -2185,6 +2206,7 @@ impl FlexItem<'_> {
         cross_axis: LogicalAxis,
         line_cross_size: Au,
         get_content_size: impl FnOnce() -> ContentSizes,
+        ratio_dependent_block_size: Option<Au>,
     ) -> Au {
         self.content_cross_sizes.resolve(
             cross_axis,
@@ -2198,6 +2220,7 @@ impl FlexItem<'_> {
             // see https://github.com/w3c/csswg-drafts/issues/11408.
             self.box_.independent_formatting_context.is_table() &&
                 cross_axis == LogicalAxis::Inline,
+            || ratio_dependent_block_size,
         )
     }
 
@@ -2214,17 +2237,24 @@ impl FlexItem<'_> {
                 LogicalAxis::Inline,
                 line_cross_size,
                 || self.inline_content_sizes(flex_context, used_main_size),
+                None, /* ratio_dependent_block_size */
             )),
             // The content size in the block axis is only known after laying out the item.
             // This is the same resolution as after the layout, so unlike an extrinsic
             // resolution, it's exact when intrinsic minimum or maximum sizes are involved.
             FlexAxis::Row => {
+                let ratio_dependent_block_size =
+                    compute_ratio_dependent_block_size(self.preferred_aspect_ratio, used_main_size);
                 let mut needs_content_size = false;
-                let used_cross_size =
-                    self.used_cross_size(LogicalAxis::Block, line_cross_size, || {
+                let used_cross_size = self.used_cross_size(
+                    LogicalAxis::Block,
+                    line_cross_size,
+                    || {
                         needs_content_size = true;
                         ContentSizes::default()
-                    });
+                    },
+                    ratio_dependent_block_size,
+                );
                 (!needs_content_size).then_some(used_cross_size)
             },
         }
@@ -2699,42 +2729,59 @@ impl FlexItemBox {
         automatic_inline_size: Size<Au>,
         intrinsic_sizing_mode: IntrinsicSizingMode,
     ) -> Au {
-        let content_block_size = || {
-            let mut positioning_context = PositioningContext::default();
+        let mut positioning_context = PositioningContext::default();
 
-            // We are computing the intrinsic block size, so the tentative block size that we use
-            // as an input to the intrinsic inline sizes needs to ignore the values of the sizing
-            // properties in the block axis.
-            let tentative_block_size = SizeConstraint::default();
+        let inline_stretch_size = flex_context
+            .containing_block
+            .inline_stretch_size(pbm_auto_is_zero.cross);
 
-            // TODO: This is wrong if the item writing mode is different from the flex
-            // container's writing mode.
-            let inline_size = {
-                let stretch_size = flex_context
+        // We are computing the intrinsic block size, so the tentative block size that we use
+        // as an input to the intrinsic inline sizes needs to ignore the values of the sizing
+        // properties in the block axis.
+        let tentative_block_size = self
+            .independent_formatting_context
+            .tentative_block_content_size(preferred_aspect_ratio, inline_stretch_size)
+            .map(|tentative_block_content_size| {
+                let block_stretch_size = flex_context
                     .containing_block
-                    .inline_stretch_size(pbm_auto_is_zero.cross);
-                let get_content_size = || {
-                    self.inline_content_sizes(
-                        flex_context,
-                        tentative_block_size,
-                        preferred_aspect_ratio,
-                    )
-                };
-                content_box_sizes.inline.resolve(
-                    LogicalAxis::Inline,
-                    automatic_inline_size,
-                    Au::zero,
-                    stretch_size,
-                    get_content_size,
-                    false,
+                    .block_stretch_size(pbm_auto_is_zero.main);
+                SizeConstraint::Definite(Size::Initial.resolve_for_preferred(
+                    Size::FitContent,
+                    block_stretch_size,
+                    &LazyCell::new(|| tentative_block_content_size),
+                ))
+            })
+            .unwrap_or_default();
+
+        // TODO: This is wrong if the item writing mode is different from the flex
+        // container's writing mode.
+        let inline_size = LazyCell::new(|| {
+            let get_content_size = || {
+                self.inline_content_sizes(
+                    flex_context,
+                    tentative_block_size,
+                    preferred_aspect_ratio,
                 )
             };
+            content_box_sizes.inline.resolve(
+                LogicalAxis::Inline,
+                automatic_inline_size,
+                Au::zero,
+                inline_stretch_size,
+                get_content_size,
+                false,
+                || None, /* ratio_dependent_block_size */
+            )
+        });
 
+        let get_ratio_dependent_block_size =
+            || compute_ratio_dependent_block_size(preferred_aspect_ratio, *inline_size);
+        let mut content_block_size = || {
             self.independent_formatting_context
                 .content_block_size_under_default_constraint(
                     flex_context.layout_context,
                     &mut positioning_context,
-                    inline_size,
+                    *inline_size,
                     flex_context.containing_block,
                     preferred_aspect_ratio,
                     &LazySize::intrinsic(),
@@ -2758,10 +2805,13 @@ impl FlexItemBox {
                     // so the content block size doesn't take sizing properties into account.
                     // Therefore, pretending that it's never a table tends to provide a better result.
                     false, /* is_table */
+                    get_ratio_dependent_block_size,
                 );
                 inner_block_size + pbm_auto_is_zero.main
             },
-            IntrinsicSizingMode::Size => content_block_size(),
+            IntrinsicSizingMode::Size => {
+                get_ratio_dependent_block_size().unwrap_or_else(content_block_size)
+            },
         }
     }
 

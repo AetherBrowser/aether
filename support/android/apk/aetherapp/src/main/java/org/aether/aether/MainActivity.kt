@@ -66,9 +66,6 @@ import org.servo.servoview.Servo
 import org.servo.servoview.ServoNavigator
 
 class MainActivity : ComponentActivity(), Servo.Client {
-    private val urlTextFieldState = TextFieldState()
-    private var currentUrl: String? = null
-    private var currentTitle: String? = null
     private var alertMessage by mutableStateOf<String?>(null)
 
     private class Settings(preferences: SharedPreferences) {
@@ -78,6 +75,7 @@ class MainActivity : ComponentActivity(), Servo.Client {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val urlTextFieldState = TextFieldState()
         val sharedPreferences = PreferenceManager.getDefaultSharedPreferences(applicationContext)
         val settings = Settings(sharedPreferences)
         val navigator = ServoNavigator()
@@ -192,6 +190,8 @@ class MainActivity : ComponentActivity(), Servo.Client {
                     }
                 },
             ) { innerPadding ->
+                var title by remember { mutableStateOf<String?>(null) }
+                var url by remember { mutableStateOf<String?>(null) }
                 Servo(
                     experimentalModeEnabled = experimentalModeEnabled,
                     args = intent.getStringExtra("servoargs"),
@@ -199,15 +199,18 @@ class MainActivity : ComponentActivity(), Servo.Client {
                         if (Intent.ACTION_VIEW == intent.action) intent.data.toString() else null,
                     logStr = intent.getStringExtra("servolog"),
                     onLoadingStateChange = { loadingState = it },
+                    onTitleChange = { title = it },
+                    onUrlChange = {
+                        urlTextFieldState.edit { replace(0, length, locationText(it)) }
+                        url = it
+                    },
                     client = this,
                     navigator = navigator,
                     modifier = Modifier.padding(innerPadding).focusRequester(servoFocusRequester),
                 )
                 val historyManager = remember { HistoryManager(this) }
                 if (loadingState == LoadingState.Finished) {
-                    currentUrl?.let { currentUrl ->
-                        historyManager.addEntry(currentUrl, currentTitle)
-                    }
+                    url?.let { url -> historyManager.addEntry(url, title) }
                 }
                 BackHandler(enabled = menuExpanded || navigator.canGoBack) {
                     when {
@@ -269,15 +272,6 @@ class MainActivity : ComponentActivity(), Servo.Client {
 
     override fun onAlert(message: String) {
         alertMessage = message
-    }
-
-    override fun onTitleChanged(title: String) {
-        currentTitle = title
-    }
-
-    override fun onUrlChanged(url: String) {
-        currentUrl = url
-        urlTextFieldState.edit { replace(0, length, locationText(url)) }
     }
 
     /** Location-bar text: empty on the new tab and blank pages, as on desktop. */
