@@ -468,14 +468,16 @@
         }
       }
 
-      function renderNetwork(data, replaceList, replaceEnabled) {
+      function renderNetwork(data, replaceBlocklist, replaceLists, replaceEnabled) {
         if (replaceEnabled) {
           filterEnabled.indeterminate = false;
           filterEnabled.checked = !!data.enabled;
         }
-        if (replaceList) {
+        if (replaceBlocklist) {
           savedBlocklist = data.blocklist || "";
           blocklist.value = savedBlocklist;
+        }
+        if (replaceLists) {
           filterLists.replaceChildren();
           for (const list of data.lists || []) {
             const label = document.createElement("label");
@@ -507,7 +509,7 @@
             return;
           }
           networkError.textContent = "";
-          renderNetwork(data, true, checkboxGeneration === 0);
+          renderNetwork(data, true, true, checkboxGeneration === 0);
           networkReady = true;
           setNetworkEditable(true);
         } catch (error) {
@@ -527,7 +529,7 @@
             }
             return;
           }
-          renderNetwork(data, false, true);
+          renderNetwork(data, false, false, true);
         } catch (error) {
           if (generation === checkboxGeneration) {
             filterEnabled.indeterminate = true;
@@ -573,7 +575,8 @@
           const checkboxMoved = generation !== checkboxGeneration;
           renderNetwork(
             data,
-            (includeList && !editedSince) || (includeLists && !listsMoved),
+            includeList && !editedSince,
+            includeLists && !listsMoved,
             !checkboxMoved && filterEnabled.checked === enabledAtStart,
           );
           if (includeList && !editedSince) {

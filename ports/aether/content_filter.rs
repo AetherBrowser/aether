@@ -132,7 +132,12 @@ fn save_settings(
     blocklist: &str,
     lists: Option<&[String]>,
 ) -> Result<(), String> {
-    fs::create_dir_all(filter_lists_dir()).map_err(|error| error.to_string())?;
+    fs::create_dir_all(config_dir).map_err(|error| error.to_string())?;
+    // The cache only holds the copied list files. A missing or unwritable
+    // cache must not reject a profile save.
+    if lists.is_some() {
+        let _ = fs::create_dir_all(filter_lists_dir());
+    }
     let current = fs::read_to_string(config_dir.join(CONFIG_FILE))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -214,10 +219,20 @@ fn merge_lists(stored: &[String], selected: &[String]) -> Vec<String> {
 }
 
 fn filter_lists_dir() -> PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("aether")
-        .join("safebrowsing")
+    cache_root().join("aether").join("safebrowsing")
+}
+
+/// `dirs` is not linked on Android and OHOS.
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
+fn cache_root() -> PathBuf {
+    dirs::cache_dir().unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+fn cache_root() -> PathBuf {
+    std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/data/local/tmp"))
 }
 
 fn is_predefined(path: &str) -> bool {
@@ -271,7 +286,25 @@ fn json_settings(config_dir: &Path, enabled: bool, blocklist: &str, error: Optio
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    /// Both tests write the process-wide installed profile.
+    static PROFILE: Mutex<()> = Mutex::new(());
+
+    fn with_installed_profile<T>(dir: Option<PathBuf>, body: impl FnOnce() -> T) -> T {
+        let _guard = PROFILE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        install_content_filter(dir);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                install_content_filter(None);
+            }
+        }
+        let _reset = Reset;
+        body()
+    }
 
     fn temp_dir() -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -326,21 +359,23 @@ mod tests {
     #[test]
     fn a_request_updates_the_installed_profile() {
         let dir = temp_dir();
-        install_content_filter(Some(dir.clone()));
-        let body = handle_content_filter_request(Some("enabled=false&blocklist=blocked.example"));
-        let value: Value = serde_json::from_str(&body).unwrap();
+        let value: Value = serde_json::from_str(&with_installed_profile(Some(dir.clone()), || {
+            handle_content_filter_request(Some("enabled=false&blocklist=blocked.example"))
+        }))
+        .unwrap();
         assert_eq!(value["enabled"], false);
         assert_eq!(value["blocklist"], "blocked.example\n");
         assert!(value.get("error").is_none());
 
-        let again: Value = serde_json::from_str(&handle_content_filter_request(None)).unwrap();
+        let again: Value = serde_json::from_str(&with_installed_profile(Some(dir.clone()), || {
+            handle_content_filter_request(None)
+        }))
+        .unwrap();
         assert_eq!(again["enabled"], false);
         assert_eq!(again["blocklist"], "blocked.example\n");
         let _ = fs::remove_dir_all(&dir);
-        install_content_filter(None);
     }
 
-    #[test]
     #[test]
     fn checking_a_predefined_list_points_at_the_cache_folder() {
         let dir = temp_dir();
@@ -374,12 +409,9 @@ mod tests {
             2
         );
 
-        let body: Value = serde_json::from_str(&{
-            install_content_filter(Some(dir.clone()));
-            let body = handle_content_filter_request(None);
-            install_content_filter(None);
-            body
-        })
+        let body: Value = serde_json::from_str(&with_installed_profile(Some(dir.clone()), || {
+            handle_content_filter_request(None)
+        }))
         .unwrap();
         assert_eq!(body["lists"][0]["id"], "easylist.txt");
         assert_eq!(body["lists"][0]["enabled"], true);
