@@ -276,6 +276,7 @@ fn json_settings(config_dir: &Path, enabled: bool, blocklist: &str, error: Optio
     let mut value = json!({
         "enabled": enabled,
         "blocklist": blocklist,
+        "directory": filter_lists_dir(),
         "lists": list_entries(config_dir),
     });
     if let Some(error) = error {
@@ -294,7 +295,9 @@ mod tests {
     static PROFILE: Mutex<()> = Mutex::new(());
 
     fn with_installed_profile<T>(dir: Option<PathBuf>, body: impl FnOnce() -> T) -> T {
-        let _guard = PROFILE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = PROFILE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         install_content_filter(dir);
         struct Reset;
         impl Drop for Reset {

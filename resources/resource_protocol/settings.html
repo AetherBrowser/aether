@@ -226,7 +226,7 @@
             <button type="button" class="primary" id="save-blocklist" disabled>Save</button>
             <h3>Filter lists</h3>
             <p class="hint">
-              Copy the list files into <code>~/.cache/aether/safebrowsing/</code>.
+              Copy the list files into <code id="filter-list-dir">~/.cache/aether/safebrowsing/</code>.
               A checked list is applied when that file is there.
             </p>
             <div id="filter-lists"></div>
@@ -469,6 +469,9 @@
       }
 
       function renderNetwork(data, replaceBlocklist, replaceLists, replaceEnabled) {
+        if (data.directory) {
+          document.getElementById("filter-list-dir").textContent = data.directory + "/";
+        }
         if (replaceEnabled) {
           filterEnabled.indeterminate = false;
           filterEnabled.checked = !!data.enabled;
@@ -544,7 +547,9 @@
           .join(",");
       }
 
-      async function saveNetwork(includeList, includeLists) {
+      let networkSaveQueue = Promise.resolve();
+
+      function saveNetwork(includeList, includeLists) {
         if (!networkReady) {
           return;
         }
@@ -559,6 +564,14 @@
         if (includeLists) {
           query += "&lists=" + encodeURIComponent(listsAtStart);
         }
+        // Each change is its own request. Running them in order keeps the last
+        // click as the stored selection when two boxes change close together.
+        networkSaveQueue = networkSaveQueue
+          .then(() => sendNetworkSave(query, includeList, includeLists, listAtStart, listsAtStart, generation, enabledAtStart))
+          .catch(function () {});
+      }
+
+      async function sendNetworkSave(query, includeList, includeLists, listAtStart, listsAtStart, generation, enabledAtStart) {
         try {
           const response = await fetch("about:content-filter?" + query);
           const data = await response.json();
