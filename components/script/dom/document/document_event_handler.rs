@@ -3240,6 +3240,21 @@ impl DocumentEventHandler {
     ///
     /// TODO: This should be sending a referrer and not setting `noopener`.
     pub(crate) fn open_url_in_new_webview(&self, cx: &mut JSContext, url: ServoUrl) {
+        self.open_url_in_new_webview_with_placement(cx, url, false);
+    }
+
+    /// Open the URL in a new top-level window, using the same auxiliary WebView path as
+    /// [`Self::open_url_in_new_webview`].
+    pub(crate) fn open_url_in_new_window(&self, cx: &mut JSContext, url: ServoUrl) {
+        self.open_url_in_new_webview_with_placement(cx, url, true);
+    }
+
+    fn open_url_in_new_webview_with_placement(
+        &self,
+        cx: &mut JSContext,
+        url: ServoUrl,
+        in_new_window: bool,
+    ) {
         let Some(browsing_context) = self.window.document_unrooted(cx.no_gc()).browsing_context()
         else {
             return;
@@ -3248,6 +3263,7 @@ impl DocumentEventHandler {
             cx,
             &DOMString::from_static("_blank"),
             true, /* noopener */
+            in_new_window,
         );
         let Some(browsing_context) = browsing_context else {
             return;

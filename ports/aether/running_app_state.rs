@@ -235,6 +235,11 @@ pub(crate) struct RunningAppState {
     /// servoshell specific preferences created during startup of the application.
     pub(crate) servoshell_preferences: ServoShellPreferences,
 
+    /// Window factory for the duration of [`Self::spin_event_loop`]. Auxiliary WebViews that
+    /// must open in a new window are created on this thread while script is blocked, so the
+    /// factory has to be available inside [`Self::request_create_new`].
+    platform_window_factory: Cell<Option<*const dyn Fn(Url) -> Rc<dyn PlatformWindow>>>,
+
     /// A handle to the Servo instance.
     pub(crate) servo: Servo,
 
@@ -320,6 +325,7 @@ impl RunningAppState {
             pending_webdriver_events: Default::default(),
             webdriver_receiver,
             servoshell_preferences,
+            platform_window_factory: Cell::new(None),
             servo,
             achieved_stable_image: Default::default(),
             exit_scheduled: Default::default(),
@@ -583,6 +589,19 @@ impl RunningAppState {
     ///
     /// Returns true if the event loop should continue spinning and false if it should exit.
     pub(crate) fn spin_event_loop(
+        self: &Rc<Self>,
+        create_platform_window: Option<&dyn Fn(Url) -> Rc<dyn PlatformWindow>>,
+    ) -> bool {
+        let previous_factory = self.platform_window_factory.replace(
+            create_platform_window
+                .map(|factory| factory as *const dyn Fn(Url) -> Rc<dyn PlatformWindow>),
+        );
+        let keep_running = self.spin_event_loop_with_factory(create_platform_window);
+        self.platform_window_factory.set(previous_factory);
+        keep_running
+    }
+
+    fn spin_event_loop_with_factory(
         self: &Rc<Self>,
         create_platform_window: Option<&dyn Fn(Url) -> Rc<dyn PlatformWindow>>,
     ) -> bool {
@@ -923,6 +942,26 @@ impl WebViewDelegate for RunningAppState {
             window.queue_user_interface_command(UserInterfaceCommand::NewWindow(
                 TopLevelWebViewCreationRequest::WithCreateRequest(request),
             ));
+            return;
+        }
+
+        if request.in_new_window &&
+            let Some(factory) = self.platform_window_factory.get()
+        {
+            // The factory is installed by `spin_event_loop` on this thread and lives until
+            // that call returns. `request_create_new` runs during that call.
+            // SAFETY: `factory` was stored by `spin_event_loop` on this thread and points at
+            // the `create_platform_window` argument, which outlives this call.
+            let platform_window = unsafe { (*factory)(crate::window::new_window_url()) };
+            let shell_window = Rc::new(ServoShellWindow::new(platform_window.clone()));
+            let webview = request
+                .builder(platform_window.rendering_context())
+                .hidpi_scale_factor(platform_window.hidpi_scale_factor())
+                .delegate(parent_webview.delegate())
+                .build();
+            shell_window.add_webview(webview.clone());
+            shell_window.activate_webview(webview.id());
+            self.windows.borrow_mut().push(shell_window);
             return;
         }
 

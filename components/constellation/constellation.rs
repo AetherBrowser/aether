@@ -3828,6 +3828,7 @@ where
             load_data,
             opener_webview_id,
             opener_pipeline_id,
+            in_new_window,
             response_sender,
         } = load_info;
 
@@ -3847,6 +3848,7 @@ where
         self.constellation_to_embedder_proxy
             .send(ConstellationToEmbedderMsg::AllowOpeningWebView(
                 opener_webview_id,
+                in_new_window,
                 webview_id_sender,
             ));
         let NewWebViewDetails {

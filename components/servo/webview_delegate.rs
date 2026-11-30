@@ -915,6 +915,8 @@ impl PromptDialog {
 pub struct CreateNewWebViewRequest {
     pub(crate) servo: Servo,
     pub(crate) responder: AutomaticResponder<Option<NewWebViewDetails>>,
+    /// When true, the new [`WebView`] should be shown in its own top-level window.
+    pub in_new_window: bool,
 }
 
 impl CreateNewWebViewRequest {
