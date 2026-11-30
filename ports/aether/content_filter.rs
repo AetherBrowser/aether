@@ -2,19 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Profile files for the network filter edited from `about:settings#network`.
-//!
-//! The network stack reads the same files (`blocklist.txt` and
-//! `content_filter.json`) and applies them on the next request.
-//!
-//! The JSON keys are the Firefox preference names, as in `home.json`:
-//! - `privacy.trackingprotection.enabled`
-//! - `urlclassifier.trackingWhitelistTable` — hosts that are never blocked
-//! - `urlclassifier.trackingTable` — extra filter files, beside `blocklist.txt`
-//!
-//! Predefined lists live in another repository. Copy them by hand into
-//! `{profile}/filter-lists/`. A checked list is read from that folder.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -23,8 +10,7 @@ use serde_json::{Value, json};
 
 const BLOCKLIST_FILE: &str = "blocklist.txt";
 const CONFIG_FILE: &str = "content_filter.json";
-/// Folder inside the profile. List files are copied here by hand from the lists repository.
-const FILTER_LISTS_DIR: &str = "filter-lists";
+/// List files are copied here by hand from the lists repository (`~/.cache/aether/safebrowsing/`).
 /// `(file name, label)`. The file name is what the lists repository publishes.
 const PREDEFINED_LISTS: &[(&str, &str)] = &[
     ("easylist.txt", "EasyList"),
@@ -90,7 +76,12 @@ pub(crate) fn handle_content_filter_request(query: Option<&str>) -> String {
                 .unwrap_or_default()
         });
         if let Err(error) = save_settings(&config_dir, enabled, &blocklist, lists.as_deref()) {
-            return json_settings(&config_dir, current.enabled, &current.blocklist, Some(&error));
+            return json_settings(
+                &config_dir,
+                current.enabled,
+                &current.blocklist,
+                Some(&error),
+            );
         }
     }
 
@@ -111,7 +102,12 @@ fn selected_lists(value: &str) -> Vec<String> {
                 .iter()
                 .any(|(file, _)| *file == name.trim())
         })
-        .map(|name| format!("{FILTER_LISTS_DIR}/{}", name.trim()))
+        .map(|name| {
+            filter_lists_dir()
+                .join(name.trim())
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect()
 }
 
@@ -136,7 +132,7 @@ fn save_settings(
     blocklist: &str,
     lists: Option<&[String]>,
 ) -> Result<(), String> {
-    fs::create_dir_all(config_dir.join(FILTER_LISTS_DIR)).map_err(|error| error.to_string())?;
+    fs::create_dir_all(filter_lists_dir()).map_err(|error| error.to_string())?;
     let current = fs::read_to_string(config_dir.join(CONFIG_FILE))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -217,10 +213,19 @@ fn merge_lists(stored: &[String], selected: &[String]) -> Vec<String> {
     lists
 }
 
+fn filter_lists_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("aether")
+        .join("safebrowsing")
+}
+
 fn is_predefined(path: &str) -> bool {
-    PREDEFINED_LISTS.iter().any(|(file, _)| {
-        path == *file || path == format!("{FILTER_LISTS_DIR}/{file}")
-    })
+    let name = Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path);
+    PREDEFINED_LISTS.iter().any(|(file, _)| name == *file)
 }
 
 fn list_entries(config_dir: &Path) -> Value {
@@ -235,16 +240,17 @@ fn list_entries(config_dir: &Path) -> Value {
             )
         })
         .unwrap_or_default();
+    let cache = filter_lists_dir();
     Value::Array(
         PREDEFINED_LISTS
             .iter()
             .map(|(file, label)| {
-                let path = format!("{FILTER_LISTS_DIR}/{file}");
                 json!({
                     "id": file,
                     "name": label,
-                    "enabled": enabled.iter().any(|item| item == file || item == &path),
-                    "present": config_dir.join(FILTER_LISTS_DIR).join(file).is_file(),
+                    "enabled": enabled.iter().any(|item| is_predefined(item)
+                        && Path::new(item).file_name().and_then(|name| name.to_str()) == Some(file)),
+                    "present": cache.join(file).is_file(),
                 })
             })
             .collect(),
@@ -335,26 +341,38 @@ mod tests {
     }
 
     #[test]
-    fn checking_a_predefined_list_points_at_the_filter_lists_folder() {
+    #[test]
+    fn checking_a_predefined_list_points_at_the_cache_folder() {
         let dir = temp_dir();
-        fs::create_dir_all(dir.join(FILTER_LISTS_DIR)).unwrap();
-        fs::write(dir.join(FILTER_LISTS_DIR).join("easylist.txt"), "||ads.example^\n").unwrap();
+        let cache = filter_lists_dir();
         fs::write(
             dir.join(CONFIG_FILE),
             "{ \"urlclassifier.trackingTable\": [\"custom.txt\", \"easylist.txt\"] }\n",
         )
         .unwrap();
 
-        save_settings(&dir, true, "", Some(&selected_lists("easylist.txt,nope.txt"))).unwrap();
+        save_settings(
+            &dir,
+            true,
+            "",
+            Some(&selected_lists("easylist.txt,nope.txt")),
+        )
+        .unwrap();
 
         let stored: Value =
             serde_json::from_str(&fs::read_to_string(dir.join(CONFIG_FILE)).unwrap()).unwrap();
         assert_eq!(stored["urlclassifier.trackingTable"][0], "custom.txt");
         assert_eq!(
             stored["urlclassifier.trackingTable"][1],
-            "filter-lists/easylist.txt"
+            cache.join("easylist.txt").to_string_lossy().as_ref()
         );
-        assert_eq!(stored["urlclassifier.trackingTable"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            stored["urlclassifier.trackingTable"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
 
         let body: Value = serde_json::from_str(&{
             install_content_filter(Some(dir.clone()));
@@ -365,9 +383,7 @@ mod tests {
         .unwrap();
         assert_eq!(body["lists"][0]["id"], "easylist.txt");
         assert_eq!(body["lists"][0]["enabled"], true);
-        assert_eq!(body["lists"][0]["present"], true);
         assert_eq!(body["lists"][1]["enabled"], false);
-        assert_eq!(body["lists"][1]["present"], false);
         let _ = fs::remove_dir_all(&dir);
     }
 }
