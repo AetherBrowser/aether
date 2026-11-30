@@ -370,17 +370,26 @@
         }
       }
 
+      let requestId = 0;
+
       async function send(query) {
+        const id = ++requestId;
         const url = query ? `about:history-data?${query}` : "about:history-data";
         try {
           const response = await fetch(url);
           const data = await response.json();
+          if (id !== requestId) {
+            return null;
+          }
           showRetention(data.retentionDays);
           if (Array.isArray(data.visits)) {
             renderHistory(data.visits);
           }
           return data.error;
         } catch (error) {
+          if (id !== requestId) {
+            return null;
+          }
           if (retentionDays) {
             retention.value = String(retentionDays);
           }
@@ -399,7 +408,9 @@
           return;
         }
         const error = await send(`retentionDays=${days}`);
-        showMessage(error || "", Boolean(error));
+        if (error !== null) {
+          showMessage(error || "", Boolean(error));
+        }
       });
 
       function checkedRange() {
@@ -485,13 +496,19 @@
         const error = await send(`delete=${range.value}`);
         confirmDelete.disabled = false;
         deleteDialog.close();
-        showMessage(
-          error || `Browsing history deleted (${label.toLowerCase()}).`,
-          Boolean(error),
-        );
+        if (error !== null) {
+          showMessage(
+            error || `Browsing history deleted (${label.toLowerCase()}).`,
+            Boolean(error),
+          );
+        }
       });
 
-      send().then((error) => showMessage(error || "", Boolean(error)));
+      send().then((error) => {
+        if (error !== null) {
+          showMessage(error || "", Boolean(error));
+        }
+      });
     </script>
   </body>
 </html>
