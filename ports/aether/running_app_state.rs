@@ -389,9 +389,9 @@ impl RunningAppState {
 
         // If another window had focus before and this new window is gaining it, then
         // ensure that the old window is explicitly unfocused.
-        if let Some(previously_focused_window) = &*focused_window
-            && !Rc::ptr_eq(previously_focused_window, &window)
-            && has_focus
+        if let Some(previously_focused_window) = &*focused_window &&
+            !Rc::ptr_eq(previously_focused_window, &window) &&
+            has_focus
         {
             previously_focused_window
                 .webview_collection_mut()
@@ -400,9 +400,9 @@ impl RunningAppState {
 
         window.webview_collection_mut().set_focused(has_focus);
 
-        if let Some(previously_focused_window) = &*focused_window
-            && Rc::ptr_eq(previously_focused_window, &window)
-            && !has_focus
+        if let Some(previously_focused_window) = &*focused_window &&
+            Rc::ptr_eq(previously_focused_window, &window) &&
+            !has_focus
         {
             *focused_window = None;
         } else if has_focus {
@@ -576,8 +576,8 @@ impl RunningAppState {
                 return true;
             }
 
-            if let Some(focused_window) = self.focused_window()
-                && Rc::ptr_eq(window, &focused_window)
+            if let Some(focused_window) = self.focused_window() &&
+                Rc::ptr_eq(window, &focused_window)
             {
                 *self.focused_window.borrow_mut() = None;
                 move_focus = !focused_window.platform_window().platform_manages_focus();
@@ -587,8 +587,8 @@ impl RunningAppState {
 
         // If the platform doesn't manage focus, then focus the most recently opened
         // window.
-        if move_focus
-            && let Some(newly_focused_window) = self
+        if move_focus &&
+            let Some(newly_focused_window) = self
                 .windows()
                 .iter()
                 .rev()
@@ -662,8 +662,8 @@ impl RunningAppState {
         // On Android and OpenHarmony the surface is attached after the first spins,
         // so an empty list is not a shutdown.
         #[cfg(not(any(target_os = "android", target_env = "ohos")))]
-        if self.servoshell_preferences.webdriver_port.get().is_none()
-            && self.windows.borrow().is_empty()
+        if self.servoshell_preferences.webdriver_port.get().is_none() &&
+            self.windows.borrow().is_empty()
         {
             self.schedule_exit()
         }
@@ -928,9 +928,9 @@ impl WebViewDelegate for RunningAppState {
 
     fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
         self.window_for_webview(&webview).set_needs_update();
-        if let Some(title) = title
-            && let Some(url) = webview.url()
-            && should_record(&url)
+        if let Some(title) = title &&
+            let Some(url) = webview.url() &&
+            should_record(&url)
         {
             self.places.set_title(url, title);
         }
@@ -968,8 +968,8 @@ impl WebViewDelegate for RunningAppState {
             return;
         }
 
-        if request.in_new_window
-            && let Some(platform_window) = current_platform_window(crate::window::new_window_url())
+        if request.in_new_window &&
+            let Some(platform_window) = current_platform_window(crate::window::new_window_url())
         {
             let shell_window = Rc::new(ServoShellWindow::new(platform_window.clone()));
             // Register the window before building. Construction asks for screen geometry,
