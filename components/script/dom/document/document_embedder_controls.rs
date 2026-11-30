@@ -311,7 +311,7 @@ impl DocumentEmbedderControls {
 
             items.extend(vec![
                 ContextMenuItem::Item {
-                    label: "Open Link in New View".into(),
+                    label: "Open Link in New Tab".into(),
                     action: ContextMenuAction::OpenLinkInNewWebView,
                     enabled: true,
                 },
