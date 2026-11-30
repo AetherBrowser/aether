@@ -235,11 +235,6 @@ pub(crate) struct RunningAppState {
     /// servoshell specific preferences created during startup of the application.
     pub(crate) servoshell_preferences: ServoShellPreferences,
 
-    /// Window factory for the duration of [`Self::spin_event_loop`]. Auxiliary WebViews that
-    /// must open in a new window are created on this thread while script is blocked, so the
-    /// factory has to be available inside [`Self::request_create_new`].
-    platform_window_factory: Cell<Option<*const dyn Fn(Url) -> Rc<dyn PlatformWindow>>>,
-
     /// A handle to the Servo instance.
     pub(crate) servo: Servo,
 
@@ -280,6 +275,30 @@ pub(crate) struct RunningAppState {
     /// [`WebView::set_accessibility_active()`], in [`Self::set_accessibility_active()`] and
     /// and [`ServoShellWindow::create_toplevel_webview()`].
     accessibility_active: Cell<bool>,
+}
+
+/// Stack slot for the platform-window factory borrowed by [`RunningAppState::spin_event_loop`].
+struct ScopedPlatformWindowFactory<'a> {
+    factory: &'a dyn Fn(Url) -> Rc<dyn PlatformWindow>,
+}
+
+thread_local! {
+    /// Pointer to the [`ScopedPlatformWindowFactory`] of the active `spin_event_loop` call.
+    static PLATFORM_WINDOW_FACTORY: Cell<*const ()> = const { Cell::new(std::ptr::null()) };
+}
+
+/// Create a platform window with the factory installed by the current `spin_event_loop`.
+fn current_platform_window(url: Url) -> Option<Rc<dyn PlatformWindow>> {
+    PLATFORM_WINDOW_FACTORY.with(|slot| {
+        let ptr = slot.get();
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `spin_event_loop` sets this to a `ScopedPlatformWindowFactory` that stays
+        // on its stack until that call returns. This runs on the same thread, before it returns.
+        let scoped = unsafe { &*(ptr as *const ScopedPlatformWindowFactory<'_>) };
+        Some((scoped.factory)(url))
+    })
 }
 
 impl RunningAppState {
@@ -325,7 +344,6 @@ impl RunningAppState {
             pending_webdriver_events: Default::default(),
             webdriver_receiver,
             servoshell_preferences,
-            platform_window_factory: Cell::new(None),
             servo,
             achieved_stable_image: Default::default(),
             exit_scheduled: Default::default(),
@@ -371,9 +389,9 @@ impl RunningAppState {
 
         // If another window had focus before and this new window is gaining it, then
         // ensure that the old window is explicitly unfocused.
-        if let Some(previously_focused_window) = &*focused_window &&
-            !Rc::ptr_eq(previously_focused_window, &window) &&
-            has_focus
+        if let Some(previously_focused_window) = &*focused_window
+            && !Rc::ptr_eq(previously_focused_window, &window)
+            && has_focus
         {
             previously_focused_window
                 .webview_collection_mut()
@@ -382,9 +400,9 @@ impl RunningAppState {
 
         window.webview_collection_mut().set_focused(has_focus);
 
-        if let Some(previously_focused_window) = &*focused_window &&
-            Rc::ptr_eq(previously_focused_window, &window) &&
-            !has_focus
+        if let Some(previously_focused_window) = &*focused_window
+            && Rc::ptr_eq(previously_focused_window, &window)
+            && !has_focus
         {
             *focused_window = None;
         } else if has_focus {
@@ -558,8 +576,8 @@ impl RunningAppState {
                 return true;
             }
 
-            if let Some(focused_window) = self.focused_window() &&
-                Rc::ptr_eq(window, &focused_window)
+            if let Some(focused_window) = self.focused_window()
+                && Rc::ptr_eq(window, &focused_window)
             {
                 *self.focused_window.borrow_mut() = None;
                 move_focus = !focused_window.platform_window().platform_manages_focus();
@@ -569,8 +587,8 @@ impl RunningAppState {
 
         // If the platform doesn't manage focus, then focus the most recently opened
         // window.
-        if move_focus &&
-            let Some(newly_focused_window) = self
+        if move_focus
+            && let Some(newly_focused_window) = self
                 .windows()
                 .iter()
                 .rev()
@@ -592,12 +610,17 @@ impl RunningAppState {
         self: &Rc<Self>,
         create_platform_window: Option<&dyn Fn(Url) -> Rc<dyn PlatformWindow>>,
     ) -> bool {
-        let previous_factory = self.platform_window_factory.replace(
-            create_platform_window
-                .map(|factory| factory as *const dyn Fn(Url) -> Rc<dyn PlatformWindow>),
-        );
+        // The factory borrows the active event loop, so it cannot be stored as a `'static`
+        // callback. Keep it in a stack slot for this call. `request_create_new` runs on this
+        // thread, inside `servo.spin_event_loop`, and reads that slot.
+        let scoped = create_platform_window.map(|factory| ScopedPlatformWindowFactory { factory });
+        let ptr = scoped
+            .as_ref()
+            .map(|scoped| scoped as *const ScopedPlatformWindowFactory<'_> as *const ())
+            .unwrap_or(std::ptr::null());
+        let previous = PLATFORM_WINDOW_FACTORY.with(|slot| slot.replace(ptr));
         let keep_running = self.spin_event_loop_with_factory(create_platform_window);
-        self.platform_window_factory.set(previous_factory);
+        PLATFORM_WINDOW_FACTORY.with(|slot| slot.set(previous));
         keep_running
     }
 
@@ -639,8 +662,8 @@ impl RunningAppState {
         // On Android and OpenHarmony the surface is attached after the first spins,
         // so an empty list is not a shutdown.
         #[cfg(not(any(target_os = "android", target_env = "ohos")))]
-        if self.servoshell_preferences.webdriver_port.get().is_none() &&
-            self.windows.borrow().is_empty()
+        if self.servoshell_preferences.webdriver_port.get().is_none()
+            && self.windows.borrow().is_empty()
         {
             self.schedule_exit()
         }
@@ -905,9 +928,9 @@ impl WebViewDelegate for RunningAppState {
 
     fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
         self.window_for_webview(&webview).set_needs_update();
-        if let Some(title) = title &&
-            let Some(url) = webview.url() &&
-            should_record(&url)
+        if let Some(title) = title
+            && let Some(url) = webview.url()
+            && should_record(&url)
         {
             self.places.set_title(url, title);
         }
@@ -945,15 +968,13 @@ impl WebViewDelegate for RunningAppState {
             return;
         }
 
-        if request.in_new_window &&
-            let Some(factory) = self.platform_window_factory.get()
+        if request.in_new_window
+            && let Some(platform_window) = current_platform_window(crate::window::new_window_url())
         {
-            // The factory is installed by `spin_event_loop` on this thread and lives until
-            // that call returns. `request_create_new` runs during that call.
-            // SAFETY: `factory` was stored by `spin_event_loop` on this thread and points at
-            // the `create_platform_window` argument, which outlives this call.
-            let platform_window = unsafe { (*factory)(crate::window::new_window_url()) };
             let shell_window = Rc::new(ServoShellWindow::new(platform_window.clone()));
+            // Register the window before building. Construction asks for screen geometry,
+            // which looks the window up by its rendering context.
+            self.windows.borrow_mut().push(shell_window.clone());
             let webview = request
                 .builder(platform_window.rendering_context())
                 .hidpi_scale_factor(platform_window.hidpi_scale_factor())
@@ -961,7 +982,6 @@ impl WebViewDelegate for RunningAppState {
                 .build();
             shell_window.add_webview(webview.clone());
             shell_window.activate_webview(webview.id());
-            self.windows.borrow_mut().push(shell_window);
             return;
         }
 
