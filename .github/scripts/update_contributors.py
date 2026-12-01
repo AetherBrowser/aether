@@ -12,6 +12,7 @@ from typing import Any
 
 REPO = "AetherBrowser/aether"
 UPSTREAM_REPO = "servo/servo"
+FORK_HISTORY_START = "2026-09-01T00:00:00Z"
 CONTRIBUTORS_FILE_PATH = os.environ.get("CONTRIBUTORS_FILE_PATH", "CONTRIBUTING.md")
 TOKEN = os.environ.get("GITHUB_TOKEN", "")
 
@@ -43,47 +44,44 @@ def build_table(rows: list[tuple[str, int]], avatars: dict[str, str], start_rank
     return "\n".join(lines)
 
 
-def main() -> int:
-    comp = gh_get(f"https://api.github.com/repos/{REPO}/compare/servo:main...AetherBrowser:main")
-    target_total = comp.get("ahead_by", 0)
-    print(f"Objective : {target_total} commits on this fork")
-
-    upstream_shas = set()
-    for page in range(1, 15):
-        up_commits = gh_get(f"https://api.github.com/repos/{UPSTREAM_REPO}/commits?sha=main&per_page=100&page={page}")
-        if not up_commits:
+def list_commits_since(repo: str, since: str) -> list[dict[str, Any]]:
+    """Commits on main with committer date >= since, newest first."""
+    found = []
+    page = 1
+    while True:
+        commits = gh_get(
+            f"https://api.github.com/repos/{repo}/commits?sha=main&per_page=100&page={page}"
+        )
+        if not commits:
             break
-        for commit in up_commits:
-            upstream_shas.add(commit["sha"])
+        for commit in commits:
+            committed = commit["commit"]["committer"]["date"]
+            if committed < since:
+                return found
+            found.append(commit)
+        page += 1
+    return found
+
+
+def main() -> int:
+    upstream_shas = {commit["sha"] for commit in list_commits_since(UPSTREAM_REPO, FORK_HISTORY_START)}
+    print(f"Upstream commits since {FORK_HISTORY_START[:10]} : {len(upstream_shas)}")
 
     counts = Counter()
     avatars = {}
     fork_commits_found = 0
-    page = 1
+    for commit in list_commits_since(REPO, FORK_HISTORY_START):
+        if commit["sha"] in upstream_shas:
+            continue
 
-    while fork_commits_found < target_total:
-        commits = gh_get(f"https://api.github.com/repos/{REPO}/commits?sha=main&per_page=100&page={page}")
-        if not commits:
-            break
+        fork_commits_found += 1
+        author = commit.get("author")
+        login = author["login"] if author else commit["commit"]["author"]["name"]
+        counts[login] += 1
+        if author and "avatar_url" in author:
+            avatars[login] = author["avatar_url"]
 
-        for commit in commits:
-            if commit["sha"] in upstream_shas:
-                continue
-
-            fork_commits_found += 1
-            author = commit.get("author")
-            login = author["login"] if author else commit["commit"]["author"]["name"]
-
-            counts[login] += 1
-            if author and "avatar_url" in author:
-                avatars[login] = author["avatar_url"]
-
-            if fork_commits_found >= target_total:
-                break
-
-        page += 1
-
-    print(f"Total commits fork analyzed : {fork_commits_found} / {target_total}")
+    print(f"Total commits fork analyzed : {fork_commits_found}")
     all_contributors = counts.most_common()
     for idx, (login, total) in enumerate(all_contributors, start=1):
         print(f"  #{idx} {login}: {total}")
