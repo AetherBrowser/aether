@@ -2,8 +2,8 @@ name: Upload API Documentation
 
 on:
   schedule:
-    # This runs the job at 3am UTC every day.
-    - cron: "0 3 * * *"
+    # This runs the job at 3:14am every day.
+    - cron: "14 3 * * *"
   workflow_dispatch:
 
 jobs:
