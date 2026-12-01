@@ -768,8 +768,13 @@ mod tests {
     }
 
     /// A `<video>` player for `counting.mp4`, whose every frame shows a different number,
-    /// loaded through the path Servo uses and still paused.
+    /// loaded through the path Servo uses and still paused. It has no sound.
     fn paused_counting_video() -> (MpvPlayer, FakeServo, Arc<Mutex<FrameSums>>) {
+        paused_video("media/counting.mp4")
+    }
+
+    /// A `<video>` player for a WPT file, loaded through the path Servo uses and still paused.
+    fn paused_video(path: &str) -> (MpvPlayer, FakeServo, Arc<Mutex<FrameSums>>) {
         let frames = Arc::new(Mutex::new(FrameSums::default()));
         let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = frames.clone();
         let (sender, events) = GenericCallback::new_blocking().unwrap();
@@ -781,14 +786,51 @@ mod tests {
             sender,
             Some(Arc::downgrade(&renderer)),
         );
-        let data = std::fs::read(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join(WPT)
-                .join("media/counting.mp4"),
-        )
-        .unwrap();
+        let data =
+            std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(WPT).join(path)).unwrap();
         let servo = FakeServo::load(&player, events, data, true);
         (player, servo, frames)
+    }
+
+    /// Plays a video, then checks that volume and mute reach libmpv while its frames keep
+    /// coming, and that none of it fails the media.
+    fn volume_and_mute_leave_the_picture_playing(path: &str) {
+        let (player, servo, frames) = paused_video(path);
+        player.play().unwrap();
+        let rendered = || frames.lock().unwrap().0.len();
+        wait_until("frames while playing", || rendered() > 3);
+        let handle = player.handle.get().unwrap();
+
+        player.set_mute(true).unwrap();
+        player.set_volume(0.125).unwrap();
+        assert_eq!(handle.get_node("mute"), Ok(Node::Flag(true)));
+        assert_eq!(handle.get_node("volume"), Ok(Node::Double(50.0)));
+        let muted_at = rendered();
+        wait_until("frames while muted", || rendered() > muted_at + 3);
+
+        player.set_mute(false).unwrap();
+        player.set_volume(1.0).unwrap();
+        assert_eq!(handle.get_node("mute"), Ok(Node::Flag(false)));
+        assert_eq!(handle.get_node("volume"), Ok(Node::Double(100.0)));
+        let unmuted_at = rendered();
+        wait_until("frames once unmuted", || rendered() > unmuted_at + 3);
+
+        let errors: Vec<_> = servo
+            .events
+            .try_iter()
+            .filter(|event| matches!(event, PlayerEvent::Error(_)))
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn volume_and_mute_leave_a_video_playing() {
+        volume_and_mute_leave_the_picture_playing("media/movie_5.mp4");
+    }
+
+    #[test]
+    fn volume_and_mute_work_on_a_video_without_sound() {
+        volume_and_mute_leave_the_picture_playing("media/counting.mp4");
     }
 
     #[test]
