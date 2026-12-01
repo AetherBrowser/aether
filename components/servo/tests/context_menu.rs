@@ -195,6 +195,7 @@ fn test_contextual_context_menu_items() {
         &context_menu_on_link,
         &[
             (ContextMenuAction::OpenLinkInNewWebView, true),
+            (ContextMenuAction::OpenLinkInNewWindow, true),
             (ContextMenuAction::CopyLink, true),
             (ContextMenuAction::Cut, false),
             (ContextMenuAction::Copy, false),
@@ -279,6 +280,7 @@ fn test_contextual_context_menu_items() {
         &context_menu_on_image_link,
         &[
             (ContextMenuAction::OpenLinkInNewWebView, true),
+            (ContextMenuAction::OpenLinkInNewWindow, true),
             (ContextMenuAction::CopyLink, true),
             (ContextMenuAction::OpenImageInNewView, true),
             (ContextMenuAction::CopyImageLink, true),

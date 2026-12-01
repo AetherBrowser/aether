@@ -316,6 +316,11 @@ impl DocumentEmbedderControls {
                     enabled: true,
                 },
                 ContextMenuItem::Item {
+                    label: "Open Link in New Window".into(),
+                    action: ContextMenuAction::OpenLinkInNewWindow,
+                    enabled: true,
+                },
+                ContextMenuItem::Item {
                     label: "Copy Link".into(),
                     action: ContextMenuAction::CopyLink,
                     enabled: true,
@@ -510,6 +515,14 @@ impl ContextMenuNodes {
                 if let Some(url) = anchor_element.full_href_url_for_user_interface() {
                     document.event_handler().open_url_in_new_webview(cx, url);
                 };
+            },
+            ContextMenuAction::OpenLinkInNewWindow => {
+                let Some(anchor_element) = &self.anchor_element else {
+                    return;
+                };
+                if let Some(url) = anchor_element.full_href_url_for_user_interface() {
+                    document.event_handler().open_url_in_new_window(cx, url);
+                }
             },
             ContextMenuAction::CopyImageLink => {
                 let Some(image_element) = &self.image_element else {
