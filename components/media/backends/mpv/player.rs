@@ -748,6 +748,107 @@ mod tests {
         }
     }
 
+    /// A checksum of each frame it is given, to tell pictures apart.
+    #[derive(Default, MallocSizeOf)]
+    struct FrameSums(Vec<u64>);
+
+    impl VideoFrameRenderer for FrameSums {
+        fn render(&mut self, frame: servo_media_player::video::VideoFrame) {
+            let sum = frame.get_data().iter().fold(0u64, |sum, byte| {
+                sum.wrapping_mul(31).wrapping_add(u64::from(*byte))
+            });
+            self.0.push(sum);
+        }
+    }
+
+    impl FrameSums {
+        fn last(&self) -> Option<u64> {
+            self.0.last().copied()
+        }
+    }
+
+    /// A `<video>` player for `counting.mp4`, whose every frame shows a different number,
+    /// loaded through the path Servo uses and still paused.
+    fn paused_counting_video() -> (MpvPlayer, FakeServo, Arc<Mutex<FrameSums>>) {
+        let frames = Arc::new(Mutex::new(FrameSums::default()));
+        let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = frames.clone();
+        let (sender, events) = GenericCallback::new_blocking().unwrap();
+        let player = MpvPlayer::new(
+            0,
+            ClientContextId::build(1, 1),
+            Weak::new(),
+            Arc::from(options()),
+            sender,
+            Some(Arc::downgrade(&renderer)),
+        );
+        let data = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(WPT)
+                .join("media/counting.mp4"),
+        )
+        .unwrap();
+        let servo = FakeServo::load(&player, events, data, true);
+        (player, servo, frames)
+    }
+
+    #[test]
+    fn a_paused_video_shows_its_first_frame() {
+        let (player, _servo, frames) = paused_counting_video();
+        wait_until("the first frame", || {
+            frames.lock().unwrap().last().is_some()
+        });
+        assert!(player.paused());
+    }
+
+    #[test]
+    fn a_paused_video_renders_no_more_frames() {
+        let (player, servo, frames) = paused_counting_video();
+        player.play().unwrap();
+        servo.expect("the playing state", |event| {
+            matches!(event, PlayerEvent::StateChanged(PlaybackState::Playing))
+        });
+        wait_until("frames while playing", || {
+            frames.lock().unwrap().0.len() > 5
+        });
+
+        player.pause().unwrap();
+        servo.expect("the paused state", |event| {
+            matches!(event, PlayerEvent::StateChanged(PlaybackState::Paused))
+        });
+        // A frame already due when playback paused may still be rendered.
+        thread::sleep(Duration::from_millis(300));
+        let rendered = frames.lock().unwrap().0.len();
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(frames.lock().unwrap().0.len(), rendered);
+    }
+
+    #[test]
+    fn a_seek_while_paused_shows_the_frame_at_the_new_position() {
+        let (player, servo, frames) = paused_counting_video();
+        wait_until("the first frame", || {
+            frames.lock().unwrap().last().is_some()
+        });
+        let first = frames.lock().unwrap().last();
+
+        player.seek(5.0).unwrap();
+        // libmpv also reports a `SeekDone` at 0 s when the file starts.
+        let PlayerEvent::SeekDone(position) = servo.expect(
+            "the end of the seek",
+            |event| matches!(event, PlayerEvent::SeekDone(position) if *position > 0.0),
+        ) else {
+            unreachable!()
+        };
+        assert!(
+            (position - 5.0).abs() < 0.1,
+            "the seek to 5 s ended at {position} s"
+        );
+        // The first frame may be rendered again meanwhile: wait for another picture.
+        wait_until("the frame at the new position", || {
+            frames.lock().unwrap().last() != first
+        });
+        assert!(player.paused());
+    }
+
     /// A player whose events are received by the test.
     fn player_with_events() -> (MpvPlayer, GenericReceiver<PlayerEvent>) {
         player_with_events_and_options(&options())
