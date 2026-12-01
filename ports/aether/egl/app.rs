@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use dpi::PhysicalSize;
 use euclid::{Rect, Scale};
-use keyboard_types::{CompositionEvent, CompositionState, Key, KeyState, NamedKey};
+use keyboard_types::{CompositionState, Key, KeyState, NamedKey};
 use log::{debug, info, warn};
 use raw_window_handle::{DisplayHandle, RawWindowHandle, WindowHandle};
 use servo::protocol_handler::ProtocolRegistry;
@@ -693,10 +693,15 @@ impl App {
         let Some(webview) = self.active_or_newest_webview() else {
             return;
         };
-        webview.notify_input_event(InputEvent::Ime(ImeEvent::Composition(CompositionEvent {
-            state,
-            data,
-        })));
+        match state {
+            CompositionState::Start => {},
+            CompositionState::Update => {
+                webview.notify_input_event(InputEvent::Ime(ImeEvent::Update(data, None)));
+            },
+            CompositionState::End => {
+                webview.notify_input_event(InputEvent::Ime(ImeEvent::Commit(data)));
+            },
+        }
         self.spin_event_loop();
     }
 

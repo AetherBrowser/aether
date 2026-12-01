@@ -23,7 +23,7 @@ use euclid::{Point2D, Vector2D};
 use html5ever::local_name;
 use js::context::{JSContext, NoGC};
 use keyboard_types::{
-    Code, CompositionState, Key, KeyState, KeyboardEvent as KeyboardTypesEvent, Modifiers, NamedKey,
+    Code, Key, KeyState, KeyboardEvent as KeyboardTypesEvent, Modifiers, NamedKey,
 };
 use layout_api::{HitTestFlags, ScrollContainerQueryFlags, node_id_from_scroll_id};
 use rustc_hash::FxHashMap;
@@ -35,7 +35,6 @@ use script_bindings::codegen::GenericBindings::EventBinding::EventMethods;
 use script_bindings::codegen::GenericBindings::GamepadBinding::GamepadMappingType;
 use script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElementMethods;
 use script_bindings::codegen::GenericBindings::HTMLLabelElementBinding::HTMLLabelElementMethods;
-use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
 use script_bindings::codegen::GenericBindings::TouchBinding::TouchMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::{ScrollBehavior, WindowMethods};
 use script_bindings::inheritance::Castable;
@@ -59,9 +58,7 @@ use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::bindings::trace::NoTrace;
 use crate::dom::document::FireMouseEventType;
-use crate::dom::document::editing::{
-    editing_action_from_composition_event, editing_action_from_keyboard_event,
-};
+use crate::dom::document::editing::editing_action_from_keyboard_event;
 use crate::dom::document::focus::FocusableArea;
 use crate::dom::document::interactive_element_command::InteractiveElementCommand;
 use crate::dom::event::{EventBubbles, EventCancelable, EventComposed, EventFlags};
@@ -71,6 +68,7 @@ use crate::dom::gamepad::gamepad::{Gamepad, contains_user_gesture};
 use crate::dom::gamepad::gamepadevent::GamepadEventType;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmldialogelement::HTMLDialogElement;
+use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::keyboardevent::KeyboardEvent;
@@ -79,9 +77,8 @@ use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::{self, Node, NodeTraits};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
 use crate::dom::types::{
-    CompositionEvent, Element, Event, EventTarget, GlobalScope, HTMLAnchorElement, HTMLAreaElement,
-    HTMLElement, HTMLImageElement, HTMLLabelElement, MouseEvent, Touch, TouchEvent, TouchList,
-    WheelEvent, Window,
+    Element, Event, EventTarget, GlobalScope, HTMLAnchorElement, HTMLAreaElement, HTMLImageElement,
+    HTMLLabelElement, MouseEvent, Touch, TouchEvent, TouchList, WheelEvent, Window,
 };
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement, ScrollingBoxAxis};
 use crate::dom::window::windowproxy::WindowOpenType;
@@ -551,13 +548,7 @@ impl DocumentEventHandler {
         mouse_leave_event: &MouseLeftViewportEvent,
     ) {
         if let Some(current_hover_target) = self.current_hover_target.get() {
-            let current_hover_target = current_hover_target.upcast::<Node>();
-            for element in current_hover_target
-                .inclusive_ancestors(ShadowIncluding::Yes)
-                .filter_map(DomRoot::downcast::<Element>)
-            {
-                element.set_hover_state(cx.no_gc(), false);
-            }
+            current_hover_target.set_hover_state_on_inclusive_ancestors(cx.no_gc(), false);
 
             if let Some(hit_test_result) =
                 self.most_recent_mousemove_point.get().and_then(|point| {
@@ -585,7 +576,7 @@ impl DocumentEventHandler {
 
                 self.handle_mouse_enter_leave_event(
                     cx,
-                    current_hover_target,
+                    current_hover_target.upcast(),
                     None,
                     FireMouseEventType::Leave,
                     &hit_test_result,
@@ -770,13 +761,7 @@ impl DocumentEventHandler {
                 // If the old target is an ancestor of the new target, this can be skipped
                 // completely, since the node's hover state will be reset below.
                 if !old_target_is_ancestor_of_new_target {
-                    for element in old_target
-                        .upcast::<Node>()
-                        .inclusive_ancestors(ShadowIncluding::Yes)
-                        .filter_map(DomRoot::downcast::<Element>)
-                    {
-                        element.set_hover_state(cx.no_gc(), false);
-                    }
+                    old_target.set_hover_state_on_inclusive_ancestors(cx.no_gc(), false);
                 }
 
                 if !capture_is_active {
@@ -818,15 +803,9 @@ impl DocumentEventHandler {
                 }
             }
 
-            // Dispatch pointerover/mouseover and pointerenter/mouseenter to new target.
-            for element in new_target
-                .upcast::<Node>()
-                .inclusive_ancestors(ShadowIncluding::Yes)
-                .filter_map(DomRoot::downcast::<Element>)
-            {
-                element.set_hover_state(cx.no_gc(), true);
-            }
+            new_target.set_hover_state_on_inclusive_ancestors(cx.no_gc(), true);
 
+            // Dispatch pointerover/mouseover and pointerenter/mouseenter to new target.
             if !capture_is_active {
                 let mouse_over_event = MouseEvent::new_for_platform_motion_event(
                     cx,
@@ -1015,14 +994,8 @@ impl DocumentEventHandler {
 
     fn set_active_element(&self, no_gc: &NoGC, original_target: &Element) {
         let find_element_for_activation = |element: &Element| {
-            let node: &Node = element.upcast();
-            if node.is_in_ua_widget() &&
-                let Some(containing_shadow_root) = node.containing_shadow_root()
-            {
-                return containing_shadow_root.Host();
-            }
-
             // If the element is a label, the activable element is the control element.
+            let node: &Node = element.upcast();
             if node.type_id() ==
                 NodeTypeId::Element(ElementTypeId::HTMLElement(
                     HTMLElementTypeId::HTMLLabelElement,
@@ -1047,14 +1020,14 @@ impl DocumentEventHandler {
             self.unset_active_element(no_gc);
         }
 
-        element_for_activation.set_active_state(no_gc, true);
+        element_for_activation.set_active_state_on_inclusive_ancestors(no_gc, true);
         self.current_active_element
             .set(Some(&*element_for_activation));
     }
 
     fn unset_active_element(&self, no_gc: &NoGC) {
         if let Some(active_element) = self.current_active_element.take() {
-            active_element.set_active_state(no_gc, false);
+            active_element.set_active_state_on_inclusive_ancestors(no_gc, false);
         }
     }
 
@@ -2005,82 +1978,84 @@ impl DocumentEventHandler {
     }
 
     fn handle_ime_event(&self, cx: &mut JSContext, event: ImeEvent) -> InputEventResult {
-        match event {
-            ImeEvent::Dismissed => {
-                self.window.Document().focus_handler().focus(
-                    cx,
-                    &FocusableArea::Viewport,
-                    FocusTrigger::Script,
-                );
-                Default::default()
-            },
-            ImeEvent::Commit(text) => self.handle_ime_commit(cx, text),
-            ImeEvent::Composition(composition_event) => {
-                self.handle_ime_composition(cx, composition_event)
-            },
-        }
-    }
-
-    fn handle_ime_composition(
-        &self,
-        cx: &mut JSContext,
-        composition_event: keyboard_types::CompositionEvent,
-    ) -> InputEventResult {
         let document = self.window.Document();
         // spec: https://w3c.github.io/uievents/#compositionstart
         // spec: https://w3c.github.io/uievents/#compositionupdate
         // spec: https://w3c.github.io/uievents/#compositionend
         // > Event.target : focused element processing the composition
-        let focused_area = document.focus_handler().focused_area();
-        let Some(focused_element) = focused_area.element() else {
-            // Event is only dispatched if there is a focused element.
-            return Default::default();
-        };
-
-        let cancelable = composition_event.state == CompositionState::Start;
-        let event = CompositionEvent::new(
-            cx,
-            &self.window,
-            composition_event.state.event_type().into(),
-            true,
-            cancelable,
-            Some(&self.window),
-            0,
-            DOMString::from(composition_event.data.as_str()),
-        );
-
-        let event = event.upcast::<Event>();
-        event.fire(cx, focused_element.upcast());
-        let composition_event_result: InputEventResult = event.flags().into();
-
-        if event
-            .flags()
-            .intersects(EventFlags::Canceled | EventFlags::Handled)
-        {
-            return composition_event_result;
-        }
-
-        let editing_action = editing_action_from_composition_event(&composition_event);
-        let editing_host = document.editing_context(cx.no_gc(), focused_element.upcast());
-        if editing_host.perform_editing_action(cx, editing_action) {
-            return composition_event_result | InputEventResult::Consumed;
-        }
-
-        composition_event_result
-    }
-
-    fn handle_ime_commit(&self, cx: &mut JSContext, text: String) -> InputEventResult {
-        let document = self.window.Document();
-        let focused_area = document.focus_handler().focused_area();
-        let Some(focused_element) = focused_area.element() else {
-            // Event is only dispatched if there is a focused element.
-            return Default::default();
+        let focused_element = {
+            let focused_area = document.focus_handler().focused_area();
+            let Some(element) = focused_area.element() else {
+                // Event is only dispatched if there is a focused element.
+                return Default::default();
+            };
+            // Root the focused element. This is to prevent a double borrow if the focused
+            // area is changed during a composition event.
+            DomRoot::from_ref(element)
         };
         let editing_host = document.editing_context(cx.no_gc(), focused_element.upcast());
-        if editing_host.perform_editing_action(cx, EditingAction::InsertText(text)) {
-            return InputEventResult::Consumed;
+        let mut result = InputEventResult::empty();
+        match &event {
+            // Special case: committing text without a prior composition. We should turn this
+            // into an InsertText.
+            ImeEvent::Commit(string) if !editing_host.has_active_composition() => {
+                if editing_host
+                    .perform_editing_action(cx, EditingAction::InsertText(string.clone()))
+                {
+                    result |= InputEventResult::Consumed;
+                }
+            },
+            // Filter out empty update events when there is no ongoing composition, which some
+            // embedders send.
+            ImeEvent::Update(string, _)
+                if string.is_empty() && !editing_host.has_active_composition() => {},
+            ImeEvent::Update(string, _) | ImeEvent::Commit(string) => {
+                if !editing_host.has_active_composition() &&
+                    editing_host.perform_editing_action(cx, EditingAction::StartComposition)
+                {
+                    result |= InputEventResult::Consumed;
+                }
+                if editing_host.perform_editing_action(
+                    cx,
+                    EditingAction::InsertCompositionText(string.clone()),
+                ) {
+                    result |= InputEventResult::Consumed;
+                }
+                // Perform EndComposition if the event marks the end of a composition sequence
+                if event.is_terminating() &&
+                    editing_host.perform_editing_action(cx, EditingAction::EndComposition)
+                {
+                    result |= InputEventResult::Consumed;
+                }
+
+                if let ImeEvent::Update(_, cursor) = &event {
+                    // Set composition cursor if possible.
+                    editing_host
+                        .perform_editing_action(cx, EditingAction::SetCompositionCursor(*cursor));
+                }
+            },
+            ImeEvent::DeleteSurrounding { before, after } => {
+                let deleted_after = *after > 0 &&
+                    editing_host.perform_editing_action(
+                        cx,
+                        EditingAction::DeleteSurroundingAfter(*after),
+                    );
+                let deleted_before = *before > 0 &&
+                    editing_host.perform_editing_action(
+                        cx,
+                        EditingAction::DeleteSurroundingBefore(*before),
+                    );
+                if deleted_before || deleted_after {
+                    result |= InputEventResult::Consumed;
+                }
+            },
+            ImeEvent::Dismissed => {
+                document
+                    .focus_handler()
+                    .focus(cx, &FocusableArea::Viewport, FocusTrigger::Script);
+            },
         }
-        Default::default()
+        result
     }
 
     fn handle_wheel_event(
