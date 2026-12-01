@@ -942,6 +942,9 @@ impl Document {
 
     fn document_element_changed(&self) {
         if self.GetDocumentElement().is_some() {
+            // The document element was inserted or replaced. Schedule a restyle so
+            // that the new contents are rendered.
+            self.add_restyle_reason(RestyleReason::DOMChanged);
             // This ensures that if the document element is removed in the future, it
             // will trigger a new empty display list.
             self.root_removal_noted.set(false);
@@ -3170,7 +3173,10 @@ impl Document {
 
     pub(crate) fn notify_constellation_that_load_finished(&self, aborted: bool) {
         self.window()
-            .send_to_constellation(ScriptToConstellationMessage::LoadFinished { aborted });
+            .send_to_constellation(ScriptToConstellationMessage::LoadFinished {
+                aborted,
+                initial_about_blank: self.is_initial_about_blank.get(),
+            });
     }
 
     pub(crate) fn set_current_parser(&self, script: Option<&ServoParser>, reason: SetParserReason) {
