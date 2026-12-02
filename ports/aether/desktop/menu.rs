@@ -6,7 +6,7 @@
 
 use egui::{
     Button, CornerRadius, Id, Label, Popup, PopupCloseBehavior, RectAlign, Sense, Stroke,
-    TextWrapMode, Vec2, WidgetInfo, WidgetType, vec2,
+    Role, TextWrapMode, Vec2, WidgetInfo, vec2,
 };
 use euclid::Point2D;
 use servo::DeviceIndependentPixel;
@@ -86,7 +86,7 @@ impl AppMenu {
 
     pub(crate) fn close_ui(&mut self, ctx: &egui::Context) {
         self.close();
-        Popup::close_id(ctx, Id::new(APP_MENU_ID));
+        Popup::close_id(ctx, Id::unique(APP_MENU_ID));
     }
 
     pub(crate) fn contains_pointer(&self, position: Point2D<f32, DeviceIndependentPixel>) -> bool {
@@ -109,14 +109,14 @@ impl AppMenu {
         can_view_source: bool,
     ) -> Option<BrowserAction> {
         if std::mem::take(&mut self.keyboard_toggle_requested) {
-            let id = Id::new(APP_MENU_ID);
+            let id = Id::unique(APP_MENU_ID);
             self.focus_first_item = !Popup::is_id_open(&button.ctx, id);
             Popup::toggle_id(&button.ctx, id);
         }
         let drawn_page = self.page;
         let min_height = self.content_min_height();
         let inner = Popup::menu(button)
-            .id(Id::new(APP_MENU_ID))
+            .id(Id::unique(APP_MENU_ID))
             .align(RectAlign::BOTTOM_END)
             .gap(APP_MENU_OFFSET)
             .width(APP_MENU_MIN_WIDTH)
@@ -250,7 +250,7 @@ impl AppMenu {
         }
         let response = ui.add_enabled(enabled, button);
         response.widget_info(|| {
-            let mut info = WidgetInfo::new(WidgetType::Button);
+            let mut info = WidgetInfo::new(Role::Button);
             info.label = Some(label.into());
             info.enabled = enabled;
             info
@@ -280,7 +280,7 @@ impl AppMenu {
         }
         let response = ui.add(button);
         response.widget_info(|| {
-            let mut info = WidgetInfo::new(WidgetType::Button);
+            let mut info = WidgetInfo::new(Role::Button);
             info.label = Some(label.into());
             info
         });
@@ -298,7 +298,7 @@ impl AppMenu {
                     .min_size(Vec2::ZERO),
             );
             response.widget_info(|| {
-                let mut info = WidgetInfo::new(WidgetType::Button);
+                let mut info = WidgetInfo::new(Role::Button);
                 info.label = Some("Back".into());
                 info
             });
