@@ -72,7 +72,6 @@ use script_bindings::dom::UnrootedDom;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::interfaces::{HasOrigin, WindowHelpers};
 use script_bindings::js::{JS_DefineProperty, PropertyFlags};
-use script_bindings::like::Setlike;
 use script_bindings::principals::ServoJSPrincipals;
 use script_bindings::reflector::DomObject;
 use script_bindings::root::Root;
@@ -975,6 +974,21 @@ impl Window {
         document.destroy_document_and_its_descendants(cx);
         // Step 3-6.
         self.send_to_constellation(ScriptToConstellationMessage::DiscardTopLevelBrowsingContext);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#close-a-top-level-traversable>
+    pub(crate) fn close(&self, cx: &mut JSContext) {
+        // Step 1. If traversable's is closing is true, then return.
+        if self
+            .window_proxy
+            .get()
+            .is_none_or(|window_proxy| window_proxy.is_closing())
+        {
+            return;
+        }
+
+        // Step 2. Definitely close traversable.
+        self.definitely_close(cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#definitely-close-a-top-level-traversable>
@@ -3936,7 +3950,7 @@ impl Window {
         let document = self.Document();
         let fonts = document.Fonts(cx);
         if !changed_web_fonts.removed_font_faces.is_empty() {
-            fonts.notify_font_face_rules_removed(&changed_web_fonts.removed_font_faces);
+            fonts.notify_font_face_rules_removed(cx, &changed_web_fonts.removed_font_faces);
         }
 
         if !changed_web_fonts.removed_font_faces.is_empty() ||
@@ -3947,14 +3961,10 @@ impl Window {
             document.dirty_all_nodes(cx.no_gc());
         }
 
-        if !changed_web_fonts.added_font_faces.is_empty() {
-            fonts.switch_to_loading(cx);
-
-            for new_web_font in changed_web_fonts.added_font_faces {
-                if let Some(font_face) = FontFace::new_for_web_font(cx, self.upcast(), new_web_font)
-                {
-                    fonts.add(cx, font_face);
-                }
+        // Adding each `FontFace` switches the set to loading if needed.
+        for new_web_font in changed_web_fonts.added_font_faces {
+            if let Some(font_face) = FontFace::new_for_web_font(cx, self.upcast(), new_web_font) {
+                fonts.add_css_connected_font_face(cx, &font_face);
             }
         }
     }

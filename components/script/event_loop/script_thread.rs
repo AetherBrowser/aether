@@ -1959,6 +1959,8 @@ impl ScriptThread {
                 self.handle_webdriver_msg(cx, pipeline_id, msg)
             },
             ScriptThreadMessage::WebFontLoadFinished(pipeline_id, event) => {
+                self.handle_finished_web_font_loads(cx, pipeline_id);
+
                 // If the font load did not succeed then this message only serves to bump the script thread
                 // so it attempts to resolve the document.fonts.ready promise. This happens as a result
                 // of processing this message, so there's nothing more to do.
@@ -3366,7 +3368,20 @@ impl ScriptThread {
                 parser.abort(cx, AbortReason::PipelineExited);
             }
 
+            let window = document.window();
+
             if !document.window_detached() {
+                // https://html.spec.whatwg.org/multipage/#nav-traversal-ui:close-a-top-level-traversable
+                // > Browser user agents should offer users the ability to arbitrarily close
+                // > any top-level traversable in their top-level traversable set.
+                //
+                // Make sure to do this before shutting down layout, as unloading can access
+                // layout information as well such as `getBoundingClientRect`
+                if discard_browsing_context == DiscardBrowsingContext::Yes && window.is_top_level()
+                {
+                    window.close(cx);
+                }
+
                 debug!("{pipeline_id}: Shutting down layout");
                 document.window().layout_mut().exit_now();
             }
@@ -3378,7 +3393,6 @@ impl ScriptThread {
             if !document.window_detached() {
                 // We discard the browsing context after requesting layout shut down,
                 // to avoid running layout on detached iframes.
-                let window = document.window();
                 if discard_browsing_context == DiscardBrowsingContext::Yes {
                     let browsing_context_id = window.window_proxy().browsing_context_id();
                     window.discard_browsing_context();
@@ -3471,6 +3485,26 @@ impl ScriptThread {
             };
             document.maybe_mark_animating_nodes_as_dirty(no_gc);
         });
+    }
+
+    /// Updates the `FontFace`s of `@font-face` rules whose fonts finished loading, so that their
+    /// status and `loaded` promise reflect the result of the load.
+    fn handle_finished_web_font_loads(&self, cx: &mut JSContext, pipeline_id: PipelineId) {
+        let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
+            return;
+        };
+
+        let finished_loads = document
+            .window()
+            .font_context()
+            .take_finished_web_font_loads();
+        if finished_loads.is_empty() {
+            return;
+        }
+
+        document
+            .Fonts(cx)
+            .handle_finished_web_font_loads(cx, finished_loads);
     }
 
     /// Handles a Web font being loaded. Does nothing if the page no longer exists.
