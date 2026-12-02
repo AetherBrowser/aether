@@ -4,13 +4,14 @@
 
 use std::cell::{Cell, OnceCell};
 use std::ops::{Deref, Range};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use log::warn;
 use servo_base::generic_channel::{self, GenericCallback, GenericReceiver, TryReceiveError};
 use servo_media::MediaInstanceError;
-use servo_media_player::{Player, PlayerError, PlayerEvent, SeekLock, SeekLockMsg};
+use servo_media_player::{PlaybackState, Player, PlayerError, PlayerEvent, SeekLock, SeekLockMsg};
 use servo_media_streams::registry::MediaStreamId;
 use servo_media_traits::{ClientContextId, MediaInstance};
 
@@ -56,6 +57,11 @@ pub struct MpvPlayer {
     muted: Cell<bool>,
     /// The requested HTML volume, applied to libmpv once its instance exists.
     volume: Cell<f64>,
+    /// The requested playback rate, applied to libmpv once its instance exists.
+    playback_rate: Cell<f64>,
+    /// Whether libmpv is paused only because the playback rate is 0, while the media
+    /// element plays. Shared with the event thread, which hides that pause from Servo.
+    paused_for_zero_rate: Arc<AtomicBool>,
 }
 
 impl MpvPlayer {
@@ -84,6 +90,8 @@ impl MpvPlayer {
             resume_after_suspend: Cell::new(false),
             muted: Cell::new(DEFAULT_MUTED),
             volume: Cell::new(DEFAULT_VOLUME),
+            playback_rate: Cell::new(DEFAULT_PLAYBACK_RATE),
+            paused_for_zero_rate: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -103,14 +111,38 @@ impl MpvPlayer {
                 .set_double("volume", html_to_mpv_volume(self.volume.get()))
                 .map_err(backend_error)?;
         }
+        // A rate of 0 needs no speed: libmpv starts paused, and `play` keeps it paused.
+        if self.playback_rate.get() != DEFAULT_PLAYBACK_RATE && self.playback_rate.get() > 0.0 {
+            handle
+                .set_double(
+                    "speed",
+                    playback_rate_to_mpv_speed(self.playback_rate.get()),
+                )
+                .map_err(backend_error)?;
+        }
         handle
             .add_stream_protocol(self.bridge.clone())
             .map_err(backend_error)?;
-        let events = EventThread::spawn(&handle, self.sender.clone()).map_err(backend_error)?;
+        let events = EventThread::spawn(
+            &handle,
+            self.sender.clone(),
+            self.paused_for_zero_rate.clone(),
+        )
+        .map_err(backend_error)?;
         Ok(self.handle.get_or_init(|| Instance {
             _events: events,
             handle,
         }))
+    }
+
+    /// Ends the pause of a zero playback rate, when the media element pauses. libmpv is
+    /// already paused, so it reports no change: tell Servo.
+    fn end_zero_rate_pause(&self) {
+        if self.paused_for_zero_rate.swap(false, Ordering::AcqRel) {
+            let _ = self
+                .sender
+                .send(PlayerEvent::StateChanged(PlaybackState::Paused));
+        }
     }
 }
 
@@ -220,6 +252,11 @@ fn mpv_to_html_volume(volume: f64) -> f64 {
     (volume / 100.0).powi(3)
 }
 
+/// Servo accepts playback rates up to 64, while mpv's `speed` goes from 0.01 to 100.
+fn playback_rate_to_mpv_speed(playback_rate: f64) -> f64 {
+    playback_rate.clamp(0.01, 100.0)
+}
+
 fn backend_error(error: MpvError) -> PlayerError {
     PlayerError::Backend(format!("MPV backend: {error}"))
 }
@@ -230,9 +267,18 @@ fn not_implemented(operation: &str) -> PlayerError {
 
 impl Player for MpvPlayer {
     fn play(&self) -> Result<(), PlayerError> {
-        self.handle()?
-            .set_flag("pause", false)
-            .map_err(backend_error)?;
+        let handle = self.handle()?;
+        if self.playback_rate.get() == 0.0 {
+            // The media element plays, but its position does not advance: libmpv stays
+            // paused, so it reports no change.
+            if !self.paused_for_zero_rate.swap(true, Ordering::AcqRel) {
+                let _ = self
+                    .sender
+                    .send(PlayerEvent::StateChanged(PlaybackState::Playing));
+            }
+        } else {
+            handle.set_flag("pause", false).map_err(backend_error)?;
+        }
         self.resume_after_suspend.set(false);
         Ok(())
     }
@@ -241,6 +287,7 @@ impl Player for MpvPlayer {
         self.handle()?
             .set_flag("pause", true)
             .map_err(backend_error)?;
+        self.end_zero_rate_pause();
         self.resume_after_suspend.set(false);
         Ok(())
     }
@@ -250,6 +297,9 @@ impl Player for MpvPlayer {
         let Some(handle) = self.handle.get() else {
             return DEFAULT_PAUSED;
         };
+        if self.paused_for_zero_rate.load(Ordering::Acquire) {
+            return false;
+        }
         handle.get_flag("pause").unwrap_or_else(|error| {
             warn!("MPV backend: cannot read the pause state: {error}");
             DEFAULT_PAUSED
@@ -266,6 +316,7 @@ impl Player for MpvPlayer {
             return Ok(());
         };
         handle.set_flag("pause", true).map_err(backend_error)?;
+        self.end_zero_rate_pause();
         self.resume_after_suspend.set(false);
         // Seeking needs a loaded file. When mpv is idle, pausing is all there is to do.
         if !handle.get_flag("idle-active").map_err(backend_error)? {
@@ -352,12 +403,39 @@ impl Player for MpvPlayer {
         Ok(())
     }
 
-    fn set_playback_rate(&self, _playback_rate: f64) -> Result<(), PlayerError> {
-        Err(not_implemented("set_playback_rate"))
+    fn set_playback_rate(&self, playback_rate: f64) -> Result<(), PlayerError> {
+        // mpv can play backwards (`play-direction=backward`), but it needs the whole media
+        // in its cache, which the bridge does not guarantee.
+        if playback_rate < 0.0 {
+            return Err(PlayerError::Backend(
+                "MPV backend: negative playback rates are not supported".to_owned(),
+            ));
+        }
+        if let Some(handle) = self.handle.get() {
+            if playback_rate > 0.0 {
+                handle
+                    .set_double("speed", playback_rate_to_mpv_speed(playback_rate))
+                    .map_err(backend_error)?;
+            }
+            // At a rate of 0, the media element still plays but does not advance: pause
+            // libmpv without Servo seeing it, and resume once the rate goes back up.
+            if playback_rate == 0.0 {
+                if !handle.get_flag("pause").map_err(backend_error)? {
+                    self.paused_for_zero_rate.store(true, Ordering::Release);
+                    handle.set_flag("pause", true).map_err(backend_error)?;
+                }
+            } else if self.paused_for_zero_rate.load(Ordering::Acquire) {
+                handle.set_flag("pause", false).map_err(backend_error)?;
+                self.paused_for_zero_rate.store(false, Ordering::Release);
+            }
+        }
+        self.playback_rate.set(playback_rate);
+        Ok(())
     }
 
     fn playback_rate(&self) -> f64 {
-        DEFAULT_PLAYBACK_RATE
+        // Not mpv's `speed`, which cannot be 0.
+        self.playback_rate.get()
     }
 
     fn push_data(&self, data: Vec<u8>) -> Result<(), PlayerError> {
@@ -524,27 +602,34 @@ mod tests {
 
     /// `seconds` of a 440 Hz sine as an 8 kHz mono WAV: 16 kB per second.
     fn sine_wav(seconds: u32) -> Vec<u8> {
-        const RATE: u32 = 8000;
-        let samples = (0..RATE * seconds).map(|i| {
-            let time = f64::from(i) / f64::from(RATE);
+        sine_wav_with(seconds, 8000, 1)
+    }
+
+    /// `seconds` of a 440 Hz sine as a 16-bit WAV of `rate` Hz and `channels` channels.
+    fn sine_wav_with(seconds: u32, rate: u32, channels: u16) -> Vec<u8> {
+        let samples = (0..rate * seconds).map(|i| {
+            let time = f64::from(i) / f64::from(rate);
             ((time * 440.0 * std::f64::consts::TAU).sin() * 8000.0) as i16
         });
-        let data_size = RATE * seconds * 2;
+        let frame_size = 2 * u32::from(channels);
+        let data_size = rate * seconds * frame_size;
         let mut wav = Vec::with_capacity(44 + data_size as usize);
         wav.extend_from_slice(b"RIFF");
         wav.extend_from_slice(&(36 + data_size).to_le_bytes());
         wav.extend_from_slice(b"WAVEfmt ");
         wav.extend_from_slice(&16u32.to_le_bytes());
         wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-        wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
-        wav.extend_from_slice(&RATE.to_le_bytes());
-        wav.extend_from_slice(&(RATE * 2).to_le_bytes()); // Bytes per second
-        wav.extend_from_slice(&2u16.to_le_bytes()); // Bytes per frame
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * frame_size).to_le_bytes()); // Bytes per second
+        wav.extend_from_slice(&(frame_size as u16).to_le_bytes()); // Bytes per frame
         wav.extend_from_slice(&16u16.to_le_bytes()); // Bits per sample
         wav.extend_from_slice(b"data");
         wav.extend_from_slice(&data_size.to_le_bytes());
         for sample in samples {
-            wav.extend_from_slice(&sample.to_le_bytes());
+            for _ in 0..channels {
+                wav.extend_from_slice(&sample.to_le_bytes());
+            }
         }
         wav
     }
@@ -968,6 +1053,123 @@ mod tests {
     }
 
     #[test]
+    fn playback_rates_are_clamped_to_mpv_speeds() {
+        assert_eq!(playback_rate_to_mpv_speed(0.5), 0.5);
+        assert_eq!(playback_rate_to_mpv_speed(64.0), 64.0);
+        assert_eq!(playback_rate_to_mpv_speed(0.001), 0.01);
+    }
+
+    #[test]
+    fn playback_rate_change_does_not_start_libmpv() {
+        let player = player();
+        player.set_playback_rate(0.5).unwrap();
+        assert!(player.handle.get().is_none());
+        assert_eq!(player.playback_rate(), 0.5);
+    }
+
+    #[test]
+    fn playback_rate_requested_before_start_is_applied_to_libmpv() {
+        let player = player();
+        player.set_playback_rate(0.5).unwrap();
+        player.play().unwrap();
+        let handle = player.handle.get().unwrap();
+        assert_eq!(handle.get_node("speed"), Ok(Node::Double(0.5)));
+    }
+
+    #[test]
+    fn set_playback_rate_drives_the_libmpv_speed_property() {
+        let player = player();
+        player.play().unwrap();
+        let handle = player.handle.get().unwrap();
+
+        player.set_playback_rate(2.0).unwrap();
+        assert_eq!(handle.get_node("speed"), Ok(Node::Double(2.0)));
+        assert_eq!(player.playback_rate(), 2.0);
+
+        player.set_playback_rate(0.5).unwrap();
+        assert_eq!(handle.get_node("speed"), Ok(Node::Double(0.5)));
+        assert_eq!(player.playback_rate(), 0.5);
+    }
+
+    #[test]
+    fn a_zero_playback_rate_pauses_libmpv_but_not_the_media() {
+        let player = player();
+        player.play().unwrap();
+        let handle = player.handle.get().unwrap();
+
+        player.set_playback_rate(0.0).unwrap();
+        assert_eq!(handle.get_node("pause"), Ok(Node::Flag(true)));
+        assert!(!player.paused());
+        assert_eq!(player.playback_rate(), 0.0);
+
+        player.set_playback_rate(1.0).unwrap();
+        assert_eq!(handle.get_node("pause"), Ok(Node::Flag(false)));
+        assert!(!player.paused());
+    }
+
+    #[test]
+    fn a_paused_media_stays_paused_when_its_playback_rate_goes_back_up() {
+        let player = player();
+        player.play().unwrap();
+        player.set_playback_rate(0.0).unwrap();
+        player.pause().unwrap();
+        assert!(player.paused());
+
+        player.set_playback_rate(1.0).unwrap();
+        assert!(player.paused());
+    }
+
+    #[test]
+    fn playing_at_a_zero_playback_rate_keeps_libmpv_paused() {
+        let player = player();
+        player.set_playback_rate(0.0).unwrap();
+        player.play().unwrap();
+        let handle = player.handle.get().unwrap();
+        assert_eq!(handle.get_node("pause"), Ok(Node::Flag(true)));
+        assert!(!player.paused());
+
+        player.set_playback_rate(1.0).unwrap();
+        assert_eq!(handle.get_node("pause"), Ok(Node::Flag(false)));
+    }
+
+    #[test]
+    fn a_zero_playback_rate_is_not_reported_as_a_pause() {
+        let (player, events) = player_with_events();
+        load_test_file(&player);
+        player.play().unwrap();
+        expect_event(&events, "the playing state", |event| {
+            matches!(event, PlayerEvent::StateChanged(PlaybackState::Playing))
+        });
+
+        player.set_playback_rate(0.0).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while let Ok(event) =
+            events.try_recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            assert!(!matches!(event, PlayerEvent::StateChanged(_)));
+        }
+
+        // A pause of the media element is reported, although libmpv was already paused.
+        player.pause().unwrap();
+        expect_event(&events, "the paused state", |event| {
+            matches!(event, PlayerEvent::StateChanged(PlaybackState::Paused))
+        });
+    }
+
+    #[test]
+    fn negative_playback_rates_are_refused() {
+        let player = player();
+        player.play().unwrap();
+        assert!(matches!(
+            player.set_playback_rate(-1.0),
+            Err(PlayerError::Backend(_))
+        ));
+        assert_eq!(player.playback_rate(), 1.0);
+        let handle = player.handle.get().unwrap();
+        assert_eq!(handle.get_node("speed"), Ok(Node::Double(1.0)));
+    }
+
+    #[test]
     fn loading_a_file_reports_its_metadata_then_its_state() {
         let (player, events) = player_with_events();
         load_test_file(&player);
@@ -1282,12 +1484,69 @@ mod tests {
     fn a_media_larger_than_the_buffers_plays_to_its_end() {
         // 50 minutes, about 48 MB: more than libmpv's cache (32 MiB) and the 8 MB the bridge
         // then holds, past which it asks Servo to stop with `EnoughData`.
-        let data = Arc::new(sine_wav(3000));
         let mut options = options();
         // Decode as fast as possible: the media is long enough for libmpv to report its
         // property changes.
         options.push(("ao-null-untimed", "yes"));
-        let (player, events) = player_with_events_and_options(&options);
+        plays_through_the_water_marks(sine_wav(3000), &options, 1.0, Duration::from_secs(60));
+    }
+
+    /// 16 s of a 192 kHz stereo WAV, about 12 MB: more than the 8 MB past which the bridge
+    /// sends `EnoughData`, drained 768 kB per second of playback.
+    fn high_rate_test_file() -> Vec<u8> {
+        sine_wav_with(16, 192_000, 2)
+    }
+
+    /// The player options with a small libmpv cache, so that libmpv reads the bridge
+    /// soon after `EnoughData` instead of from its cache.
+    fn small_cache_options() -> Vec<(&'static str, &'static str)> {
+        let mut options = options();
+        options.push(("demuxer-max-bytes", "1MiB"));
+        options.push(("demuxer-max-back-bytes", "1MiB"));
+        options
+    }
+
+    /// In real time: a fast playback rate drains the bridge that much faster, and the
+    /// fetch must be resumed in time for playback to go on at that rate.
+    fn plays_in_time_at(playback_rate: f64) {
+        let duration = 16.0 / playback_rate;
+        let elapsed = plays_through_the_water_marks(
+            high_rate_test_file(),
+            &small_cache_options(),
+            playback_rate,
+            Duration::from_secs_f64(duration + 10.0),
+        )
+        .as_secs_f64();
+        // Not much slower than the media at that rate: the rate is applied, and playback
+        // never waited long for data. It ends a bit early, as libmpv reports the end once
+        // the audio output buffered the last samples, which holds more media at a fast rate.
+        assert!(
+            elapsed > duration * 0.25 && elapsed < duration * 1.5 + 2.0,
+            "playing 16 s at ×{playback_rate} took {elapsed:.1} s, not about {duration:.1} s"
+        );
+    }
+
+    #[test]
+    fn the_fetch_keeps_up_at_4x() {
+        plays_in_time_at(4.0);
+    }
+
+    #[test]
+    fn the_fetch_keeps_up_at_16x() {
+        plays_in_time_at(16.0);
+    }
+
+    /// Plays `data` to its end at `playback_rate`, reacting to the bridge's water marks as
+    /// Servo does, and checks that the fetch was stopped then resumed. Returns how long
+    /// playback took.
+    fn plays_through_the_water_marks(
+        data: Vec<u8>,
+        options: &[(&'static str, &'static str)],
+        playback_rate: f64,
+        timeout: Duration,
+    ) -> Duration {
+        let data = Arc::new(data);
+        let (player, events) = player_with_events_and_options(options);
         let player = Arc::new(Mutex::new(player));
         let bridge = Arc::downgrade(&player.lock().unwrap().bridge);
         let fetches = Arc::new(AtomicUsize::new(0));
@@ -1349,14 +1608,18 @@ mod tests {
             player.push_data(data[..FIRST_PUSH].to_vec()).unwrap();
             // A fast network: it fills the bridge before libmpv drains it.
             fetch(bridge, data.clone(), FIRST_PUSH, fetches, Duration::ZERO);
+            player.set_playback_rate(playback_rate).unwrap();
             player.play().unwrap();
         }
-        end.recv_timeout(Duration::from_secs(60))
+        let start = Instant::now();
+        end.recv_timeout(timeout)
             .expect("playback should reach the end of the media");
+        let elapsed = start.elapsed();
         assert!(
             resumed.load(Ordering::SeqCst) > 0,
             "the fetch should have been stopped, then resumed"
         );
+        elapsed
     }
 
     /// Where the format tests find their media.
