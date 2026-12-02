@@ -625,6 +625,129 @@ mod tests {
         assert_eq!(sizes.lock().unwrap().0.first(), Some(&(400, 300)));
     }
 
+    /// A `<video>` player whose media is fetched by a [`FakeServo`], which answers seeks
+    /// with `answer`. The returned frames are kept by its renderer.
+    fn load_video(
+        name: &str,
+        answer: SeekAnswer,
+    ) -> (MpvPlayer, FakeServo, Arc<Mutex<FrameSizes>>) {
+        let sizes = Arc::new(Mutex::new(FrameSizes::default()));
+        let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = sizes.clone();
+        let (sender, events) = GenericCallback::new_blocking().unwrap();
+        let player = MpvPlayer::new(
+            0,
+            ClientContextId::build(1, 1),
+            Weak::new(),
+            Arc::from(options()),
+            sender,
+            Some(Arc::downgrade(&renderer)),
+        );
+        let data =
+            std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(WPT).join(name)).unwrap();
+        let servo = FakeServo::load(&player, events, data, true);
+        servo.answer_with(answer);
+        (player, servo, sizes)
+    }
+
+    /// Drops `player` on another thread, failing the test if that blocks, then checks that
+    /// nothing of it is left: neither the render thread, which holds the renderer, nor
+    /// anything that sends events, which ends the event channel.
+    fn drop_completely(
+        player: MpvPlayer,
+        events: std::sync::mpsc::Receiver<PlayerEvent>,
+        frames: &Arc<Mutex<FrameSizes>>,
+    ) {
+        let (dropped, done) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(player);
+            let _ = dropped.send(());
+        });
+        done.recv_timeout(Duration::from_secs(5))
+            .expect("dropping the player should not block");
+        assert_eq!(
+            Arc::weak_count(frames),
+            0,
+            "the renderer is still referenced after the player is gone"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(_) => {},
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("events are still sent after the player is gone")
+                },
+            }
+        }
+    }
+
+    const LONG_VIDEO: &str = "media/movie_300.webm";
+
+    #[test]
+    fn a_video_player_is_dropped_before_its_first_frame() {
+        let sizes = Arc::new(Mutex::new(FrameSizes::default()));
+        let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = sizes.clone();
+        let (sender, events) = GenericCallback::new_blocking().unwrap();
+        let player = MpvPlayer::new(
+            0,
+            ClientContextId::build(1, 1),
+            Weak::new(),
+            Arc::from(options()),
+            sender,
+            Some(Arc::downgrade(&renderer)),
+        );
+        let data = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(WPT)
+                .join(LONG_VIDEO),
+        )
+        .unwrap();
+        // Not enough for libmpv to open the media: the render context exists, but its
+        // demuxer waits for more.
+        player.set_input_size(data.len() as u64).unwrap();
+        player.push_data(data[..1024].to_vec()).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert!(sizes.lock().unwrap().0.is_empty());
+
+        // Forwards the events like a `FakeServo`, which needs the media to load.
+        let (forward, forwarded) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            while let Ok(event) = events.recv() {
+                let _ = forward.send(event);
+            }
+        });
+        drop_completely(player, forwarded, &sizes);
+    }
+
+    #[test]
+    fn a_video_player_is_dropped_while_playing() {
+        let (player, servo, sizes) = load_video(LONG_VIDEO, SeekAnswer::Fetch);
+        player.play().unwrap();
+        wait_until("a few frames", || sizes.lock().unwrap().0.len() > 5);
+        drop_completely(player, servo.events, &sizes);
+    }
+
+    #[test]
+    fn a_video_player_is_dropped_while_seeking() {
+        // Servo never answers: libmpv's demuxer waits for the data from the new position,
+        // while the render thread waits for a frame.
+        let (player, servo, sizes) = load_video(LONG_VIDEO, SeekAnswer::Never);
+        player.play().unwrap();
+        wait_until("a first frame", || !sizes.lock().unwrap().0.is_empty());
+        player.seek(250.0).unwrap();
+        servo.expect_seek();
+        drop_completely(player, servo.events, &sizes);
+    }
+
+    #[test]
+    fn video_players_are_created_and_dropped_repeatedly() {
+        for _ in 0..100 {
+            let (player, servo, sizes) = load_video("media/2x2-green.webm", SeekAnswer::Fetch);
+            player.play().unwrap();
+            drop_completely(player, servo.events, &sizes);
+        }
+    }
+
     /// A player whose events are received by the test.
     fn player_with_events() -> (MpvPlayer, GenericReceiver<PlayerEvent>) {
         player_with_events_and_options(&options())
