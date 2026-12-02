@@ -25,8 +25,7 @@ use dpi::PhysicalSize;
 use egui::text::{CCursor, CCursorRange};
 use egui::text_edit::TextEditState;
 use egui::{
-    Button, FontDefinitions, Id, Key, Label, LayerId, Order, PaintCallback, Panel, WidgetInfo,
-    WidgetType,
+    Button, FontDefinitions, Id, Key, Label, LayerId, Order, PaintCallback, Panel, Role, WidgetInfo,
 };
 #[cfg(any(
     target_os = "windows",
@@ -94,7 +93,7 @@ const LOCATION_TEXT_MARGIN: egui::Margin = egui::Margin {
 
 /// The egui id of the location bar.
 fn location_id() -> Id {
-    Id::new("location_input")
+    Id::unique("location_input")
 }
 
 /// The location bar text for `url`: empty on the new tab page, as in other browsers.
@@ -490,7 +489,7 @@ impl Gui {
             })
             .inner;
         star.widget_info(|| {
-            let mut info = WidgetInfo::new(WidgetType::Button);
+            let mut info = WidgetInfo::new(Role::Button);
             info.label = Some(label.into());
             info.selected = Some(bookmarked);
             info
@@ -562,7 +561,7 @@ impl Gui {
                     .fill(egui::Color32::TRANSPARENT),
             );
             close_button.widget_info(|| {
-                let mut info = WidgetInfo::new(WidgetType::Button);
+                let mut info = WidgetInfo::new(Role::Button);
                 info.label = Some("Close".into());
                 info
             });
@@ -597,7 +596,7 @@ impl Gui {
                     .button(ui, ToolbarIcon::Close)
                     .on_hover_text("Close developer tools");
                 close_button.widget_info(|| {
-                    let mut info = WidgetInfo::new(WidgetType::Button);
+                    let mut info = WidgetInfo::new(Role::Button);
                     info.label = Some("Close developer tools".into());
                     info
                 });
@@ -620,7 +619,7 @@ impl Gui {
             .frame(frame)
             .exact_size(split_width)
             .resizable(false)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 (close_clicked, close_button_rect) = Self::devtools_header(ui, toolbar_icons);
                 // Fill the dock so the reserved rect is the full right half,
                 // not just the header row.
@@ -669,7 +668,7 @@ impl Gui {
                 let frame = egui::Frame::default()
                     .fill(ctx.style().visuals.window_fill)
                     .inner_margin(4.0);
-                Panel::top("toolbar").frame(frame).show_inside(ctx, |ui| {
+                Panel::top("toolbar").frame(frame).show(ctx, |ui| {
                     ui.allocate_ui_with_layout(
                         ui.available_size(),
                         egui::Layout::left_to_right(egui::Align::Center),
@@ -684,7 +683,7 @@ impl Gui {
                                 })
                                 .inner;
                             back_button.widget_info(|| {
-                                let mut info = WidgetInfo::new(WidgetType::Button);
+                                let mut info = WidgetInfo::new(Role::Button);
                                 info.label = Some("Back".into());
                                 info
                             });
@@ -701,7 +700,7 @@ impl Gui {
                                 })
                                 .inner;
                             forward_button.widget_info(|| {
-                                let mut info = WidgetInfo::new(WidgetType::Button);
+                                let mut info = WidgetInfo::new(Role::Button);
                                 info.label = Some("Forward".into());
                                 info
                             });
@@ -716,7 +715,7 @@ impl Gui {
                                         .navigation_button(ui, ToolbarIcon::Stop)
                                         .on_hover_text("Stop");
                                     stop_button.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("Stop".into());
                                         info
                                     });
@@ -729,7 +728,7 @@ impl Gui {
                                         .navigation_button(ui, ToolbarIcon::Reload)
                                         .on_hover_text("Reload");
                                     reload_button.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("Reload".into());
                                         info
                                     });
@@ -746,7 +745,7 @@ impl Gui {
                                 .navigation_button(ui, ToolbarIcon::Home)
                                 .on_hover_text("Home");
                             home_button.widget_info(|| {
-                                let mut info = WidgetInfo::new(WidgetType::Button);
+                                let mut info = WidgetInfo::new(Role::Button);
                                 info.label = Some("Home".into());
                                 info
                             });
@@ -764,7 +763,7 @@ impl Gui {
                                         .navigation_button(ui, ToolbarIcon::Menu)
                                         .on_hover_text("Menu");
                                     menu_button_response.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("Menu".into());
                                         info.selected = Some(app_menu.is_open());
                                         info
@@ -784,7 +783,7 @@ impl Gui {
                                         )
                                         .on_hover_text("Enable experimental prefs");
                                     prefs_toggle.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("Enable experimental preferences".into());
                                         info.selected = Some(experimental_preferences_enabled);
                                         info
@@ -816,7 +815,7 @@ impl Gui {
                                         egui::TextEdit::singleline(location)
                                             .id(location_id)
                                             .margin(LOCATION_TEXT_MARGIN)
-                                            .vertical_align(egui::Align::Center)
+                                            .align(egui::Align::Center)
                                             .hint_text("Search or enter address"),
                                     );
 
@@ -908,7 +907,7 @@ impl Gui {
                 });
 
                 // A simple Tab header strip
-                let outer = Panel::top("tabs").show_inside(ctx, |ui| {
+                let outer = Panel::top("tabs").show(ctx, |ui| {
                     // Add scroll for overflowing tabs
                     egui::ScrollArea::horizontal()
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -935,7 +934,7 @@ impl Gui {
                                         .button(ui, ToolbarIcon::Plus)
                                         .on_hover_text("New tab");
                                     new_tab_button.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("New tab".into());
                                         info
                                     });
@@ -997,7 +996,7 @@ impl Gui {
                 !window
                     .webview_collection()
                     .values()
-                    .any(|webview| egui::Id::new(webview.id()) == focused_widget)
+                    .any(|webview| egui::Id::unique(webview.id()) == focused_widget)
             }) {
                 self.webview_widget_focused = false;
             }
@@ -1047,8 +1046,8 @@ impl Gui {
             if let Some(status_text) = &self.status_text {
                 egui::Tooltip::always_open(
                     ctx.clone(),
-                    LayerId::new(Order::Tooltip, Id::new("tooltip")),
-                    "tooltip layer".into(),
+                    LayerId::new(Order::Tooltip, Id::unique("tooltip")),
+                    Id::unique("tooltip layer"),
                     webview_rect.right_bottom(),
                 )
                 .show(|ui| ui.add(Label::new(status_text.clone()).extend()));
@@ -1059,8 +1058,8 @@ impl Gui {
             {
                 egui::Tooltip::always_open(
                     ctx.clone(),
-                    LayerId::new(Order::Tooltip, Id::new("embedder_tooltip")),
-                    "embedder tooltip layer".into(),
+                    LayerId::new(Order::Tooltip, Id::unique("embedder_tooltip")),
+                    Id::unique("embedder tooltip layer"),
                     webview_rect.right_bottom(),
                 )
                 .at_pointer()
