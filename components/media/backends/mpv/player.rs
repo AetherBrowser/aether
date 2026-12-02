@@ -1638,26 +1638,64 @@ mod tests {
             .collect()
     }
 
+    /// The size and opacity of each frame it is given. The frames themselves are not kept.
+    #[derive(Default, MallocSizeOf)]
+    struct FrameChecks(Vec<((i32, i32), bool)>);
+
+    impl VideoFrameRenderer for FrameChecks {
+        fn render(&mut self, frame: servo_media_player::video::VideoFrame) {
+            let opaque = frame.get_data().chunks(4).all(|pixel| pixel[3] == u8::MAX);
+            self.0
+                .push(((frame.get_width(), frame.get_height()), opaque));
+        }
+    }
+
+    /// The video track of a media: its codec, then its size.
+    struct Video(&'static str, u32, u32);
+
     /// Plays a media to its end through the path Servo uses: `push_data`, the bridge, then
-    /// libmpv, which seeks through `SeekData` when it needs to. Video is not decoded yet
-    /// (`vid=no`): its track must be recognized, and the audio played.
+    /// libmpv, which seeks through `SeekData` when it needs to. Its tracks must be
+    /// recognized. A video is decoded and rendered as for a `<video>` element: at least one
+    /// frame must come before the end, each opaque and at the size of the video. Frames are
+    /// not counted, as libmpv drops late ones (`framedrop=vo`).
     ///
     /// In real time, as a page plays it: with `ao-null-untimed`, libmpv plays a short media
     /// within one iteration of its loop, and reports none of its property changes.
-    fn plays_to_its_end(path: &str, audio_codec: &str, video_codec: Option<&str>) {
+    fn plays_to_its_end(path: &str, audio_codec: Option<&str>, video: Option<Video>) {
         let data = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
             .unwrap_or_else(|error| panic!("cannot read {path}: {error}"));
-        let (player, events) = player_with_events();
+        let frames = Arc::new(Mutex::new(FrameChecks::default()));
+        let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = frames.clone();
+        let (sender, events) = GenericCallback::new_blocking().unwrap();
+        let player = MpvPlayer::new(
+            0,
+            ClientContextId::build(1, 1),
+            Weak::new(),
+            Arc::from(options()),
+            sender,
+            video.as_ref().map(|_| Arc::downgrade(&renderer)),
+        );
         let servo = FakeServo::load(&player, events, data, true);
 
-        assert_eq!(servo.metadata.audio_tracks.len(), 1, "{path}");
         assert_eq!(
-            servo.metadata.video_tracks.len(),
-            usize::from(video_codec.is_some()),
+            servo.metadata.audio_tracks.len(),
+            usize::from(audio_codec.is_some()),
             "{path}"
         );
-        let mut expected = vec![("audio".to_owned(), audio_codec.to_owned())];
-        expected.extend(video_codec.map(|codec| ("video".to_owned(), codec.to_owned())));
+        assert_eq!(
+            servo.metadata.video_tracks.len(),
+            usize::from(video.is_some()),
+            "{path}"
+        );
+        let mut expected: Vec<_> = audio_codec
+            .map(|codec| ("audio".to_owned(), codec.to_owned()))
+            .into_iter()
+            .chain(
+                video
+                    .as_ref()
+                    .map(|Video(codec, ..)| ("video".to_owned(), (*codec).to_owned())),
+            )
+            .collect();
         let mut codecs = track_codecs(player.handle.get().unwrap());
         codecs.sort();
         expected.sort();
@@ -1671,79 +1709,156 @@ mod tests {
             &format!("the end of {path}"),
             |event| matches!(event, PlayerEvent::EndOfStream),
         );
+
+        let Some(Video(_, width, height)) = video else {
+            return;
+        };
+        assert_eq!(
+            (servo.metadata.width, servo.metadata.height),
+            (width, height),
+            "{path}"
+        );
+        let frames = frames.lock().unwrap();
+        assert!(!frames.0.is_empty(), "no frame of {path} before its end");
+        let size = (width as i32, height as i32);
+        for (index, &(frame_size, opaque)) in frames.0.iter().enumerate() {
+            assert_eq!(frame_size, size, "frame {index} of {path}");
+            assert!(opaque, "frame {index} of {path} is not opaque");
+        }
     }
 
     #[test]
     fn mp3_plays() {
-        plays_to_its_end(&format!("{WPT}media/sine440.mp3"), "mp3", None);
+        plays_to_its_end(&format!("{WPT}media/sine440.mp3"), Some("mp3"), None);
     }
 
     #[test]
     fn aac_in_mp4_plays() {
         plays_to_its_end(
             &format!("{WPT}media-source/mp4/test-a-128k-44100Hz-1ch.mp4"),
-            "aac",
+            Some("aac"),
             None,
         );
     }
 
     #[test]
     fn raw_aac_plays() {
-        plays_to_its_end(&format!("{WPT}webcodecs/sfx.adts"), "aac", None);
+        plays_to_its_end(&format!("{WPT}webcodecs/sfx.adts"), Some("aac"), None);
     }
 
     #[test]
     fn flac_plays() {
-        plays_to_its_end(&format!("{WPT}webcodecs/sfx.flac"), "flac", None);
+        plays_to_its_end(&format!("{WPT}webcodecs/sfx.flac"), Some("flac"), None);
     }
 
     #[test]
     fn wav_plays() {
-        plays_to_its_end(&format!("{WPT}media/speech.wav"), "pcm_s16le", None);
+        plays_to_its_end(&format!("{WPT}media/speech.wav"), Some("pcm_s16le"), None);
     }
 
     #[test]
     fn opus_plays() {
-        plays_to_its_end(&format!("{WPT}webcodecs/sfx-opus.ogg"), "opus", None);
+        plays_to_its_end(&format!("{WPT}webcodecs/sfx-opus.ogg"), Some("opus"), None);
     }
 
     #[test]
     fn ogg_vorbis_plays() {
-        plays_to_its_end(&format!("{WPT}media/sound_5.oga"), "vorbis", None);
+        plays_to_its_end(&format!("{WPT}media/sound_5.oga"), Some("vorbis"), None);
     }
 
     #[test]
     fn h264_mp4_plays() {
-        plays_to_its_end(&format!("{WPT}media/movie_5.mp4"), "aac", Some("h264"));
+        plays_to_its_end(
+            &format!("{WPT}media/movie_5.mp4"),
+            Some("aac"),
+            Some(Video("h264", 320, 240)),
+        );
     }
 
     #[test]
     fn mp4_with_its_index_at_the_end_plays() {
         // libmpv must read the index (`moov`) at the end before playing. The file is small
         // enough for libmpv to buffer it whole, so this does not go through `SeekData`.
-        plays_to_its_end(&format!("{WPT}media/test-1s.mp4"), "aac", Some("h264"));
+        plays_to_its_end(
+            &format!("{WPT}media/test-1s.mp4"),
+            Some("aac"),
+            Some(Video("h264", 320, 240)),
+        );
     }
 
     #[test]
     fn vp8_webm_plays() {
         plays_to_its_end(
             &format!("{WPT}media/test-av-384k-44100Hz-1ch-320x240-30fps-10kfr.webm"),
-            "vorbis",
-            Some("vp8"),
+            Some("vorbis"),
+            Some(Video("vp8", 320, 240)),
         );
     }
 
     #[test]
     fn vp9_webm_plays() {
-        plays_to_its_end(&format!("{WPT}media/A4.webm"), "opus", Some("vp9"));
+        plays_to_its_end(
+            &format!("{WPT}media/A4.webm"),
+            Some("opus"),
+            Some(Video("vp9", 320, 240)),
+        );
     }
 
     #[test]
     fn av1_mp4_plays() {
         plays_to_its_end(
             &format!("{WPT}speculation-rules/prerender/resources/bear-av1-opus.mp4"),
-            "opus",
-            Some("av1"),
+            Some("opus"),
+            Some(Video("av1", 320, 240)),
+        );
+    }
+
+    /// One-second clips for the formats no media of tests/wpt has, made with FFmpeg 9:
+    /// ```sh
+    /// ffmpeg -f lavfi -i testsrc=size=160x120:rate=15:duration=1 \
+    ///   -f lavfi -i sine=frequency=440:sample_rate=22050:duration=1 \
+    ///   -map_metadata -1 -fflags +bitexact -c:v libtheora -q:v 0 -g 15 \
+    ///   -c:a libvorbis -ac 1 -q:a 0 theora-vorbis.ogv
+    /// ffmpeg -f lavfi -i testsrc=size=160x120:rate=15:duration=1 \
+    ///   -f lavfi -i sine=frequency=440:sample_rate=48000:duration=1 \
+    ///   -map_metadata -1 -fflags +bitexact -c:v libx264 -preset veryslow -crf 35 \
+    ///   -pix_fmt yuv420p -g 15 -c:a libopus -ac 1 -b:a 16k h264-opus.mkv
+    /// ```
+    const FIXTURES: &str = "tests/media/";
+
+    #[test]
+    fn theora_ogg_plays() {
+        plays_to_its_end(
+            &format!("{FIXTURES}theora-vorbis.ogv"),
+            Some("vorbis"),
+            Some(Video("theora", 160, 120)),
+        );
+    }
+
+    #[test]
+    fn h264_matroska_plays() {
+        plays_to_its_end(
+            &format!("{FIXTURES}h264-opus.mkv"),
+            Some("opus"),
+            Some(Video("h264", 160, 120)),
+        );
+    }
+
+    #[test]
+    fn hevc_mp4_plays() {
+        // Some FFmpeg builds have no HEVC decoder, e.g. Fedora's ffmpeg-free.
+        let hevc = crate::capabilities::Capabilities::probe()
+            .unwrap()
+            .can_play_type("video/mp4; codecs=\"hvc1\"");
+        if hevc != servo_media::SupportsMediaType::Probably {
+            println!("Skipped: the linked FFmpeg cannot decode HEVC");
+            return;
+        }
+        // A video without audio.
+        plays_to_its_end(
+            &format!("{WPT}webcodecs/h265.mp4"),
+            None,
+            Some(Video("hevc", 320, 240)),
         );
     }
 
