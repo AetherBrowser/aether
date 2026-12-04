@@ -5,8 +5,8 @@
 //! Application hamburger menu. Add new entries in [`AppMenu::root_page`].
 
 use egui::{
-    Button, CornerRadius, Id, Label, Popup, PopupCloseBehavior, RectAlign, Sense, Stroke,
-    Role, TextWrapMode, Vec2, WidgetInfo, vec2,
+    Button, CornerRadius, Id, Label, Popup, PopupCloseBehavior, RectAlign, Role, Sense, Stroke,
+    TextWrapMode, Vec2, WidgetInfo, vec2,
 };
 use euclid::Point2D;
 use servo::DeviceIndependentPixel;
@@ -488,11 +488,13 @@ mod tests {
         let mut found = false;
         for y in (0..160).step_by(8) {
             let mut action = None;
-            finish_ui(ctx.run_ui(screen_input(click(egui::pos2(40.0, y as f32))), |ui| {
-                let mut menu = AppMenu::default();
-                menu.page = AppMenuPage::MoreTools;
-                action = menu.more_tools_page(ui, &mut icons, true);
-            }));
+            finish_ui(
+                ctx.run_ui(screen_input(click(egui::pos2(40.0, y as f32))), |ui| {
+                    let mut menu = AppMenu::default();
+                    menu.page = AppMenuPage::MoreTools;
+                    action = menu.more_tools_page(ui, &mut icons, true);
+                }),
+            );
             if matches!(action, Some(BrowserAction::ToggleDeveloperTools)) {
                 found = true;
                 break;

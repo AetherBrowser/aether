@@ -1541,9 +1541,11 @@ mod tests {
         assert!(close_button_rect.is_positive());
 
         let mut close_clicked = false;
-        finish_ui(ctx.run_ui(screen_input(click(close_button_rect.center())), |ui| {
-            close_clicked = Gui::show_devtools_dock(ui, &mut icons).close_clicked;
-        }));
+        finish_ui(
+            ctx.run_ui(screen_input(click(close_button_rect.center())), |ui| {
+                close_clicked = Gui::show_devtools_dock(ui, &mut icons).close_clicked;
+            }),
+        );
         assert!(close_clicked);
     }
 

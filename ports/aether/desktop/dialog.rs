@@ -478,8 +478,8 @@ impl Dialog {
                 let mut is_open = true;
 
                 let rect = Self::webview_rect_to_egui_rect(ctx, webview_rect, prompt.position());
-                let area =
-                    egui::Area::new(egui::Id::unique("select-window")).fixed_pos(rect.left_bottom());
+                let area = egui::Area::new(egui::Id::unique("select-window"))
+                    .fixed_pos(rect.left_bottom());
 
                 let mut selected_options = prompt.selected_options();
 
@@ -599,8 +599,8 @@ impl Dialog {
                 let mut is_open = true;
 
                 let rect = Self::webview_rect_to_egui_rect(ctx, webview_rect, prompt.position());
-                let area =
-                    egui::Area::new(egui::Id::unique("select-window")).fixed_pos(rect.left_bottom());
+                let area = egui::Area::new(egui::Id::unique("select-window"))
+                    .fixed_pos(rect.left_bottom());
 
                 let modal = Modal::new(Id::unique("select_element_picker")).area(area);
                 let backdrop_response = modal

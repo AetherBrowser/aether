@@ -49,9 +49,7 @@ def list_commits_since(repo: str, since: str) -> list[dict[str, Any]]:
     found = []
     page = 1
     while True:
-        commits = gh_get(
-            f"https://api.github.com/repos/{repo}/commits?sha=main&per_page=100&page={page}"
-        )
+        commits = gh_get(f"https://api.github.com/repos/{repo}/commits?sha=main&per_page=100&page={page}")
         if not commits:
             break
         for commit in commits:
