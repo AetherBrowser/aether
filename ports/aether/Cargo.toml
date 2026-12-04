@@ -89,6 +89,7 @@ webxr = ["servo/webxr"]
 [dependencies]
 accesskit = { workspace = true }
 aether-places = { workspace = true }
+base64 = { workspace = true }
 bpaf = { workspace = true, features = ["derive"] }
 cfg-if = { workspace = true }
 crossbeam-channel = { workspace = true }
@@ -101,6 +102,7 @@ keyboard-types = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
 mime_guess = { workspace = true }
+pixels = { workspace = true }
 raw-window-handle = { workspace = true }
 rustls = { workspace = true, features = ["aws-lc-rs"] }
 servo = { workspace = true, features = ["background_hang_monitor", "bluetooth", "geolocation", "testbinding"], default-features = false }
