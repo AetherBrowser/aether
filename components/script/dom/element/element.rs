@@ -31,7 +31,7 @@ use js::realm::CurrentRealm;
 use js::rust::HandleObject;
 use layout_api::{
     ACCESSKIT_ROLE_TO_ARIA_ROLE, AccessibilityDamage, LayoutDamage, QueryMsg,
-    ScrollContainerQueryFlags, StyleData, TextAreaSize, with_layout_state,
+    ScrollContainerQueryFlags, StyleData, with_layout_state,
 };
 use net_traits::ReferrerPolicy;
 use net_traits::request::{CorsSettings, CredentialsMode};
@@ -1427,36 +1427,6 @@ impl<'dom> LayoutDom<'dom, Element> {
             ));
         }
 
-        // Textual input, specifically text entry and domain specific input has
-        // a default preferred size.
-        //
-        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-a-text-entry-widget>
-        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-domain-specific-widgets>
-        let size = self
-            .downcast::<HTMLInputElement>()
-            .and_then(|input_element| {
-                // FIXME(pcwalton): More use of atoms, please!
-                match self.get_attr_val_for_layout(&ns!(), &local_name!("type")) {
-                    Some("hidden") | Some("range") | Some("color") | Some("checkbox") |
-                    Some("radio") | Some("file") | Some("submit") | Some("image") |
-                    Some("reset") | Some("button") => None,
-                    // Others
-                    _ => match input_element.size_for_layout() {
-                        0 => None,
-                        s => Some(s as i32),
-                    },
-                }
-            });
-
-        if let Some(size) = size {
-            let value = specified::NoCalcLength::from_servo_character_width(size);
-            push(PropertyDeclaration::Width(
-                specified::Size::LengthPercentage(NonNegative(
-                    specified::LengthPercentage::Length(value),
-                )),
-            ));
-        }
-
         let width = if let Some(this) = self.downcast::<HTMLEmbedElement>() {
             this.width()
         } else if let Some(this) = self.downcast::<HTMLIFrameElement>() {
@@ -1688,14 +1658,6 @@ impl<'dom> LayoutDom<'dom, Element> {
         // Don't panic since `display` can cause this to be called on arbitrary elements.
         self.downcast::<HTMLTableCellElement>()
             .and_then(|element| element.get_rowspan())
-    }
-
-    pub(crate) fn get_textarea_size(self) -> Option<TextAreaSize> {
-        self.downcast::<HTMLTextAreaElement>()
-            .map(|element| TextAreaSize {
-                rows: element.get_rows(),
-                columns: element.get_cols(),
-            })
     }
 
     #[inline]
@@ -5931,32 +5893,32 @@ impl Element {
 
         // Step 2. Let nodes be removedNode’s shadow-including inclusive descendants that have
         // their fullscreen flag set, in shadow-including tree order.
-        let nodes: Vec<DomRoot<Element>> = self
+        rooted_vec!(let nodes <- self
             .upcast::<Node>()
-            .traverse_preorder(ShadowIncluding::Yes)
-            .filter_map(DomRoot::downcast::<Element>)
+            .traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::Yes)
+            .filter_map(UnrootedDom::downcast::<Element>)
             .filter(|element| element.fullscreen_flag())
-            .collect();
+            .map(|element| (*element).clone()));
 
         // Step 3. For each node in nodes:
-        for node in nodes {
+        for node in nodes.iter() {
             // Step 3.1. If node is document’s fullscreen element, exit fullscreen document.
-            if document.overlay_handler().fullscreen_element().as_deref() == Some(&*node) {
+            if document.overlay_handler().fullscreen_element().as_deref() == Some(node) {
                 let _ = document.overlay_handler().exit_fullscreen(cx);
             }
             // Step 3.2. Otherwise, unfullscreen node.
             else {
                 document
                     .overlay_handler()
-                    .unfullscreen_an_element(cx.no_gc(), &node);
+                    .unfullscreen_an_element(cx.no_gc(), node);
             }
 
             // Step 3.3. If document’s top layer contains node, remove from the top layer
             // immediately given node.
-            if document.overlay_handler().top_layer_contains(&node) {
+            if document.overlay_handler().top_layer_contains(node) {
                 document
                     .overlay_handler()
-                    .remove_an_element_from_the_top_layer_immediately(&node, cx.no_gc());
+                    .remove_an_element_from_the_top_layer_immediately(node, cx.no_gc());
             }
         }
     }
@@ -6068,12 +6030,30 @@ impl Element {
         !document.is_fully_active() || (!self.is::<HTMLAnchorElement>() && !self.is_connected())
     }
 
-    pub(crate) fn get_computed_role(&self, cx: &mut JSContext) -> Option<DOMString> {
-        let accesskit_node = self
+    pub(crate) fn get_computed_label(&self, cx: &mut JSContext) -> String {
+        let Some(accesskit_node) = self
             .owner_window()
-            .accesskit_node_query(cx, self.upcast::<Node>().to_trusted_node_address())?;
-        let aria_role = ACCESSKIT_ROLE_TO_ARIA_ROLE.get(&accesskit_node.role())?;
-        Some(TracedDOMString::from(aria_role.clone()).root())
+            .accesskit_node_query(cx, self.upcast::<Node>().to_trusted_node_address())
+        else {
+            warn!("No accesskit node found for {self:?}");
+            return String::default();
+        };
+
+        accesskit_node.label().map(String::from).unwrap_or_default()
+    }
+
+    pub(crate) fn get_computed_role(&self, cx: &mut JSContext) -> Option<String> {
+        let Some(accesskit_node) = self
+            .owner_window()
+            .accesskit_node_query(cx, self.upcast::<Node>().to_trusted_node_address())
+        else {
+            warn!("No accesskit node found for {self:?}");
+            return None;
+        };
+
+        ACCESSKIT_ROLE_TO_ARIA_ROLE
+            .get(&accesskit_node.role())
+            .map(|atom| atom.to_string())
     }
 }
 
