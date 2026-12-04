@@ -53,11 +53,14 @@ struct BookmarksPublisher {
     notify: Box<dyn Fn() + Send>,
     /// The newest bookmark change that the interface sent and this thread has handled.
     revision: u64,
+    /// Whether the saved bookmarks changed since the last tree sent.
+    stale: bool,
 }
 
 impl BookmarksPublisher {
     /// Sends the saved `tree`.
-    fn publish(&self, tree: Vec<BookmarkNode>) {
+    fn publish(&mut self, tree: Vec<BookmarkNode>) {
+        self.stale = false;
         let _ = self.sender.send(SavedBookmarks {
             urls: bookmarked_urls(&tree),
             tree,
@@ -202,10 +205,11 @@ impl PlacesService {
         let (cleaner_sender, cleaner_receiver) = unbounded();
         let (editor_sender, editor_receiver) = unbounded();
         let (bookmarks_sender, bookmarks) = unbounded();
-        let publisher = BookmarksPublisher {
+        let mut publisher = BookmarksPublisher {
             sender: bookmarks_sender,
             notify: Box::new(notify),
             revision: 0,
+            stale: true,
         };
         let thread = thread::Builder::new()
             .name("Places".to_owned())
@@ -369,7 +373,7 @@ fn run(
                         clean(&mut store, cleaner_request, &mut retention);
                     }
                     for editor_request in editor_receiver.try_iter() {
-                        answer_editor(&mut store, editor_request, &publisher);
+                        answer_editor(&mut store, editor_request, &mut publisher);
                     }
                     return;
                 };
@@ -388,14 +392,18 @@ fn run(
                     return;
                 };
                 write(&mut store, receiver.try_iter().collect(), &mut publisher);
-                answer_editor(&mut store, request, &publisher);
+                answer_editor(&mut store, request, &mut publisher);
             },
             recv(expiration_timer) -> _ => expire_or_warn(&mut store, retention),
         }
     }
 }
 
-fn answer_editor(store: &mut PlacesStore, request: EditorRequest, publisher: &BookmarksPublisher) {
+fn answer_editor(
+    store: &mut PlacesStore,
+    request: EditorRequest,
+    publisher: &mut BookmarksPublisher,
+) {
     let (edited, reply) = match request {
         EditorRequest::Read(reply) => (false, reply),
         EditorRequest::Edit(edit, reply) => {
@@ -410,7 +418,10 @@ fn answer_editor(store: &mut PlacesStore, request: EditorRequest, publisher: &Bo
     let result = store
         .bookmark_tree()
         .map_err(|error| format!("Could not read the bookmarks: {error}"));
-    if edited && let Ok(tree) = &result {
+    publisher.stale |= edited;
+    if publisher.stale &&
+        let Ok(tree) = &result
+    {
         publisher.publish(tree.clone());
     }
     let _ = reply.send(result);
@@ -484,7 +495,8 @@ fn write(
     if let Some(revision) = revision {
         publisher.revision = publisher.revision.max(revision);
     }
-    if (icon_changed || commands.iter().any(PlacesCommand::toggles_bookmark)) &&
+    publisher.stale |= icon_changed || commands.iter().any(PlacesCommand::toggles_bookmark);
+    if publisher.stale &&
         let Some(tree) = read_bookmarks(store)
     {
         publisher.publish(tree);
@@ -899,6 +911,36 @@ mod tests {
         .unwrap();
 
         assert_eq!(next_bookmarks(&service, &notifications).revision, 5);
+    }
+
+    #[test]
+    fn an_icon_saved_while_the_tree_cannot_be_read_is_sent_later() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("places.sqlite");
+        let page = Url::parse("https://servo.org/").unwrap();
+        let (service, notifications) = open_notified(path.clone(), Duration::MAX);
+        next_bookmarks(&service, &notifications);
+        service.add_bookmark(page.clone(), None, UNIX_EPOCH, 7);
+        flush(&service);
+        next_bookmarks(&service, &notifications);
+        // A title that is not text makes the reads of the tree fail.
+        let database = Connection::open(&path).unwrap();
+        database
+            .execute_batch(
+                "INSERT INTO bookmarks (id, position, title, date_added, guid)
+                 VALUES (42, 1, x'00', 0, 'guid')",
+            )
+            .unwrap();
+        service.set_bookmark_icon(page.clone(), vec![1, 2]);
+        flush(&service);
+        database
+            .execute_batch("DELETE FROM bookmarks WHERE id = 42")
+            .unwrap();
+
+        service.set_bookmark_icon(page, vec![1, 2]);
+
+        let saved = next_bookmarks(&service, &notifications);
+        assert_eq!(saved.tree[0].icon, Some(vec![1, 2]));
     }
 
     #[test]
