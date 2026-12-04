@@ -258,7 +258,7 @@ stylo_traits = { git = "https://github.com/servo/stylo", rev = "d040a61bf8c96651
 surfman = "0.14.0"
 svgtypes = "0.16"
 swapper = "0.1"
-syn = { version = "2", default-features = false, features = ["clone-impls", "derive", "parsing"] }
+syn = { version = "3", default-features = false, features = ["clone-impls", "derive", "parsing"] }
 synstructure = "0.13"
 sys-locale = "0.3"
 taffy = { version = "0.16.1", default-features = false, features = ["calc", "grid", "std"] }
