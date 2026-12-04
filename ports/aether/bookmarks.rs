@@ -10,6 +10,7 @@ use aether_places::without_credentials;
 use image::codecs::png::PngEncoder;
 use image::imageops::{self, FilterType};
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
+use pixels::unmultiply_inplace;
 use servo::{Image, PixelFormat};
 use url::Url;
 
@@ -124,6 +125,8 @@ fn encode_icon(width: u32, height: u32, rgba: Vec<u8>) -> Option<Vec<u8>> {
         let scaled = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
         image = imageops::resize(&image, scaled(width), scaled(height), FilterType::Triangle);
     }
+    // Servo premultiplies the colors by the alpha, a PNG does not.
+    unmultiply_inplace::<false>(&mut image);
     let mut png = Vec::new();
     PngEncoder::new(&mut png)
         .write_image(
@@ -271,6 +274,13 @@ mod tests {
     fn reduced_icons_keep_their_proportions() {
         assert_eq!(encoded_size(64, 32), (32, 16));
         assert_eq!(encoded_size(40, 400), (3, 32));
+    }
+
+    #[test]
+    fn semitransparent_colors_are_saved_without_the_alpha() {
+        let png = encode_icon(1, 1, vec![128, 0, 0, 128]).unwrap();
+        let image = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(image.as_raw(), &[255, 0, 0, 128]);
     }
 
     #[test]
