@@ -214,6 +214,23 @@ jobs:
           name: ${{ inputs.uploaded-artifact-name }}
           path: target/${{ inputs.profile }}/servo-tech-demo.tar.gz
           if-no-files-found: error
+      - name: Package deb and rpm
+        env:
+          RELEASE_TAG: ${{ inputs.release-tag }}
+        run: |
+          ./etc/ci/package_linux_distros.sh \
+            "${{ inputs.arch }}" \
+            "target/${{ inputs.profile }}/servo-tech-demo.tar.gz" \
+            "target/${{ inputs.profile }}/dist"
+      - name: Upload deb and rpm
+        uses: actions/upload-artifact@v7
+        id: upload-distro
+        with:
+          name: ${{ inputs.uploaded-artifact-name }}-distro
+          path: |
+            target/${{ inputs.profile }}/dist/*.deb
+            target/${{ inputs.profile }}/dist/*.rpm
+          if-no-files-found: error
       # Rebuild with `tracing-perfetto` for perf-analysis. This reuses the cargo
       # cache from the build above, so only the crates affected by the feature are
       # recompiled. It is kept separate from the packaged artifact so that the
@@ -238,7 +255,7 @@ jobs:
         id: artifact_ids
         shell: bash
         run: |
-          echo "artifact_ids=${{steps.upload-tarball.outputs.artifact-id}}" >> $GITHUB_OUTPUT
+          echo "artifact_ids=${{steps.upload-tarball.outputs.artifact-id}},${{steps.upload-distro.outputs.artifact-id}}" >> $GITHUB_OUTPUT
 
   build-libservo:
     if: ${{ inputs.build-libservo }}
