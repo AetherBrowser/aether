@@ -56,7 +56,9 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::Window;
 
 use crate::desktop::event_loop::AppEvent;
-use crate::desktop::find_bar::{FindBar, FindBarCommand, find_script, parse_find_count, step_match};
+use crate::desktop::find_bar::{
+    FindBar, FindBarCommand, find_script, parse_find_count, step_match,
+};
 use crate::desktop::headed_window::{self, TOOLTIP_DELAY};
 use crate::desktop::icons::{
     LOCATION_BUTTON_SIZE, NAVIGATION_CONTROL_SIZE, TOOLBAR_BUTTON_CORNER_RADIUS, ToolbarIcon,

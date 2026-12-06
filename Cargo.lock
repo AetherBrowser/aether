@@ -213,7 +213,7 @@ dependencies = [
  "flate2",
  "futures",
  "gilrs",
- "glow",
+ "glow 0.17.0",
  "headers",
  "hilog",
  "hitrace",
