@@ -101,7 +101,7 @@ pub(crate) fn open_places(
     opts: &Opts,
     waker: Box<dyn EventLoopWaker>,
 ) -> (PlacesService, HistoryPage) {
-    let config_dir = opts.config_dir.clone().filter(|_| !opts.temporary_storage);
+    let config_dir = opts.storage_directory.clone();
     let retention_days = config_dir
         .as_deref()
         .map_or(DEFAULT_RETENTION_DAYS, load_retention_days);

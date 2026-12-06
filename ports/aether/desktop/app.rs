@@ -84,14 +84,14 @@ impl App {
     /// Initialize Application once event loop start running.
     pub fn init(&mut self, active_event_loop: Option<&ActiveEventLoop>) {
         crate::search::install_search_engines(
-            self.opts.config_dir.clone(),
+            self.servoshell_preferences.config_directory.clone(),
             self.servoshell_preferences.search_engines.clone(),
         );
         crate::home::install_home_settings(
-            self.opts.config_dir.clone(),
+            self.servoshell_preferences.config_directory.clone(),
             self.servoshell_preferences.home_settings.clone(),
         );
-        crate::content_filter::install_content_filter(self.opts.config_dir.clone());
+        crate::content_filter::install_content_filter(self.opts.storage_directory.clone());
 
         let (places, history_page) = open_places(&self.opts, self.waker.clone());
 
@@ -311,7 +311,7 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        if !self.preferences.network_http_disk_cache.is_empty() &&
+        if self.preferences.network_http_disk_cache_enabled &&
             let AppState::Teardown(state) = &self.state
         {
             state.servo.network_manager().store_http_cache_to_disk();

@@ -65,9 +65,7 @@ import org.servo.servoview.LoadingState
 import org.servo.servoview.Servo
 import org.servo.servoview.ServoNavigator
 
-class MainActivity : ComponentActivity(), Servo.Client {
-    private var alertMessage by mutableStateOf<String?>(null)
-
+class MainActivity : ComponentActivity() {
     private class Settings(preferences: SharedPreferences) {
         var experimental = preferences.getBoolean("experimental", false)
     }
@@ -192,6 +190,7 @@ class MainActivity : ComponentActivity(), Servo.Client {
             ) { innerPadding ->
                 var title by remember { mutableStateOf<String?>(null) }
                 var url by remember { mutableStateOf<String?>(null) }
+                var alertMessage by remember { mutableStateOf<String?>(null) }
                 Servo(
                     experimentalModeEnabled = experimentalModeEnabled,
                     args = intent.getStringExtra("servoargs"),
@@ -204,7 +203,7 @@ class MainActivity : ComponentActivity(), Servo.Client {
                         urlTextFieldState.edit { replace(0, length, locationText(it)) }
                         url = it
                     },
-                    client = this,
+                    onAlert = { alertMessage = it },
                     navigator = navigator,
                     modifier = Modifier.padding(innerPadding).focusRequester(servoFocusRequester),
                 )
@@ -221,15 +220,15 @@ class MainActivity : ComponentActivity(), Servo.Client {
                     }
                 }
                 LaunchedEffect(servoFocusRequester) { servoFocusRequester.requestFocus() }
-                alertMessage?.let { alertMessage ->
+                alertMessage?.let {
                     AlertDialog(
-                        onDismissRequest = { this.alertMessage = null },
+                        onDismissRequest = { alertMessage = null },
                         confirmButton = {
-                            TextButton(onClick = { this.alertMessage = null }) {
+                            TextButton(onClick = { alertMessage = null }) {
                                 Text(stringResource(android.R.string.ok))
                             }
                         },
-                        text = { Text(alertMessage) },
+                        text = { Text(it) },
                     )
                 }
             }
@@ -268,10 +267,6 @@ class MainActivity : ComponentActivity(), Servo.Client {
         historyActivityResultLauncher: ActivityResultLauncher<Intent>,
     ) {
         historyActivityResultLauncher.launch(Intent(this, HistoryActivity::class.java))
-    }
-
-    override fun onAlert(message: String) {
-        alertMessage = message
     }
 
     /** Location-bar text: empty on the new tab and blank pages, as on desktop. */

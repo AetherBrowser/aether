@@ -318,14 +318,14 @@ impl App {
     #[servo::servo_tracing::instrument(skip_all, name = "App::new", level = "info")]
     pub(super) fn new(init: AppInitOptions) -> Rc<Self> {
         crate::home::install_home_settings(
-            init.opts.config_dir.clone(),
+            init.servoshell_preferences.config_directory.clone(),
             init.servoshell_preferences.home_settings.clone(),
         );
         crate::search::install_search_engines(
-            init.opts.config_dir.clone(),
+            init.servoshell_preferences.config_directory.clone(),
             init.servoshell_preferences.search_engines.clone(),
         );
-        crate::content_filter::install_content_filter(init.opts.config_dir.clone());
+        crate::content_filter::install_content_filter(init.opts.storage_directory.clone());
         let (places, _) = open_places(&init.opts, init.event_loop_waker.clone());
         let mut protocol_registry = ProtocolRegistry::default();
         let _ = protocol_registry.register("about", protocols::ServoProtocolHandler);
