@@ -115,9 +115,7 @@ pub(crate) fn process_box_area_request(
 
         // `Rect::zero()` is not the identity of `union`: folding from it pulls every box
         // back to the origin, so a target past the first screen only scrolls partway.
-        let Some(first) = rects.next() else {
-            return None;
-        };
+        let first = rects.next()?;
         let rect_union = rects.fold(first, |unioned_rect, rect| rect.union(&unioned_rect));
 
         if !inclusion.contains(BoxAreaInclusion::Transforms) {
@@ -1447,7 +1445,7 @@ fn collect_text_offset_rect(
     match fragment {
         Fragment::LayoutRoot(layout_root) => {
             let inner = layout_root.inner();
-            collect_text_offset_rect(&*inner, parent_origin, node, offset, spatial, best);
+            collect_text_offset_rect(inner, parent_origin, node, offset, spatial, best);
         },
         Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
             let origin = parent_origin + box_fragment.content_rect().origin.to_vector();

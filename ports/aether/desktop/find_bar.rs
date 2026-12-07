@@ -352,7 +352,7 @@ mod tests {
         bar.open();
         let mut closed = false;
         let _ = ctx.run_ui(input(vec![]), |ui| {
-            let (_, command) = bar.show(ui, &mut icons, egui::Id::new("find_bar_query"));
+            let (_, command) = bar.show(ui, &mut icons, egui::Id::unique("find_bar_query"));
             let _ = ui.label("");
             closed = command == Some(FindBarCommand::Closed);
         });
@@ -363,7 +363,7 @@ mod tests {
             .close_rect
             .expect("close button rect from the first frame");
         let _ = ctx.run_ui(input(click(close.center())), |ui| {
-            let (_, command) = bar.show(ui, &mut icons, egui::Id::new("find_bar_query"));
+            let (_, command) = bar.show(ui, &mut icons, egui::Id::unique("find_bar_query"));
             closed = command == Some(FindBarCommand::Closed);
         });
         assert!(closed);
