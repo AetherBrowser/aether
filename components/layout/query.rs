@@ -1445,7 +1445,7 @@ fn collect_text_offset_rect(
     match fragment {
         Fragment::LayoutRoot(layout_root) => {
             let inner = layout_root.inner();
-            collect_text_offset_rect(inner, parent_origin, node, offset, spatial, best);
+            collect_text_offset_rect(&inner, parent_origin, node, offset, spatial, best);
         },
         Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
             let origin = parent_origin + box_fragment.content_rect().origin.to_vector();
