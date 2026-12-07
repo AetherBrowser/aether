@@ -399,9 +399,15 @@ impl Range {
         // A range that starts and ends in the same node only covers that node.
         // `following_nodes` never yields the start node, so walking until `end` would
         // otherwise collect every border box in the rest of the document.
+        // Text nodes have no border boxes; their line fragments come from layout.
         if start == end {
             if start.is::<CharacterData>() {
-                return start.border_boxes(cx);
+                return start.owner_window().text_range_rects(
+                    cx,
+                    &start,
+                    self.start_offset(),
+                    self.end_offset(),
+                );
             }
             let start_offset = self.start_offset();
             let end_offset = self.end_offset();
@@ -412,7 +418,15 @@ impl Range {
                     let index = *index as u32;
                     index >= start_offset && index < end_offset
                 })
-                .flat_map(|(_, child)| child.border_boxes(cx))
+                .flat_map(|(_, child)| {
+                    if child.is::<CharacterData>() {
+                        child
+                            .owner_window()
+                            .text_range_rects(cx, &child, 0, child.len())
+                    } else {
+                        child.border_boxes(cx)
+                    }
+                })
                 .collect();
         }
 

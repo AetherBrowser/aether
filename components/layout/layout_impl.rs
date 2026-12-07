@@ -101,7 +101,7 @@ use crate::query::{
     process_current_css_zoom_query, process_effective_overflow_query,
     process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
     process_resolved_font_style_query, process_resolved_style_request,
-    process_scroll_container_query, process_text_offset_rect,
+    process_scroll_container_query, process_text_offset_rect, process_text_range_rects,
 };
 use crate::selection::PositionInInlineFormattingContext;
 use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
@@ -654,6 +654,22 @@ impl Layout for LayoutThread {
             let stacking_context_tree = self.stacking_context_tree.borrow();
             let stacking_context_tree = stacking_context_tree.as_ref()?;
             process_text_offset_rect(fragment_tree, stacking_context_tree, node, offset)
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_text_range_rects(
+        &self,
+        node: TrustedNodeAddress,
+        start: u32,
+        end: u32,
+    ) -> CSSPixelRectVec {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            let Some(fragment_tree) = self.fragment_tree.borrow().clone() else {
+                return vec![];
+            };
+            process_text_range_rects(&fragment_tree, node, start, end)
         })
     }
 

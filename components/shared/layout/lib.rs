@@ -429,6 +429,13 @@ pub trait Layout {
         node: TrustedNodeAddress,
         offset: u32,
     ) -> Option<Rect<Au, CSSPixel>>;
+    /// Border rectangles of the text fragments of `node` overlapping DOM offsets `[start, end)`.
+    fn query_text_range_rects(
+        &self,
+        node: TrustedNodeAddress,
+        start: u32,
+        end: u32,
+    ) -> CSSPixelRectVec;
     /// Find the text segment of the given [`SegmentGranularity`] at the given `offset` in the
     /// given node. Returns `None` when `node` is not a text node or due to any other failure.
     fn query_text_segment(
