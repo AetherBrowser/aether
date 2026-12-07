@@ -129,14 +129,17 @@ impl Document {
                 combined_utf16 += length;
             }
             let mut from = 0usize;
+            let mut from_utf16 = 0u32;
             while from < combined.len() {
                 let Some(at) = combined[from..].find(&needle) else {
                     break;
                 };
                 let at = from + at;
-                let utf16_at = utf16_len(&combined[..at]);
+                from_utf16 += utf16_len(&combined[from..at]);
+                let utf16_at = from_utf16;
                 let utf16_end = utf16_at + utf16_len(&needle);
                 from = at + needle.len();
+                from_utf16 = utf16_end;
                 let Some(start) = locate(&segs, combined_utf16, utf16_at) else {
                     continue;
                 };
