@@ -104,7 +104,7 @@ impl Document {
         let no_gc = unsafe { NoGC::new() };
         let runs = text_runs(body_node, &text_nodes, &mut styles, &no_gc);
 
-        let needle = query.to_lowercase();
+        let needle = fold(query).lower;
         let mut hits = Vec::new();
         let mut chosen: Option<Hit> = None;
         let mut chosen_index = 0u32;
@@ -551,7 +551,11 @@ fn fold(text: &str) -> Folded {
     let mut map = Vec::new();
     let mut origin = 0u32;
     for ch in text.chars() {
-        let folded: String = ch.to_lowercase().collect();
+        // Word-final sigma (ς) and capital sigma (Σ → σ) must compare equal.
+        let folded: String = ch
+            .to_lowercase()
+            .map(|unit| if unit == 'ς' { 'σ' } else { unit })
+            .collect();
         for unit in folded.encode_utf16() {
             let _ = unit;
             map.push(origin);
