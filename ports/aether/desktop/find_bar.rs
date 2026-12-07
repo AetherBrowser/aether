@@ -309,6 +309,11 @@ fn select_all(ctx: &egui::Context, id: egui::Id, query: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// egui 0.38 panics in debug if a frame's texture updates are dropped unused.
+    fn finish_ui(mut output: egui::FullOutput) {
+        output.textures_delta.clear();
+    }
+
     use super::*;
 
     #[test]
@@ -351,21 +356,21 @@ mod tests {
         bar.query = "servo".into();
         bar.open();
         let mut closed = false;
-        let _ = ctx.run_ui(input(vec![]), |ui| {
+        finish_ui(ctx.run_ui(input(vec![]), |ui| {
             let (_, command) = bar.show(ui, &mut icons, egui::Id::unique("find_bar_query"));
             let _ = ui.label("");
             closed = command == Some(FindBarCommand::Closed);
-        });
+        }));
         assert!(bar.is_open());
         assert!(!closed);
 
         let close = bar
             .close_rect
             .expect("close button rect from the first frame");
-        let _ = ctx.run_ui(input(click(close.center())), |ui| {
+        finish_ui(ctx.run_ui(input(click(close.center())), |ui| {
             let (_, command) = bar.show(ui, &mut icons, egui::Id::unique("find_bar_query"));
             closed = command == Some(FindBarCommand::Closed);
-        });
+        }));
         assert!(closed);
         assert!(!bar.is_open());
         assert_eq!(bar.query(), "servo");
