@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
+
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 # Build .deb and .rpm from the Linux tarball produced by `./mach package`.
-set -euo pipefail
+set -o errexit
+set -o nounset
+set -o pipefail
 
 ARCH="${1:?architecture (x86_64 or arm64)}"
 TARBALL="${2:?path to servo-tech-demo.tar.gz}"
