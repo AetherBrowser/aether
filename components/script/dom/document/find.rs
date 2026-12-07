@@ -229,8 +229,8 @@ impl Document {
 /// Scroll the match the way Firefox does. The end marker is the point that must land on
 /// screen: the rectangle from the start of a long line to the match would only move the
 /// view part of the way. That point is centered vertically when it is not fully visible,
-/// and shifted horizontally only far enough to bring it inside. A match already on screen
-/// stays where it is.
+/// and shifted horizontally only far enough to bring it inside, with a margin so it
+/// does not sit on the window edge. A match already inside that margin stays where it is.
 fn scroll_match(
     cx: &mut JSContext,
     document: &Document,
@@ -331,7 +331,7 @@ fn scroll_to_rect(cx: &mut JSContext, anchor: &Element, rect: Rect<Au, CSSPixel>
             Au::from_f32_px(-scroll.x),
             Au::from_f32_px(-scroll.y),
         ));
-        let position = current.determine_find_scroll_position(cx, visible);
+        let position = current.determine_find_scroll_position(cx, with_scroll_margin(visible));
         if position != current.scroll_position(cx) {
             current.scroll_to(cx, position, ScrollBehavior::Auto);
         }
@@ -350,11 +350,21 @@ fn scroll_markers(
         let Some(rect) = match_rect(cx, start, end) else {
             break;
         };
-        let position = current.determine_find_scroll_position(cx, rect);
+        let position = current.determine_find_scroll_position(cx, with_scroll_margin(rect));
         if position != current.scroll_position(cx) {
             current.scroll_to(cx, position, ScrollBehavior::Auto);
         }
     }
+}
+
+/// Space kept between a match and the scrollport edge. Without it, the nearest-edge
+/// scroll parks the caret on the window border, and a match already fully visible
+/// never moves even when it sits under that border.
+const FIND_SCROLL_MARGIN_PX: f32 = 64.0;
+
+fn with_scroll_margin(rect: Rect<Au, CSSPixel>) -> Rect<Au, CSSPixel> {
+    let margin = Au::from_f32_px(FIND_SCROLL_MARGIN_PX);
+    rect.inflate(margin, margin)
 }
 
 /// Rectangle covering the markers that were passed. Find passes only the end marker,
