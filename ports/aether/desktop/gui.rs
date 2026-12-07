@@ -1006,9 +1006,21 @@ impl Gui {
                         let index = match command {
                             FindBarCommand::Closed => 0,
                             FindBarCommand::QueryChanged => 1,
-                            FindBarCommand::Next => step_match(bar.active(), bar.total(), true),
+                            FindBarCommand::Next => {
+                                let index = step_match(bar.active(), bar.total(), true);
+                                // Apply the step now. A second Next before the search
+                                // returns must not target the same match again.
+                                if bar.total() > 0 {
+                                    bar.set_matches(index, bar.total());
+                                }
+                                index
+                            },
                             FindBarCommand::Previous => {
-                                step_match(bar.active(), bar.total(), false)
+                                let index = step_match(bar.active(), bar.total(), false);
+                                if bar.total() > 0 {
+                                    bar.set_matches(index, bar.total());
+                                }
+                                index
                             },
                             FindBarCommand::HighlightChanged | FindBarCommand::Recenter => {
                                 let active = bar.active();
