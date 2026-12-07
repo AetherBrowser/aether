@@ -1047,18 +1047,20 @@ impl Gui {
                         webview.evaluate_javascript(
                             find_script(&query, index, highlight_all, generation),
                             move |result| {
-                                let parsed = match result {
-                                    Ok(JSValue::String(text)) => parse_find_count(&text),
-                                    _ => Some((0, 0)),
+                                // A result that is not `active/total` is a failed search.
+                                // Leave the counter at 0/0 instead of the previous query.
+                                let (active, total) = match result {
+                                    Ok(JSValue::String(text)) => {
+                                        parse_find_count(&text).unwrap_or((0, 0))
+                                    },
+                                    _ => (0, 0),
                                 };
-                                if let Some((active, total)) = parsed {
-                                    let mut pending = outcome.borrow_mut();
-                                    match pending.get(&id) {
-                                        Some((stored, _, _)) if *stored > generation => {},
-                                        _ => {
-                                            pending.insert(id, (generation, active, total));
-                                        },
-                                    }
+                                let mut pending = outcome.borrow_mut();
+                                match pending.get(&id) {
+                                    Some((stored, _, _)) if *stored > generation => {},
+                                    _ => {
+                                        pending.insert(id, (generation, active, total));
+                                    },
                                 }
                                 repaint.request_repaint();
                             },
