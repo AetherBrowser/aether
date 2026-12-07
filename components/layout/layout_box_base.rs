@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
-use euclid::Point2D;
 use layout_api::LayoutDamage;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc as ServoArc;
@@ -16,7 +15,6 @@ use style::computed_values::position::T as Position;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use style::values::specified::align::AlignFlags;
-use style_traits::CSSPixel;
 
 use crate::containing_block::{
     ConstraintSpace, ContainingBlock, ContainingBlockSize, HasQuirkyBlockSize,
@@ -27,9 +25,9 @@ use crate::flow::CollapsibleWithParentStartMargin;
 use crate::formatting_contexts::Baselines;
 use crate::fragment_tree::{
     BaseFragmentInfo, BoxFragment, CollapsedBlockMargins, Fragment, FragmentChildren,
-    FragmentStatus, SpecificLayoutInfo,
+    FragmentStatus, SpecificLayoutInfo, WithLogicalRect,
 };
-use crate::geom::LogicalSides1D;
+use crate::geom::{LogicalRect, LogicalSides1D};
 use crate::positioned::{PositioningContext, relative_adjustement};
 use crate::sizing::{ComputeInlineContentSizes, InlineContentSizesResult, SizeConstraint};
 use crate::traversal::ElementDamageSet;
@@ -294,7 +292,7 @@ impl LayoutBoxBase {
         collapsible_with_parent_start_margin: Option<CollapsibleWithParentStartMargin>,
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
         has_inline_parent: bool,
-    ) -> Option<Arc<BoxFragment>> {
+    ) -> Option<WithLogicalRect<Arc<BoxFragment>>> {
         if self.cached_layout_result_dirty.load(Ordering::Relaxed) {
             return None;
         }
@@ -317,17 +315,14 @@ impl LayoutBoxBase {
             return None;
         }
 
-        let fragment = result.result.fragment.clone();
-        {
-            let mut origin = result.result.original_offset;
-            if self.style.get_box().position == Position::Relative {
-                origin += relative_adjustement(&self.style, containing_block)
-                    .to_physical_offset(containing_block.style.writing_mode)
-            }
-            fragment.base.set_rect_origin(origin);
+        let fragment = result.result.box_fragment.clone();
+        let mut logical_rect = result.result.original_logical_rect;
+        if self.style.get_box().position == Position::Relative {
+            let relative_adjustement = relative_adjustement(&self.style, containing_block);
+            logical_rect.start_corner += relative_adjustement;
         }
 
-        Some(fragment)
+        Some(WithLogicalRect::new(fragment, logical_rect))
     }
 
     pub(crate) fn cache_same_formatting_context_block_layout(
@@ -336,15 +331,12 @@ impl LayoutBoxBase {
         collapsible_with_parent_start_margin: Option<CollapsibleWithParentStartMargin>,
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
         has_inline_parent: bool,
-        fragment: Arc<BoxFragment>,
+        fragment: WithLogicalRect<Arc<BoxFragment>>,
     ) {
-        let mut original_offset;
-        {
-            original_offset = fragment.content_rect().origin;
-            if self.style.get_box().position == Position::Relative {
-                original_offset -= relative_adjustement(&self.style, containing_block)
-                    .to_physical_offset(containing_block.style.writing_mode)
-            }
+        let mut original_logical_rect = fragment.logical_rect;
+        if self.style.get_box().position == Position::Relative {
+            let relative_adjustement = relative_adjustement(&self.style, containing_block);
+            original_logical_rect.start_corner -= relative_adjustement;
         }
 
         self.cached_layout_result_dirty
@@ -353,8 +345,8 @@ impl LayoutBoxBase {
             Some(LayoutResultAndInputs::SameFormattingContextBlock(Box::new(
                 SameFormattingContextBlockLayoutResultAndInputs {
                     result: SameFormattingContextBlockLayoutResult {
-                        fragment,
-                        original_offset,
+                        box_fragment: fragment.fragment,
+                        original_logical_rect,
                     },
                     containing_block_size: containing_block.size.clone(),
                     containing_block_writing_mode: containing_block.style.writing_mode,
@@ -476,8 +468,8 @@ impl IndependentFormattingContextLayoutResultAndInputs {
 #[derive(Clone, MallocSizeOf)]
 pub(crate) struct SameFormattingContextBlockLayoutResult {
     #[conditional_malloc_size_of]
-    pub fragment: Arc<BoxFragment>,
-    original_offset: Point2D<Au, CSSPixel>,
+    box_fragment: Arc<BoxFragment>,
+    original_logical_rect: LogicalRect<Au>,
 }
 
 /// A collection of layout inputs and a cached layout result for a SameFormattingContextBlock for

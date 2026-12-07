@@ -2,7 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::LazyLock;
+
 use app_units::Au;
+use fonts::FontMetricsType;
 use layout_api::{AxesOverflow, LayoutElementType, LayoutNode, LayoutNodeType};
 use malloc_size_of_derive::MallocSizeOf;
 use servo_config::pref;
@@ -25,7 +28,7 @@ use style::values::computed::basic_shape::ClipPath;
 use style::values::computed::image::Image as ComputedImageLayer;
 use style::values::computed::{
     BorderSideWidth, BorderStyle, Inset, ItemPlacement, LengthPercentage, Margin, SelfAlignment,
-    TextWrapMode, WhiteSpaceCollapse,
+    TextWrapMode, TopLayer, WhiteSpaceCollapse,
 };
 use style::values::generics::box_::Perspective;
 use style::values::generics::position::{GenericAspectRatio, PreferredRatio};
@@ -368,6 +371,7 @@ pub(crate) trait ComputedValuesExt {
         &self,
         fragment_flags: FragmentFlags,
     ) -> bool;
+    fn in_top_layer(&self) -> bool;
     fn preferred_aspect_ratio(
         &self,
         natural_aspect_ratio: Option<CSSFloat>,
@@ -396,6 +400,8 @@ pub(crate) trait ComputedValuesExt {
     /// Whether or not this style causes conditional hanging in inline layout
     /// i.e. if it is `white-space-collapse: preserve` and `text-wrap-mode: wrap`.
     fn white_space_may_hang_conditionally(&self) -> bool;
+    /// Get the [`FontMetricsType`] for these [`ComputedValues`] based on the writing mode.
+    fn font_metrics_type(&self) -> FontMetricsType;
 }
 
 impl ComputedValuesExt for ComputedValues {
@@ -404,11 +410,18 @@ impl ComputedValuesExt for ComputedValues {
             match inset {
                 Inset::LengthPercentage(v) => LengthPercentageOrAuto::LengthPercentage(v),
                 Inset::Auto => LengthPercentageOrAuto::Auto,
-                Inset::AnchorFunction(_) => unreachable!("anchor() should be disabled"),
-                Inset::AnchorSizeFunction(_) => unreachable!("anchor-size() should be disabled"),
-                Inset::AnchorContainingCalcFunction(_) => {
-                    unreachable!("anchor() and anchor-size() should be disabled")
-                },
+                // TODO(#50272): Resolve anchors and use anchor position
+                Inset::AnchorFunction(function) => function
+                    .fallback
+                    .as_ref()
+                    .map_or(LengthPercentageOrAuto::Auto, convert),
+                // TODO(#50272): Resolve anchors and use anchor size
+                Inset::AnchorSizeFunction(function) => function
+                    .fallback
+                    .as_ref()
+                    .map_or(LengthPercentageOrAuto::Auto, convert),
+                // TODO(#50272): Resolve anchors and use anchor size in calculation
+                Inset::AnchorContainingCalcFunction(_) => LengthPercentageOrAuto::Auto,
             }
         }
         let position = self.get_position();
@@ -522,11 +535,18 @@ impl ComputedValuesExt for ComputedValues {
 
     fn physical_margin(&self) -> PhysicalSides<LengthPercentageOrAuto<'_>> {
         fn convert(inset: &Margin) -> LengthPercentageOrAuto<'_> {
+            static ZERO: LazyLock<LengthPercentage> = LazyLock::new(LengthPercentage::zero);
             match inset {
                 Margin::LengthPercentage(v) => LengthPercentageOrAuto::LengthPercentage(v),
                 Margin::Auto => LengthPercentageOrAuto::Auto,
-                Margin::AnchorSizeFunction(_) | Margin::AnchorContainingCalcFunction(_) => {
-                    unreachable!("anchor-size() should be disabled")
+                // TODO(#50272): Resolve anchors and use anchor size
+                Margin::AnchorSizeFunction(function) => function
+                    .fallback
+                    .as_ref()
+                    .map_or_else(|| LengthPercentageOrAuto::LengthPercentage(&ZERO), convert),
+                // TODO(#50272): Resolve anchors and use anchor size in calculation
+                Margin::AnchorContainingCalcFunction(_) => {
+                    LengthPercentageOrAuto::LengthPercentage(&ZERO)
                 },
             }
         }
@@ -897,6 +917,14 @@ impl ComputedValuesExt for ComputedValues {
             return true;
         }
 
+        // From <https://drafts.csswg.org/css-position-4/#top-styling>
+        // > Every element rendered in the top layer, as well as its corresponding ::backdrop
+        // > pseudo-element, are rendered with the following qualities:
+        // > - It generates a new stacking context.
+        if self.in_top_layer() {
+            return true;
+        }
+
         // TODO: We need to handle CSS Contain here.
         false
     }
@@ -996,6 +1024,11 @@ impl ComputedValuesExt for ComputedValues {
 
         // TODO: We need to handle CSS Contain here.
         false
+    }
+
+    /// Return true if this style indicates that a box should be in the top layer.
+    fn in_top_layer(&self) -> bool {
+        *self.get__servo_top_layer() == TopLayer::Auto
     }
 
     /// Resolve the preferred aspect ratio for a box that doesn't have a natural
@@ -1187,6 +1220,14 @@ impl ComputedValuesExt for ComputedValues {
     fn white_space_may_hang_conditionally(&self) -> bool {
         *self.get_white_space_collapse() == WhiteSpaceCollapse::Preserve &&
             *self.get_text_wrap_mode() == TextWrapMode::Wrap
+    }
+
+    fn font_metrics_type(&self) -> FontMetricsType {
+        if self.writing_mode.is_horizontal() || self.writing_mode.is_sideways() {
+            FontMetricsType::Horizontal
+        } else {
+            FontMetricsType::Vertical
+        }
     }
 }
 
@@ -1418,6 +1459,7 @@ impl From<stylo::Display> for Display {
                 };
                 return Display::GeneratingBox(DisplayGeneratingBox::LayoutInternal(internal));
             },
+            stylo::DisplayOutside::InternalRuby => unreachable!("Should be disabled behind a pref"),
             // This should not be a value of DisplayInside, but oh well
             // special-case display: contents because we still want it to work despite the early return
             stylo::DisplayOutside::None if inside == stylo::DisplayInside::Contents => {
@@ -1435,7 +1477,6 @@ impl From<stylo::Display> for Display {
             },
             stylo::DisplayInside::Flex => DisplayInside::Flex,
             stylo::DisplayInside::Grid => DisplayInside::Grid,
-            stylo::DisplayInside::GridLanes => unreachable!("Should be disabled behind a pref"),
             stylo::DisplayInside::Table => DisplayInside::Table,
 
             // These should not be values of DisplayInside, but oh well
@@ -1449,6 +1490,16 @@ impl From<stylo::Display> for Display {
             stylo::DisplayInside::TableFooterGroup |
             stylo::DisplayInside::TableRow |
             stylo::DisplayInside::TableCell => unreachable!("Internal DisplayInside found"),
+
+            stylo::DisplayInside::GridLanes |
+            stylo::DisplayInside::Ruby |
+            stylo::DisplayInside::RubyBase |
+            stylo::DisplayInside::RubyBaseContainer |
+            stylo::DisplayInside::RubyText |
+            stylo::DisplayInside::RubyTextContainer |
+            stylo::DisplayInside::WebkitBox => {
+                unreachable!("Should be disabled behind a pref")
+            },
         };
         Display::GeneratingBox(DisplayGeneratingBox::OutsideInside { outside, inside })
     }

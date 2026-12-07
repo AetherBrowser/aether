@@ -27,6 +27,7 @@ use crate::flow::{
 };
 use crate::fragment_tree::{
     BoxFragment, CollapsedBlockMargins, CollapsedMargin, FragmentFlags, PhysicalBoxSides,
+    WithLogicalRect,
 };
 use crate::geom::{LogicalRect, LogicalSides1D, LogicalVec2};
 use crate::layout_box_base::LayoutBoxBase;
@@ -94,7 +95,7 @@ impl SameFormattingContextBlock {
         collapsible_with_parent_start_margin: Option<CollapsibleWithParentStartMargin>,
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
         has_inline_parent: bool,
-    ) -> Arc<BoxFragment> {
+    ) -> WithLogicalRect<Arc<BoxFragment>> {
         let mut allows_caching = sequential_layout_state.is_none();
 
         if allows_caching &&
@@ -111,22 +112,24 @@ impl SameFormattingContextBlock {
         };
 
         let positioning_context_length = positioning_context.len();
-        let fragment = Arc::new(positioning_context.layout_maybe_position_relative_fragment(
-            layout_context,
-            containing_block,
-            &self.base,
-            |positioning_context| {
-                self.layout_in_flow_non_replaced_block_level(
-                    layout_context,
-                    positioning_context,
-                    containing_block,
-                    sequential_layout_state,
-                    collapsible_with_parent_start_margin,
-                    ignore_block_margins_for_stretch,
-                    has_inline_parent,
-                )
-            },
-        ));
+        let fragment = positioning_context
+            .layout_maybe_position_relative_fragment(
+                layout_context,
+                containing_block,
+                &self.base,
+                |positioning_context| {
+                    self.layout_in_flow_non_replaced_block_level(
+                        layout_context,
+                        positioning_context,
+                        containing_block,
+                        sequential_layout_state,
+                        collapsible_with_parent_start_margin,
+                        ignore_block_margins_for_stretch,
+                        has_inline_parent,
+                    )
+                },
+            )
+            .map_fragment(Arc::new);
 
         // We currently do not allow caching `SameFormattingContextBlock` box layout results if they
         // contain absolutely positioned children.
@@ -164,7 +167,7 @@ impl SameFormattingContextBlock {
         collapsible_with_parent_start_margin: Option<CollapsibleWithParentStartMargin>,
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
         has_inline_parent: bool,
-    ) -> BoxFragment {
+    ) -> WithLogicalRect<BoxFragment> {
         let style = &self.base.style;
         let layout_style = self.contents.layout_style(&self.base);
         let containing_block_writing_mode = containing_block.style.writing_mode;
@@ -406,6 +409,10 @@ impl SameFormattingContextBlock {
             sequential_layout_state.adjoin_assign(&CollapsedMargin::new(margin.block_end));
         }
 
+        let content_size = LogicalVec2 {
+            block: block_size,
+            inline: containing_block_for_children.inline_size(),
+        };
         let content_rect = LogicalRect {
             start_corner: LogicalVec2 {
                 block: (pbm.padding.block_start +
@@ -415,10 +422,7 @@ impl SameFormattingContextBlock {
                     pbm.border.inline_start +
                     effective_margin_inline_start,
             },
-            size: LogicalVec2 {
-                block: block_size,
-                inline: containing_block_for_children.inline_size(),
-            },
+            size: content_size,
         };
 
         let mut base_fragment_info = self.base.base_fragment_info;
@@ -434,15 +438,16 @@ impl SameFormattingContextBlock {
             );
         }
 
-        BoxFragment::new(
+        let fragment = BoxFragment::new(
             base_fragment_info,
             style.clone(),
             flow_layout.fragments,
-            content_rect.as_physical_deprecated(containing_block),
+            content_size.to_physical_size(containing_block_writing_mode),
             PhysicalBoxSides::from_pbm(&pbm, margin, containing_block_writing_mode),
             flow_layout.specific_layout_info,
         )
         .with_baselines(flow_layout.baselines)
-        .with_block_level_layout_info(block_margins_collapsed_with_children, clearance)
+        .with_block_level_layout_info(block_margins_collapsed_with_children, clearance);
+        WithLogicalRect::new(fragment, content_rect)
     }
 }

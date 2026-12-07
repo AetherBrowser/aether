@@ -65,11 +65,7 @@ import org.servo.servoview.LoadingState
 import org.servo.servoview.Servo
 import org.servo.servoview.ServoNavigator
 
-class MainActivity : ComponentActivity(), Servo.Client {
-    private val urlTextFieldState = TextFieldState()
-    private var currentUrl: String? = null
-    private var alertMessage by mutableStateOf<String?>(null)
-
+class MainActivity : ComponentActivity() {
     private class Settings(preferences: SharedPreferences) {
         var experimental = preferences.getBoolean("experimental", false)
     }
@@ -77,6 +73,7 @@ class MainActivity : ComponentActivity(), Servo.Client {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val urlTextFieldState = TextFieldState()
         val sharedPreferences = PreferenceManager.getDefaultSharedPreferences(applicationContext)
         val settings = Settings(sharedPreferences)
         val navigator = ServoNavigator()
@@ -192,6 +189,8 @@ class MainActivity : ComponentActivity(), Servo.Client {
                 },
             ) { innerPadding ->
                 var title by remember { mutableStateOf<String?>(null) }
+                var url by remember { mutableStateOf<String?>(null) }
+                var alertMessage by remember { mutableStateOf<String?>(null) }
                 Servo(
                     experimentalModeEnabled = experimentalModeEnabled,
                     args = intent.getStringExtra("servoargs"),
@@ -200,13 +199,17 @@ class MainActivity : ComponentActivity(), Servo.Client {
                     logStr = intent.getStringExtra("servolog"),
                     onLoadingStateChange = { loadingState = it },
                     onTitleChange = { title = it },
-                    client = this,
+                    onUrlChange = {
+                        urlTextFieldState.edit { replace(0, length, locationText(it)) }
+                        url = it
+                    },
+                    onAlert = { alertMessage = it },
                     navigator = navigator,
                     modifier = Modifier.padding(innerPadding).focusRequester(servoFocusRequester),
                 )
                 val historyManager = remember { HistoryManager(this) }
                 if (loadingState == LoadingState.Finished) {
-                    currentUrl?.let { currentUrl -> historyManager.addEntry(currentUrl, title) }
+                    url?.let { url -> historyManager.addEntry(url, title) }
                 }
                 BackHandler(enabled = menuExpanded || navigator.canGoBack) {
                     when {
@@ -217,15 +220,15 @@ class MainActivity : ComponentActivity(), Servo.Client {
                     }
                 }
                 LaunchedEffect(servoFocusRequester) { servoFocusRequester.requestFocus() }
-                alertMessage?.let { alertMessage ->
+                alertMessage?.let {
                     AlertDialog(
-                        onDismissRequest = { this.alertMessage = null },
+                        onDismissRequest = { alertMessage = null },
                         confirmButton = {
-                            TextButton(onClick = { this.alertMessage = null }) {
+                            TextButton(onClick = { alertMessage = null }) {
                                 Text(stringResource(android.R.string.ok))
                             }
                         },
-                        text = { Text(alertMessage) },
+                        text = { Text(it) },
                     )
                 }
             }
@@ -264,15 +267,6 @@ class MainActivity : ComponentActivity(), Servo.Client {
         historyActivityResultLauncher: ActivityResultLauncher<Intent>,
     ) {
         historyActivityResultLauncher.launch(Intent(this, HistoryActivity::class.java))
-    }
-
-    override fun onAlert(message: String) {
-        alertMessage = message
-    }
-
-    override fun onUrlChanged(url: String) {
-        currentUrl = url
-        urlTextFieldState.edit { replace(0, length, locationText(url)) }
     }
 
     /** Location-bar text: empty on the new tab and blank pages, as on desktop. */

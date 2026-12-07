@@ -64,7 +64,6 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 #[cfg(feature = "webgl_backtrace")]
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::node::NodeTraits;
 #[cfg(feature = "webxr")]
 use crate::dom::promise::Promise;
 use crate::dom::webgl::extensions::WebGLExtensions;
@@ -819,21 +818,12 @@ impl WebGLRenderingContext {
                 )
             },
             TexImageSource::HTMLImageElement(image) => {
-                let document = match self.canvas {
-                    HTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(ref canvas) => {
-                        canvas.owner_document()
-                    },
-                    HTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(ref _canvas) => {
-                        // TODO: Support retrieving image pixels here for OffscreenCanvas
-                        return Ok(None);
-                    },
-                };
                 // `same_origin` is false for an image that has not loaded yet.
                 if !image.is_usable().is_ok_and(|usable| usable) {
                     return Ok(None);
                 }
 
-                if !image.same_origin(&document.origin()) {
+                if !image.same_origin(&self.global().origin()) {
                     return Err(Error::Security(None));
                 }
 
@@ -1071,15 +1061,19 @@ impl WebGLRenderingContext {
             return self.webgl_error(InvalidValue);
         }
 
-        // The unsized format must be compatible with the sized internal format
-        debug_assert!(!format.is_sized());
-        if format != image_info.internal_format().to_unsized() {
-            return self.webgl_error(InvalidOperation);
-        }
-
         // See https://www.khronos.org/registry/webgl/specs/latest/2.0/#5.1.6
         if self.webgl_version() == WebGLVersion::WebGL1 &&
             data_type != image_info.data_type().unwrap()
+        {
+            return self.webgl_error(InvalidOperation);
+        }
+
+        // GL_INVALID_OPERATION is generated if type is not valid for the image's
+        // internal format.
+        if !image_info
+            .internal_format()
+            .compatible_data_types()
+            .contains(&data_type)
         {
             return self.webgl_error(InvalidOperation);
         }
@@ -1104,6 +1098,40 @@ impl WebGLRenderingContext {
             pixel_format: pixels.pixel_format,
             data: pixels.data.into(),
         });
+    }
+
+    /// Validates the call and uploads the block of `pixels` at `source_origin` to the validated
+    /// region at `offset`. `pixels` must have packed rows, as a `TexImageSource` gives.
+    pub(crate) fn upload_tex_sub_image_2d(
+        &self,
+        validator: TexImage2DValidator,
+        offset: Point2D<i32>,
+        source_origin: Point2D<u32>,
+        pixels: TexPixels,
+    ) {
+        let TexImage2DValidatorResult {
+            texture,
+            target,
+            width,
+            height,
+            level,
+            format,
+            data_type,
+            ..
+        } = match validator.validate() {
+            Ok(result) => result,
+            Err(_) => return, // NB: The validator sets the correct error for us.
+        };
+
+        let Some(pixels) = pixels.sub_rect(source_origin, Size2D::new(width, height)) else {
+            self.webgl_error(InvalidOperation);
+            return;
+        };
+
+        // UNPACK_ALIGNMENT does not apply to TexImageSource uploads, whose rows are packed.
+        self.tex_sub_image_2d(
+            texture, target, level, offset.x, offset.y, format, data_type, 1, pixels,
+        );
     }
 
     fn get_gl_extensions(&self) -> String {
@@ -1599,6 +1627,7 @@ impl WebGLRenderingContext {
 
     fn uniform_vec_section_int(
         &self,
+        no_gc: &NoGC,
         vec: Int32ArrayOrLongSequence,
         offset: u32,
         length: u32,
@@ -1606,14 +1635,17 @@ impl WebGLRenderingContext {
         uniform_location: &WebGLUniformLocation,
     ) -> WebGLResult<Vec<i32>> {
         let vec = match vec {
-            Int32ArrayOrLongSequence::Int32Array(v) => v.to_vec().unwrap_or_default(),
-            Int32ArrayOrLongSequence::LongSequence(v) => v,
+            Int32ArrayOrLongSequence::Int32Array(v) => {
+                Cow::Borrowed(v.as_slice_safe(no_gc).unwrap_or(&[]))
+            },
+            Int32ArrayOrLongSequence::LongSequence(v) => Cow::Owned(v),
         };
         self.uniform_vec_section::<i32>(vec, offset, length, uniform_size, uniform_location)
     }
 
     fn uniform_vec_section_float(
         &self,
+        no_gc: &NoGC,
         vec: Float32ArrayOrUnrestrictedFloatSequence,
         offset: u32,
         length: u32,
@@ -1622,16 +1654,16 @@ impl WebGLRenderingContext {
     ) -> WebGLResult<Vec<f32>> {
         let vec = match vec {
             Float32ArrayOrUnrestrictedFloatSequence::Float32Array(v) => {
-                v.to_vec().unwrap_or_default()
+                Cow::Borrowed(v.as_slice_safe(no_gc).unwrap_or(&[]))
             },
-            Float32ArrayOrUnrestrictedFloatSequence::UnrestrictedFloatSequence(v) => v,
+            Float32ArrayOrUnrestrictedFloatSequence::UnrestrictedFloatSequence(v) => Cow::Owned(v),
         };
         self.uniform_vec_section::<f32>(vec, offset, length, uniform_size, uniform_location)
     }
 
     pub(crate) fn uniform_vec_section<T: Clone>(
         &self,
-        vec: Vec<T>,
+        vec: Cow<'_, [T]>,
         offset: u32,
         length: u32,
         uniform_size: usize,
@@ -1647,28 +1679,28 @@ impl WebGLRenderingContext {
         } else {
             vec.len() - offset
         };
-        if offset + length > vec.len() {
+        if length > vec.len() - offset {
             return Err(InvalidValue);
         }
 
-        let vec = if offset == 0 && length == vec.len() {
-            vec
-        } else {
-            vec[offset..offset + length].to_vec()
-        };
-
-        if vec.len() < uniform_size || vec.len() % uniform_size != 0 {
+        if length < uniform_size || length % uniform_size != 0 {
             return Err(InvalidValue);
         }
-        if uniform_location.size().is_none() && vec.len() != uniform_size {
+        if uniform_location.size().is_none() && length != uniform_size {
             return Err(InvalidOperation);
         }
 
-        Ok(vec)
+        Ok(if offset == 0 && length == vec.len() {
+            vec.into_owned()
+        } else {
+            vec[offset..offset + length].to_vec()
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn uniform_matrix_section(
         &self,
+        no_gc: &NoGC,
         vec: Float32ArrayOrUnrestrictedFloatSequence,
         offset: u32,
         length: u32,
@@ -1676,16 +1708,10 @@ impl WebGLRenderingContext {
         uniform_size: usize,
         uniform_location: &WebGLUniformLocation,
     ) -> WebGLResult<Vec<f32>> {
-        let vec = match vec {
-            Float32ArrayOrUnrestrictedFloatSequence::Float32Array(v) => {
-                v.to_vec().unwrap_or_default()
-            },
-            Float32ArrayOrUnrestrictedFloatSequence::UnrestrictedFloatSequence(v) => v,
-        };
         if transpose {
             return Err(InvalidValue);
         }
-        self.uniform_vec_section::<f32>(vec, offset, length, uniform_size, uniform_location)
+        self.uniform_vec_section_float(no_gc, vec, offset, length, uniform_size, uniform_location)
     }
 
     pub(crate) fn get_draw_framebuffer_slot(&self) -> &MutNullableDom<WebGLFramebuffer> {
@@ -1885,6 +1911,7 @@ impl WebGLRenderingContext {
 
     pub(crate) fn uniform1iv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         val: Int32ArrayOrLongSequence,
         src_offset: u32,
@@ -1901,7 +1928,8 @@ impl WebGLRenderingContext {
                 _ => return Err(InvalidOperation),
             }
 
-            let val = self.uniform_vec_section_int(val, src_offset, src_length, 1, location)?;
+            let val =
+                self.uniform_vec_section_int(no_gc, val, src_offset, src_length, 1, location)?;
 
             match location.type_() {
                 constants::SAMPLER_2D |
@@ -1926,6 +1954,7 @@ impl WebGLRenderingContext {
 
     pub(crate) fn uniform1fv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         val: Float32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
@@ -1936,7 +1965,8 @@ impl WebGLRenderingContext {
                 constants::BOOL | constants::FLOAT => {},
                 _ => return Err(InvalidOperation),
             }
-            let val = self.uniform_vec_section_float(val, src_offset, src_length, 1, location)?;
+            let val =
+                self.uniform_vec_section_float(no_gc, val, src_offset, src_length, 1, location)?;
             self.send_command(WebGLCommand::Uniform1fv(location.id(), val));
             Ok(())
         });
@@ -1944,6 +1974,7 @@ impl WebGLRenderingContext {
 
     pub(crate) fn uniform2fv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         val: Float32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
@@ -1954,7 +1985,8 @@ impl WebGLRenderingContext {
                 constants::BOOL_VEC2 | constants::FLOAT_VEC2 => {},
                 _ => return Err(InvalidOperation),
             }
-            let val = self.uniform_vec_section_float(val, src_offset, src_length, 2, location)?;
+            let val =
+                self.uniform_vec_section_float(no_gc, val, src_offset, src_length, 2, location)?;
             self.send_command(WebGLCommand::Uniform2fv(location.id(), val));
             Ok(())
         });
@@ -1962,6 +1994,7 @@ impl WebGLRenderingContext {
 
     pub(crate) fn uniform2iv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         val: Int32ArrayOrLongSequence,
         src_offset: u32,
@@ -1972,7 +2005,8 @@ impl WebGLRenderingContext {
                 constants::BOOL_VEC2 | constants::INT_VEC2 => {},
                 _ => return Err(InvalidOperation),
             }
-            let val = self.uniform_vec_section_int(val, src_offset, src_length, 2, location)?;
+            let val =
+                self.uniform_vec_section_int(no_gc, val, src_offset, src_length, 2, location)?;
             self.send_command(WebGLCommand::Uniform2iv(location.id(), val));
             Ok(())
         });
@@ -1980,6 +2014,7 @@ impl WebGLRenderingContext {
 
     pub(crate) fn uniform3fv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         val: Float32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
@@ -1990,7 +2025,8 @@ impl WebGLRenderingContext {
                 constants::BOOL_VEC3 | constants::FLOAT_VEC3 => {},
                 _ => return Err(InvalidOperation),
             }
-            let val = self.uniform_vec_section_float(val, src_offset, src_length, 3, location)?;
+            let val =
+                self.uniform_vec_section_float(no_gc, val, src_offset, src_length, 3, location)?;
             self.send_command(WebGLCommand::Uniform3fv(location.id(), val));
             Ok(())
         });
@@ -1998,6 +2034,7 @@ impl WebGLRenderingContext {
 
     pub(crate) fn uniform3iv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         val: Int32ArrayOrLongSequence,
         src_offset: u32,
@@ -2008,7 +2045,8 @@ impl WebGLRenderingContext {
                 constants::BOOL_VEC3 | constants::INT_VEC3 => {},
                 _ => return Err(InvalidOperation),
             }
-            let val = self.uniform_vec_section_int(val, src_offset, src_length, 3, location)?;
+            let val =
+                self.uniform_vec_section_int(no_gc, val, src_offset, src_length, 3, location)?;
             self.send_command(WebGLCommand::Uniform3iv(location.id(), val));
             Ok(())
         });
@@ -2016,6 +2054,7 @@ impl WebGLRenderingContext {
 
     pub(crate) fn uniform4iv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         val: Int32ArrayOrLongSequence,
         src_offset: u32,
@@ -2026,7 +2065,8 @@ impl WebGLRenderingContext {
                 constants::BOOL_VEC4 | constants::INT_VEC4 => {},
                 _ => return Err(InvalidOperation),
             }
-            let val = self.uniform_vec_section_int(val, src_offset, src_length, 4, location)?;
+            let val =
+                self.uniform_vec_section_int(no_gc, val, src_offset, src_length, 4, location)?;
             self.send_command(WebGLCommand::Uniform4iv(location.id(), val));
             Ok(())
         });
@@ -2034,6 +2074,7 @@ impl WebGLRenderingContext {
 
     pub(crate) fn uniform4fv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         val: Float32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
@@ -2044,7 +2085,8 @@ impl WebGLRenderingContext {
                 constants::BOOL_VEC4 | constants::FLOAT_VEC4 => {},
                 _ => return Err(InvalidOperation),
             }
-            let val = self.uniform_vec_section_float(val, src_offset, src_length, 4, location)?;
+            let val =
+                self.uniform_vec_section_float(no_gc, val, src_offset, src_length, 4, location)?;
             self.send_command(WebGLCommand::Uniform4fv(location.id(), val));
             Ok(())
         });
@@ -2052,6 +2094,7 @@ impl WebGLRenderingContext {
 
     pub(crate) fn uniform_matrix_2fv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
         val: Float32ArrayOrUnrestrictedFloatSequence,
@@ -2063,8 +2106,9 @@ impl WebGLRenderingContext {
                 constants::FLOAT_MAT2 => {},
                 _ => return Err(InvalidOperation),
             }
-            let val =
-                self.uniform_matrix_section(val, src_offset, src_length, transpose, 4, location)?;
+            let val = self.uniform_matrix_section(
+                no_gc, val, src_offset, src_length, transpose, 4, location,
+            )?;
             self.send_command(WebGLCommand::UniformMatrix2fv(location.id(), val));
             Ok(())
         });
@@ -2072,6 +2116,7 @@ impl WebGLRenderingContext {
 
     pub(crate) fn uniform_matrix_3fv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
         val: Float32ArrayOrUnrestrictedFloatSequence,
@@ -2083,8 +2128,9 @@ impl WebGLRenderingContext {
                 constants::FLOAT_MAT3 => {},
                 _ => return Err(InvalidOperation),
             }
-            let val =
-                self.uniform_matrix_section(val, src_offset, src_length, transpose, 9, location)?;
+            let val = self.uniform_matrix_section(
+                no_gc, val, src_offset, src_length, transpose, 9, location,
+            )?;
             self.send_command(WebGLCommand::UniformMatrix3fv(location.id(), val));
             Ok(())
         });
@@ -2092,6 +2138,7 @@ impl WebGLRenderingContext {
 
     pub(crate) fn uniform_matrix_4fv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
         val: Float32ArrayOrUnrestrictedFloatSequence,
@@ -2103,8 +2150,9 @@ impl WebGLRenderingContext {
                 constants::FLOAT_MAT4 => {},
                 _ => return Err(InvalidOperation),
             }
-            let val =
-                self.uniform_matrix_section(val, src_offset, src_length, transpose, 16, location)?;
+            let val = self.uniform_matrix_section(
+                no_gc, val, src_offset, src_length, transpose, 16, location,
+            )?;
             self.send_command(WebGLCommand::UniformMatrix4fv(location.id(), val));
             Ok(())
         });
@@ -2839,12 +2887,10 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.5>
     fn BindBuffer(&self, cx: &mut JSContext, target: u32, buffer: Option<&WebGLBuffer>) {
-        let current_vao;
         let slot = match target {
             constants::ARRAY_BUFFER => &self.bound_buffer_array,
             constants::ELEMENT_ARRAY_BUFFER => {
-                current_vao = self.current_vao(cx);
-                current_vao.element_array_buffer()
+                return self.current_vao(cx).bind_element_array_buffer(self, buffer);
             },
             _ => return self.webgl_error(InvalidEnum),
         };
@@ -3191,6 +3237,14 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             0
         {
             return self.webgl_error(InvalidValue);
+        }
+        // https://registry.khronos.org/webgl/specs/latest/2.0/#4.7.9
+        if mask & constants::COLOR_BUFFER_BIT != 0 &&
+            self.bound_draw_framebuffer
+                .get()
+                .is_some_and(|framebuffer| framebuffer.has_integer_color_draw_buffer())
+        {
+            return self.webgl_error(InvalidOperation);
         }
 
         self.send_command(WebGLCommand::Clear(mask));
@@ -4395,17 +4449,23 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
-    fn Uniform1iv(&self, location: Option<&WebGLUniformLocation>, val: Int32ArrayOrLongSequence) {
-        self.uniform1iv(location, val, 0, 0)
+    fn Uniform1iv(
+        &self,
+        no_gc: &NoGC,
+        location: Option<&WebGLUniformLocation>,
+        val: Int32ArrayOrLongSequence,
+    ) {
+        self.uniform1iv(no_gc, location, val, 0, 0)
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
     fn Uniform1fv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         val: Float32ArrayOrUnrestrictedFloatSequence,
     ) {
-        self.uniform1fv(location, val, 0, 0)
+        self.uniform1fv(no_gc, location, val, 0, 0)
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
@@ -4423,10 +4483,11 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
     fn Uniform2fv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         val: Float32ArrayOrUnrestrictedFloatSequence,
     ) {
-        self.uniform2fv(location, val, 0, 0)
+        self.uniform2fv(no_gc, location, val, 0, 0)
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
@@ -4442,8 +4503,13 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
-    fn Uniform2iv(&self, location: Option<&WebGLUniformLocation>, val: Int32ArrayOrLongSequence) {
-        self.uniform2iv(location, val, 0, 0)
+    fn Uniform2iv(
+        &self,
+        no_gc: &NoGC,
+        location: Option<&WebGLUniformLocation>,
+        val: Int32ArrayOrLongSequence,
+    ) {
+        self.uniform2iv(no_gc, location, val, 0, 0)
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
@@ -4461,10 +4527,11 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
     fn Uniform3fv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         val: Float32ArrayOrUnrestrictedFloatSequence,
     ) {
-        self.uniform3fv(location, val, 0, 0)
+        self.uniform3fv(no_gc, location, val, 0, 0)
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
@@ -4480,8 +4547,13 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
-    fn Uniform3iv(&self, location: Option<&WebGLUniformLocation>, val: Int32ArrayOrLongSequence) {
-        self.uniform3iv(location, val, 0, 0)
+    fn Uniform3iv(
+        &self,
+        no_gc: &NoGC,
+        location: Option<&WebGLUniformLocation>,
+        val: Int32ArrayOrLongSequence,
+    ) {
+        self.uniform3iv(no_gc, location, val, 0, 0)
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
@@ -4497,8 +4569,13 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
-    fn Uniform4iv(&self, location: Option<&WebGLUniformLocation>, val: Int32ArrayOrLongSequence) {
-        self.uniform4iv(location, val, 0, 0)
+    fn Uniform4iv(
+        &self,
+        no_gc: &NoGC,
+        location: Option<&WebGLUniformLocation>,
+        val: Int32ArrayOrLongSequence,
+    ) {
+        self.uniform4iv(no_gc, location, val, 0, 0)
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
@@ -4516,40 +4593,44 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
     fn Uniform4fv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         val: Float32ArrayOrUnrestrictedFloatSequence,
     ) {
-        self.uniform4fv(location, val, 0, 0)
+        self.uniform4fv(no_gc, location, val, 0, 0)
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
     fn UniformMatrix2fv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
         val: Float32ArrayOrUnrestrictedFloatSequence,
     ) {
-        self.uniform_matrix_2fv(location, transpose, val, 0, 0)
+        self.uniform_matrix_2fv(no_gc, location, transpose, val, 0, 0)
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
     fn UniformMatrix3fv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
         val: Float32ArrayOrUnrestrictedFloatSequence,
     ) {
-        self.uniform_matrix_3fv(location, transpose, val, 0, 0)
+        self.uniform_matrix_3fv(no_gc, location, transpose, val, 0, 0)
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
     fn UniformMatrix4fv(
         &self,
+        no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
         val: Float32ArrayOrUnrestrictedFloatSequence,
     ) {
-        self.uniform_matrix_4fv(location, transpose, val, 0, 0)
+        self.uniform_matrix_4fv(no_gc, location, transpose, val, 0, 0)
     }
 
     // https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10
@@ -5044,10 +5125,9 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         data_type: u32,
         pixels: CustomAutoRooterGuard<Option<ArrayBufferView>>,
     ) -> ErrorResult {
-        let validator = TexImage2DValidator::new(
-            self, target, level, format, width, height, 0, format, data_type,
-        )
-        .for_sub_image();
+        let validator = TexImage2DValidator::new_sub_image(
+            self, target, level, width, height, format, data_type,
+        );
         let TexImage2DValidatorResult {
             texture,
             target,
@@ -5142,37 +5222,23 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         data_type: u32,
         source: TexImageSource,
     ) -> ErrorResult {
-        let pixels = match self.get_image_pixels(no_gc, source)? {
-            Some(pixels) => pixels,
-            None => return Ok(()),
+        let Some(pixels) = self.get_image_pixels(no_gc, source)? else {
+            return Ok(());
         };
-
-        let validator = TexImage2DValidator::new(
+        let validator = TexImage2DValidator::new_sub_image(
             self,
             target,
             level,
-            format,
             pixels.size().width as i32,
             pixels.size().height as i32,
-            0,
             format,
             data_type,
-        )
-        .for_sub_image();
-        let TexImage2DValidatorResult {
-            texture,
-            target,
-            level,
-            format,
-            data_type,
-            ..
-        } = match validator.validate() {
-            Ok(result) => result,
-            Err(_) => return Ok(()), // NB: The validator sets the correct error for us.
-        };
-
-        self.tex_sub_image_2d(
-            texture, target, level, xoffset, yoffset, format, data_type, 1, pixels,
+        );
+        self.upload_tex_sub_image_2d(
+            validator,
+            Point2D::new(xoffset, yoffset),
+            Point2D::zero(),
+            pixels,
         );
         Ok(())
     }

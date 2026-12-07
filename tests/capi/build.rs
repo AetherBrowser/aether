@@ -178,4 +178,18 @@ fn main() {
         .flag_if_supported("/experimental:c11atomics")
         .include(&include_dir)
         .compile("c_integration_tests");
+
+    cc::Build::new()
+        .file(crate_dir.join("c").join("test_refresh_driver.c"))
+        .std("c11")
+        .flag_if_supported("/experimental:c11atomics")
+        .include(&include_dir)
+        .compile("c_refresh_driver_tests");
+
+    cc::Build::new()
+        .file(crate_dir.join("c").join("test_input.c"))
+        .std("c11")
+        .flag_if_supported("/experimental:c11atomics")
+        .include(&include_dir)
+        .compile("c_input_tests");
 }

@@ -213,6 +213,7 @@ impl WindowProxy {
         parent: Option<&WindowProxy>,
         opener: Option<BrowsingContextId>,
         creator: CreatorBrowsingContextInfo,
+        pipeline_id: PipelineId,
     ) -> DomRoot<WindowProxy> {
         unsafe {
             let handler = window.windowproxy_handler();
@@ -233,11 +234,10 @@ impl WindowProxy {
 
             // Create a new browsing context.
 
-            let current = Some(window.upcast::<GlobalScope>().pipeline_id());
             let window_proxy = Box::new(WindowProxy::new_inherited(
                 browsing_context_id,
                 webview_id,
-                current,
+                Some(pipeline_id),
                 frame_element,
                 parent,
                 opener,
@@ -339,6 +339,7 @@ impl WindowProxy {
         name: DOMString,
         document: &Document,
         sandboxing_flag_set: SandboxingFlagSet,
+        in_new_window: bool,
     ) -> Option<DomRoot<WindowProxy>> {
         let window = document.window();
         let (response_sender, response_receiver) = generic_channel::channel().unwrap();
@@ -364,6 +365,7 @@ impl WindowProxy {
             load_data: load_data.clone(),
             opener_webview_id: window.webview_id(),
             opener_pipeline_id: self.currently_active.get().unwrap(),
+            in_new_window,
             response_sender,
         };
         let constellation_msg = ScriptToConstellationMessage::CreateAuxiliaryWebView(load_info);
@@ -401,7 +403,7 @@ impl WindowProxy {
         let new_window_proxy = ScriptThread::find_document(response.new_pipeline_id)
             .and_then(|doc| doc.browsing_context())?;
         if !name.eq_ignore_ascii_case("_blank") {
-            new_window_proxy.set_name(name);
+            new_window_proxy.set_name(&name);
         }
         // Step 2. If opener is null, then set document to the second return value
         // of creating a new top-level browsing context and document.
@@ -566,11 +568,12 @@ impl WindowProxy {
 
         // Step 13. Let targetNavigable and windowType be the result of applying the rules for
         // choosing a navigable given target, sourceDocument's node navigable, and noopener.
-        let (chosen, window_type) = match self.choose_a_navigable(cx, &non_empty_target, noopener) {
-            (Some(chosen), window_type) => (chosen, window_type),
-            // Step 14. If targetNavigable is null, then return null.
-            (None, _) => return Ok(None),
-        };
+        let (chosen, window_type) =
+            match self.choose_a_navigable(cx, &non_empty_target, noopener, false) {
+                (Some(chosen), window_type) => (chosen, window_type),
+                // Step 14. If targetNavigable is null, then return null.
+                (None, _) => return Ok(None),
+            };
         let target_document = match chosen.document() {
             Some(target_document) => target_document,
             None => return Ok(None),
@@ -670,6 +673,7 @@ impl WindowProxy {
         cx: &mut JSContext,
         name: &DOMString,
         noopener: bool,
+        in_new_window: bool,
     ) -> (Option<DomRoot<WindowProxy>>, WindowOpenType) {
         // Step 3. Let sandboxingFlagSet be currentNavigable's active document's active
         // sandboxing flag set.
@@ -791,6 +795,7 @@ impl WindowProxy {
                 target_name,
                 &current_document,
                 sandboxing_flag_set,
+                in_new_window,
             )
         } else {
             // Substep 8. Otherwise:
@@ -803,6 +808,7 @@ impl WindowProxy {
                 target_name,
                 &current_document,
                 sandboxing_flag_set,
+                in_new_window,
             )
 
             // Substep 8.2. If sandboxingFlagSet's sandboxed navigation browsing context flag is set,
@@ -1135,8 +1141,8 @@ impl WindowProxy {
         self.name.borrow().clone().root()
     }
 
-    pub(crate) fn set_name(&self, name: DOMString) {
-        *self.name.borrow_mut() = name.traced();
+    pub(crate) fn set_name(&self, name: &TracedDOMString) {
+        *self.name.borrow_mut() = name.clone();
     }
 }
 

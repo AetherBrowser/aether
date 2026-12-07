@@ -399,7 +399,7 @@ fn fetch_does_not_send_a_blocked_request() {
             *response.body_mut() = make_body(b"should not be requested".to_vec());
         };
     let (server, url) = make_server(handler);
-    let mut context = new_fetch_context(None, None);
+    let mut context = new_fetch_context(None, None, None);
     *context.state.content_filter.write() = ContentFilter::from_list("localhost\n");
 
     let request = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url.clone(), Referrer::NoReferrer)

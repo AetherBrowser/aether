@@ -42,9 +42,8 @@ use crate::dom::characterdata::CharacterData;
 use crate::dom::closewatcher::internalclosewatcher::{
     InternalCloseWatcher, InternalCloseWatcherOwner,
 };
-use crate::dom::css::cssstyledeclaration::{
-    CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner,
-};
+use crate::dom::css::cssstyledeclaration::{CSSModificationAccess, CSSStyleOwner};
+use crate::dom::css::cssstyleproperties::CSSStyleProperties;
 use crate::dom::customelementregistry::{CustomElementRegistry, CustomElementState};
 use crate::dom::document::Document;
 use crate::dom::document::focus::FocusableArea;
@@ -131,7 +130,7 @@ impl PopoverState {
 #[dom_struct]
 pub(crate) struct HTMLElement {
     element: Element,
-    style_decl: MutNullableDom<CSSStyleDeclaration>,
+    style_decl: MutNullableDom<CSSStyleProperties>,
     dataset: MutNullableDom<DOMStringMap>,
 }
 
@@ -170,9 +169,9 @@ impl HTMLElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLElement> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLElement::new_inherited(local_name, prefix, document)),
+            Rc::new(HTMLElement::new_inherited(local_name, prefix, document)),
             document,
             proto,
         )
@@ -1043,12 +1042,11 @@ impl HTMLElement {
         }
 
         // 3. If node has a form owner and node is a submit button, then return null.
-        if self
-            .downcast::<HTMLButtonElement>()
-            .is_some_and(|button| button.form_owner().is_some() && button.is_submit_button()) ||
-            self.downcast::<HTMLInputElement>()
-                .is_some_and(|input| input.form_owner().is_some() && input.is_submit_button())
-        {
+        if self.downcast::<HTMLButtonElement>().is_some_and(|button| {
+            button.form_owner_unrooted(cx.no_gc()).is_some() && button.is_submit_button()
+        }) || self.downcast::<HTMLInputElement>().is_some_and(|input| {
+            input.form_owner_unrooted(cx.no_gc()).is_some() && input.is_submit_button()
+        }) {
             return None;
         }
 
@@ -1173,10 +1171,10 @@ impl HTMLElement {
 
 impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
-    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleDeclaration> {
+    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleProperties> {
         self.style_decl.or_init(|| {
             let global = self.owner_window();
-            CSSStyleDeclaration::new(
+            CSSStyleProperties::new(
                 cx,
                 &global,
                 CSSStyleOwner::Element(Dom::from_ref(self.upcast())),
@@ -1186,6 +1184,17 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
         })
     }
 
+    // https://html.spec.whatwg.org/multipage/#attr-inputmode
+    make_enumerated_getter!(
+        InputMode,
+        "inputmode",
+        "none" | "text" | "tel" | "url" | "email" | "numeric" | "decimal" | "search",
+        missing => "",
+        invalid => ""
+    );
+
+    // https://html.spec.whatwg.org/multipage/#attr-inputmode
+    make_setter!(SetInputMode, "inputmode");
     // https://html.spec.whatwg.org/multipage/#attr-title
     make_getter!(Title, "title");
     // https://html.spec.whatwg.org/multipage/#attr-title
@@ -1535,6 +1544,7 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
     fn ScrollParent(&self, cx: &mut JSContext) -> Option<DomRoot<Element>> {
         self.owner_window()
             .scroll_container_query(
+                cx,
                 Some(self.upcast()),
                 ScrollContainerQueryFlags::ForScrollParent,
             )
@@ -2536,6 +2546,13 @@ impl FormControl for HTMLElement {
         self.element
             .get_element_internals()
             .and_then(|e| e.form_owner())
+    }
+
+    fn form_owner_unrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, HTMLFormElement>> {
+        debug_assert!(self.is_form_associated_custom_element());
+        self.element
+            .get_element_internals()
+            .and_then(|e| e.form_owner_unrooted(no_gc))
     }
 
     fn set_form_owner(&self, cx: &mut JSContext, form: Option<&HTMLFormElement>) {

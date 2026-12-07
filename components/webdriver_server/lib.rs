@@ -36,7 +36,9 @@ use euclid::{Point2D, Rect, Size2D};
 use http::method::Method;
 use image::{DynamicImage, ImageFormat};
 use keyboard_types::webdriver::{Event as DispatchStringEvent, KeyInputState, send_keys};
-use keyboard_types::{Code, Key, KeyState, KeyboardEvent, Location, Modifiers, NamedKey};
+use keyboard_types::{
+    Code, CompositionState, Key, KeyState, KeyboardEvent, Location, Modifiers, NamedKey,
+};
 use log::{debug, error, info};
 use rustc_hash::FxHashSet;
 use serde::de::{Deserializer, MapAccess, Visitor};
@@ -742,7 +744,6 @@ impl Handler {
 
         let cmd_msg = WebDriverCommandMsg::LoadUrl(webview_id, url);
         self.send_message_to_embedder(cmd_msg)?;
-        self.synchronize_navigation_state(webview_id)?;
 
         // Step 8.2.1: try to wait for navigation to complete.
         self.wait_for_navigation_to_complete()?;
@@ -815,8 +816,8 @@ impl Handler {
         }
     }
 
-    /// Ask the Constellation, in order with the navigation command just sent, whether a
-    /// navigation is in progress, and record the answer locally.
+    /// Ask the Constellation whether a navigation is in progress for `webview_id`, and
+    /// record the answer locally.
     fn synchronize_navigation_state(&mut self, webview_id: WebViewId) -> WebDriverResult<()> {
         let (sender, receiver) = generic_channel::oneshot().unwrap();
         self.send_message_to_embedder(WebDriverCommandMsg::IsNavigationInProgress(
@@ -840,10 +841,19 @@ impl Handler {
             return Ok(WebDriverResponse::Void);
         }
 
-        // Nothing to wait for; step 2 would return success too, so skip asking the
-        // embedder about the browsing context.
         self.pump_load_statuses()?;
         if !self.navigating_webviews.contains(&webview_id) {
+            // A script-initiated navigation reports its start asynchronously.
+            self.synchronize_navigation_state(webview_id)?;
+        }
+        // Nothing to wait for; step 2 would return success too, so skip asking the
+        // embedder about the browsing context.
+        if !self.navigating_webviews.contains(&webview_id) {
+            return Ok(WebDriverResponse::Void);
+        }
+        // A prompt pauses the document load and only a command can dismiss it, so
+        // waiting here would deadlock.
+        if self.current_user_prompt(webview_id)?.is_some() {
             return Ok(WebDriverResponse::Void);
         }
 
@@ -1074,7 +1084,6 @@ impl Handler {
         self.handle_any_user_prompts(webview_id)?;
 
         self.send_message_to_embedder(WebDriverCommandMsg::GoBack(webview_id))?;
-        self.synchronize_navigation_state(webview_id)?;
         self.wait_for_navigation_to_complete()
     }
 
@@ -1089,7 +1098,6 @@ impl Handler {
         self.handle_any_user_prompts(webview_id)?;
 
         self.send_message_to_embedder(WebDriverCommandMsg::GoForward(webview_id))?;
-        self.synchronize_navigation_state(webview_id)?;
         self.wait_for_navigation_to_complete()
     }
 
@@ -1105,7 +1113,6 @@ impl Handler {
 
         let cmd_msg = WebDriverCommandMsg::Refresh(webview_id);
         self.send_message_to_embedder(cmd_msg)?;
-        self.synchronize_navigation_state(webview_id)?;
 
         // Step 4.1: Try to wait for navigation to complete.
         self.wait_for_navigation_to_complete()?;
@@ -1755,6 +1762,21 @@ impl Handler {
         )))
     }
 
+    /// <https://w3c.github.io/webdriver/#get-computed-label>
+    fn handle_computed_label(&self, element: &WebElement) -> WebDriverResult<WebDriverResponse> {
+        // Step 1. If session's current browsing context is no longer open,
+        // return error with error code no such window.
+        self.verify_browsing_context_is_open(self.browsing_context_id()?)?;
+        // Step 2. Handle any user prompt.
+        self.handle_any_user_prompts(self.webview_id()?)?;
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let cmd = WebDriverScriptCommand::GetComputedLabel(element.to_string(), sender);
+        self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
+        Ok(WebDriverResponse::Generic(ValueResponse(
+            serde_json::to_value(wait_for_ipc_response_flatten(receiver)?)?,
+        )))
+    }
+
     /// <https://w3c.github.io/webdriver/#get-element-tag-name>
     fn handle_element_tag_name(&self, element: &WebElement) -> WebDriverResult<WebDriverResponse> {
         // Step 1. If session's current browsing context is no longer open,
@@ -2265,9 +2287,22 @@ impl Handler {
                     }
                 },
                 DispatchStringEvent::Composition(event) => {
-                    self.send_blocking_input_event_to_embedder(InputEvent::Ime(
-                        ImeEvent::Composition(event),
-                    ));
+                    // Instead of sending start, update, and end, we send IME events to the
+                    // embedder that correspond to compositionstart, compositionupdate, and
+                    // compositionend.
+                    match event.state {
+                        CompositionState::Start => {},
+                        CompositionState::Update => {
+                            self.send_blocking_input_event_to_embedder(InputEvent::Ime(
+                                ImeEvent::Update(event.data, None),
+                            ));
+                        },
+                        CompositionState::End => {
+                            self.send_blocking_input_event_to_embedder(InputEvent::Ime(
+                                ImeEvent::Commit(event.data),
+                            ));
+                        },
+                    }
                 },
             }
         }
@@ -2780,6 +2815,7 @@ impl WebDriverHandler<ServoExtensionRoute> for Handler {
             WebDriverCommand::GetNamedCookie(name) => self.handle_get_cookie(name),
             WebDriverCommand::GetCookies => self.handle_get_cookies(),
             WebDriverCommand::GetActiveElement => self.handle_active_element(),
+            WebDriverCommand::GetComputedLabel(ref element) => self.handle_computed_label(element),
             WebDriverCommand::GetComputedRole(ref element) => self.handle_computed_role(element),
             WebDriverCommand::GetElementRect(ref element) => self.handle_element_rect(element),
             WebDriverCommand::GetElementText(ref element) => self.handle_element_text(element),

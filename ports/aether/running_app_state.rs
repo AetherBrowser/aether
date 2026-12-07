@@ -277,6 +277,30 @@ pub(crate) struct RunningAppState {
     accessibility_active: Cell<bool>,
 }
 
+/// Stack slot for the platform-window factory borrowed by [`RunningAppState::spin_event_loop`].
+struct ScopedPlatformWindowFactory<'a> {
+    factory: &'a dyn Fn(Url) -> Rc<dyn PlatformWindow>,
+}
+
+thread_local! {
+    /// Pointer to the [`ScopedPlatformWindowFactory`] of the active `spin_event_loop` call.
+    static PLATFORM_WINDOW_FACTORY: Cell<*const ()> = const { Cell::new(std::ptr::null()) };
+}
+
+/// Create a platform window with the factory installed by the current `spin_event_loop`.
+fn current_platform_window(url: Url) -> Option<Rc<dyn PlatformWindow>> {
+    PLATFORM_WINDOW_FACTORY.with(|slot| {
+        let ptr = slot.get();
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `spin_event_loop` sets this to a `ScopedPlatformWindowFactory` that stays
+        // on its stack until that call returns. This runs on the same thread, before it returns.
+        let scoped = unsafe { &*(ptr as *const ScopedPlatformWindowFactory<'_>) };
+        Some((scoped.factory)(url))
+    })
+}
+
 impl RunningAppState {
     pub(crate) fn new(
         servo: Servo,
@@ -432,9 +456,9 @@ impl RunningAppState {
         {
             use std::ffi::CString;
 
-            use crate::prefs::default_config_dir;
+            use crate::prefs::default_config_directory;
 
-            let mut profile_path = default_config_dir().expect("Need a config dir");
+            let mut profile_path = default_config_directory().expect("Need a config dir");
             profile_path.push("profiles/");
             let filename = format!(
                 "{}/profile-%h-%p.profraw",
@@ -583,6 +607,24 @@ impl RunningAppState {
     ///
     /// Returns true if the event loop should continue spinning and false if it should exit.
     pub(crate) fn spin_event_loop(
+        self: &Rc<Self>,
+        create_platform_window: Option<&dyn Fn(Url) -> Rc<dyn PlatformWindow>>,
+    ) -> bool {
+        // The factory borrows the active event loop, so it cannot be stored as a `'static`
+        // callback. Keep it in a stack slot for this call. `request_create_new` runs on this
+        // thread, inside `servo.spin_event_loop`, and reads that slot.
+        let scoped = create_platform_window.map(|factory| ScopedPlatformWindowFactory { factory });
+        let ptr = scoped
+            .as_ref()
+            .map(|scoped| scoped as *const ScopedPlatformWindowFactory<'_> as *const ())
+            .unwrap_or(std::ptr::null());
+        let previous = PLATFORM_WINDOW_FACTORY.with(|slot| slot.replace(ptr));
+        let keep_running = self.spin_event_loop_with_factory(create_platform_window);
+        PLATFORM_WINDOW_FACTORY.with(|slot| slot.set(previous));
+        keep_running
+    }
+
+    fn spin_event_loop_with_factory(
         self: &Rc<Self>,
         create_platform_window: Option<&dyn Fn(Url) -> Rc<dyn PlatformWindow>>,
     ) -> bool {
@@ -923,6 +965,23 @@ impl WebViewDelegate for RunningAppState {
             window.queue_user_interface_command(UserInterfaceCommand::NewWindow(
                 TopLevelWebViewCreationRequest::WithCreateRequest(request),
             ));
+            return;
+        }
+
+        if request.in_new_window &&
+            let Some(platform_window) = current_platform_window(crate::window::new_window_url())
+        {
+            let shell_window = Rc::new(ServoShellWindow::new(platform_window.clone()));
+            // Register the window before building. Construction asks for screen geometry,
+            // which looks the window up by its rendering context.
+            self.windows.borrow_mut().push(shell_window.clone());
+            let webview = request
+                .builder(platform_window.rendering_context())
+                .hidpi_scale_factor(platform_window.hidpi_scale_factor())
+                .delegate(parent_webview.delegate())
+                .build();
+            shell_window.add_webview(webview.clone());
+            shell_window.activate_webview(webview.id());
             return;
         }
 

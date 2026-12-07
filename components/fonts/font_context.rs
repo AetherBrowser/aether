@@ -175,6 +175,9 @@ pub struct FontContext {
 
     /// The number of fonts that are currently loading.
     number_of_loading_web_fonts: AtomicUsize,
+
+    /// `@font-face` rules whose fonts finished loading since script last checked.
+    finished_web_font_loads: Mutex<Vec<FinishedWebFontLoad>>,
 }
 
 /// A callback that will be invoked on the Fetch thread if a web font download
@@ -262,11 +265,17 @@ impl FontContext {
             known_font_face_rules: Default::default(),
             font_feature_value_map: Default::default(),
             number_of_loading_web_fonts: Default::default(),
+            finished_web_font_loads: Default::default(),
         }
     }
 
     pub fn web_fonts_still_loading(&self) -> usize {
         self.number_of_loading_web_fonts.load(Ordering::SeqCst)
+    }
+
+    /// Takes all finished `@font-face` loads, leaving the list empty.
+    pub fn take_finished_web_font_loads(&self) -> Vec<FinishedWebFontLoad> {
+        std::mem::take(&mut *self.finished_web_font_loads.lock())
     }
 
     fn get_font_data(&self, identifier: &FontIdentifier) -> Option<FontData> {
@@ -480,7 +489,7 @@ impl FontContext {
                 font.descriptor.pt_size,
                 font.webrender_font_instance_flags(),
                 font.webrender_font_instance_platform_options(),
-                font.variations().to_owned(),
+                font.webrender_variations(),
                 painter_id,
             ),
             FontIdentifier::Web(_) | FontIdentifier::ArrayBuffer(_) => self
@@ -489,7 +498,7 @@ impl FontContext {
                     font.descriptor.pt_size,
                     font.webrender_font_instance_flags(),
                     font.webrender_font_instance_platform_options(),
-                    font.variations().to_owned(),
+                    font.webrender_variations(),
                     painter_id,
                 ),
         }
@@ -770,6 +779,16 @@ impl WebFontDownloadState {
                 self.font_context
                     .invalidate_font_groups_after_web_font_load();
 
+                // Record which rule finished so that script can update its `FontFace`. This must
+                // happen before the callback, which wakes up the script thread.
+                self.font_context
+                    .finished_web_font_loads
+                    .lock()
+                    .push(FinishedWebFontLoad {
+                        font_face_rule: initiator.font_face_rule.clone(),
+                        succeeded: true,
+                    });
+
                 // Note: We intentionally do not call decrement_count_of_loading_fonts_by_one here.
                 // That is handled in the callback, which avoids document.fonts.ready being resolved
                 // prematurely.
@@ -787,16 +806,21 @@ impl WebFontDownloadState {
         let family_name = self.css_font_face_descriptors.family_name.clone();
         match self.initiator {
             WebFontLoadInitiator::Stylesheet(initiator) => {
-                if self
-                    .font_context
-                    .number_of_loading_web_fonts
-                    .fetch_sub(1, Ordering::SeqCst) ==
-                    1
-                {
-                    // This was the last loading font - we must inform the script thread that the load
-                    // has finished because this an opportunity to resolve document.fonts.ready.
-                    (initiator.callback)(WebFontLoadEvent::UnblockedFontReadyPromise);
-                }
+                // Record which rule failed so that script can update its `FontFace`.
+                self.font_context
+                    .finished_web_font_loads
+                    .lock()
+                    .push(FinishedWebFontLoad {
+                        font_face_rule: initiator.font_face_rule.clone(),
+                        succeeded: false,
+                    });
+
+                self.font_context.decrement_count_of_loading_fonts_by_one();
+
+                // Inform the script thread so that it can update the `FontFace` for this rule. This
+                // is also an opportunity to resolve document.fonts.ready, if this was the last
+                // loading font.
+                (initiator.callback)(WebFontLoadEvent::UnblockedFontReadyPromise);
             },
             WebFontLoadInitiator::Script(callback) => {
                 self.font_context.decrement_count_of_loading_fonts_by_one();
@@ -1595,6 +1619,14 @@ struct KnownFontFaceRule {
     generation: bool,
 }
 
+/// An `@font-face` rule whose font finished loading, waiting for script to read it.
+#[derive(MallocSizeOf)]
+pub struct FinishedWebFontLoad {
+    #[conditional_malloc_size_of]
+    pub font_face_rule: ServoArc<FontFaceRuleInfo>,
+    pub succeeded: bool,
+}
+
 #[derive(Clone, MallocSizeOf)]
 struct FontFaceRuleWithOrigin {
     #[conditional_malloc_size_of]
@@ -1691,6 +1723,15 @@ impl KnownFontFaceRules {
             if let Some(index_of_existing_entry_for_this_rule) =
                 index_of_existing_entry_for_this_rule
             {
+                // The same `@font-face` rule can appear more than once in the cascade when
+                // stylesheets share their parsed contents. If this rule was already handled
+                // earlier in this update, this copy changes nothing.
+                if known_font_faces_for_family[index_of_existing_entry_for_this_rule].generation ==
+                    self.generation
+                {
+                    continue;
+                }
+
                 // This @font-face rule was already present in the cascade prior to this update.
                 // But if during this update we inserted a rule with higher priority that overrides this one
                 // then we should not update its generation so it will be dropped at the end.

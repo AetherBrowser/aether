@@ -1,5 +1,5 @@
 [versions]
-android-gradle-plugin = "9.5.2"
+android-gradle-plugin = "9.5.3"
 # The `minSdk` configuration affects both the `NDK` version we require,
 # and the `minSdk` version for the gradle build.
 # This value should only be bumped if necessary, and after discussion
@@ -22,4 +22,4 @@ android-application = { id = "com.android.application", version.ref = "android-g
 android-library = { id = "com.android.library", version.ref = "android-gradle-plugin" }
 compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
 kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
-ktfmt = { id = "com.ncorti.ktfmt.gradle", version = "0.28.0" }
+ktfmt = { id = "com.ncorti.ktfmt.gradle", version = "0.29.0" }

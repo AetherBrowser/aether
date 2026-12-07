@@ -26,13 +26,14 @@ use crate::containing_block::ContainingBlock;
 use crate::flow::inline::text_run::{FontAndScriptInfo, SharedTextRunData};
 use crate::fragment_tree::{
     BaseFragment, BaseFragmentInfo, BoxFragment, Fragment, FragmentAndLogicalRect,
-    FragmentChildren, FragmentFlags, PhysicalBoxSides, TextFragment,
+    FragmentChildren, FragmentFlags, PhysicalBoxSides, TextFragment, WithLogicalRect,
 };
-use crate::geom::{LogicalRect, LogicalSides, LogicalVec2, PhysicalRect};
+use crate::geom::{LogicalRect, LogicalSides, LogicalVec2, PhysicalSize};
 use crate::positioned::{
     AbsolutelyPositionedBox, PositioningContext, PositioningContextLength, StaticPositionRect,
     relative_adjustement,
 };
+use crate::style_ext::ComputedValuesExt;
 
 pub(super) struct LineMetrics {
     /// The block offset of the line start in the containing
@@ -448,29 +449,30 @@ impl LineItemLayout<'_, '_> {
         }
         let pbm_sums = padding + border + margin;
 
+        let content_size = LogicalVec2 {
+            inline: inner_state.inline_advance,
+            block: if self.is_phantom_line {
+                Au::zero()
+            } else {
+                inline_box_state.base.font_metrics.line_height
+            },
+        };
         // Make `content_rect` relative to the parent Fragment.
         let content_rect = LogicalRect {
             start_corner: LogicalVec2 {
                 inline: self.current_state.inline_advance + pbm_sums.inline_start,
                 block: inner_state.parent_offset.block - self.current_state.parent_offset.block,
             } + inner_state.relative_offset,
-            size: LogicalVec2 {
-                inline: inner_state.inline_advance,
-                block: if self.is_phantom_line {
-                    Au::zero()
-                } else {
-                    inline_box_state.base.font_metrics.line_gap
-                },
-            },
+            size: content_size,
         };
 
         let mut fragment = BoxFragment::new_with_writing_mode_override(
             inline_box.base.base_fragment_info,
             inline_box.base.style.clone(),
-            FragmentChildren::Logical(inner_state.fragments_and_logical_rect),
+            FragmentChildren(inner_state.fragments_and_logical_rect),
             // Previously all the fragment's children were positioned relative to the linebox,
             // but they need to be made relative to this fragment.
-            content_rect.as_physical_deprecated(containing_block),
+            content_size.to_physical_size(containing_block_writing_mode),
             PhysicalBoxSides::from_logical(padding, border, margin, containing_block_writing_mode),
             None, /* specific_layout_info */
             containing_block_writing_mode,
@@ -520,7 +522,7 @@ impl LineItemLayout<'_, '_> {
         };
         let font_metrics = &inline_box_state.base.font_metrics;
         let style = &inline_box_state.base.style;
-        let line_gap = font_metrics.line_gap;
+        let line_gap = font_metrics.line_height;
 
         // The baseline offset that we have in `Self::baseline_offset` is relative to the line
         // baseline, so we need to make it relative to the line block start.
@@ -545,19 +547,20 @@ impl LineItemLayout<'_, '_> {
     }
 
     fn layout_text_run(&mut self, text_item: TextRunLineItem) {
-        if text_item.text.is_empty() && !text_item.is_empty_for_text_cursor {
+        if text_item.shaped_text_slice.is_none() && !text_item.is_empty_for_text_cursor {
             return;
         }
 
-        let mut number_of_justification_opportunities = 0;
-        let mut inline_advance = text_item
-            .text
-            .iter()
+        let (mut inline_advance, number_of_justification_opportunities) = text_item
+            .shaped_text_slice
+            .as_ref()
             .map(|shaped_text_slice| {
-                number_of_justification_opportunities += shaped_text_slice.total_word_separators();
-                shaped_text_slice.total_advance()
+                (
+                    shaped_text_slice.total_advance(),
+                    shaped_text_slice.total_word_separators(),
+                )
             })
-            .sum();
+            .unwrap_or_default();
 
         if !self.justification_adjustment.is_zero() {
             inline_advance += self
@@ -568,7 +571,13 @@ impl LineItemLayout<'_, '_> {
         // The block start of the TextRun is often zero (meaning it has the same font metrics as the
         // inline box's strut), but for children of the inline formatting context root or for
         // fallback fonts that use baseline relative alignment, it might be different.
-        let font_metrics = text_item.info.font_info.font.metrics();
+        let metrics_type = text_item
+            .text_fragment_run_data
+            .inline_styles
+            .style
+            .borrow()
+            .font_metrics_type();
+        let font_metrics = text_item.info.font_info.font.metrics(metrics_type);
         let start_corner = LogicalVec2 {
             inline: self.current_state.inline_advance,
             block: self.current_state.baseline_offset -
@@ -578,12 +587,13 @@ impl LineItemLayout<'_, '_> {
         let content_rect = LogicalRect {
             start_corner,
             size: LogicalVec2 {
-                block: font_metrics.line_gap,
+                block: font_metrics.line_height,
                 inline: inline_advance,
             },
         };
 
-        let font_key = text_item.info.font_info.font.key(
+        let font = text_item.info.font_info.font.clone();
+        let font_key = font.key(
             self.layout.layout_context.painter_id,
             &self.layout.layout_context.font_context,
         );
@@ -593,11 +603,11 @@ impl LineItemLayout<'_, '_> {
             .fragments_and_logical_rect
             .push(FragmentAndLogicalRect::new(
                 Fragment::Text(Arc::new(TextFragment {
-                    base: BaseFragment::new(text_item.base_fragment_info, PhysicalRect::zero()),
+                    base: BaseFragment::new(text_item.base_fragment_info, PhysicalSize::zero()),
                     run_data: text_item.text_fragment_run_data,
-                    font_metrics: font_metrics.clone(),
+                    font,
                     font_key,
-                    glyphs: text_item.text,
+                    shaped_text_slice: text_item.shaped_text_slice,
                     justification_adjustment: self.justification_adjustment,
                     character_range_in_dom_node: text_item.character_range_in_dom_node,
                     is_empty_for_text_cursor: text_item.is_empty_for_text_cursor,
@@ -637,10 +647,7 @@ impl LineItemLayout<'_, '_> {
             // after the inline box is processed to find a final physical rectangle.
             LogicalRect {
                 start_corner: atomic_offset,
-                size: LogicalVec2::from_physical_size(
-                    &atomic_fragment.content_rect().size,
-                    ifc_writing_mode,
-                ),
+                size: atomic.size - padding_border_margin_sides.sum(),
             }
         };
 
@@ -731,44 +738,32 @@ impl LineItemLayout<'_, '_> {
             ));
     }
 
-    fn layout_float(&mut self, float: FloatLineItem) {
+    fn layout_float(&mut self, mut float: FloatLineItem) {
         // The `BoxFragment` for this float is positioned relative to the IFC, so we need
         // to move it to be positioned relative to our parent InlineBox line item. Float
         // fragments are children of these InlineBoxes and not children of the inline
         // formatting context, so that they are parented properly for StackingContext
         // properties such as opacity & filters.
-        let mut logical_rect = LogicalRect::from_physical_deprecated(
-            float.fragment.base.rect(),
-            self.containing_block(),
-        );
         let offset = LogicalVec2 {
             inline: Au::zero(),
             block: -self.line_metrics.block_offset,
         } - self.current_state.parent_offset -
             self.cumulative_relative_offset;
-        logical_rect.start_corner += offset;
+        float.fragment.logical_rect.start_corner += offset;
 
         self.current_state
             .fragments_and_logical_rect
-            .push(FragmentAndLogicalRect::new(
-                Fragment::Float(float.fragment),
-                logical_rect,
-            ));
+            .push(float.fragment.map_fragment(Fragment::Float));
     }
 
-    fn layout_block_level(&mut self, block_level: Arc<BoxFragment>) {
-        let containing_block = self.containing_block();
-        let mut content_rect =
-            LogicalRect::from_physical_deprecated(block_level.content_rect(), containing_block);
+    fn layout_block_level(&mut self, mut block_level: FragmentAndLogicalRect) {
+        let content_rect = &mut block_level.logical_rect;
         // Block-level boxes are always placed at the logical origin of the line.
         content_rect.start_corner.inline -= self.current_state.parent_offset.inline;
         content_rect.start_corner.block -= self.line_metrics.block_offset;
         self.current_state
             .fragments_and_logical_rect
-            .push(FragmentAndLogicalRect::new(
-                Fragment::Box(block_level),
-                content_rect,
-            ));
+            .push(block_level);
     }
 
     #[inline]
@@ -788,7 +783,7 @@ pub(super) enum LineItem {
     Atomic(Option<InlineBoxIdentifier>, AtomicLineItem),
     AbsolutelyPositioned(Option<InlineBoxIdentifier>, AbsolutelyPositionedLineItem),
     Float(Option<InlineBoxIdentifier>, FloatLineItem),
-    BlockLevel(Option<InlineBoxIdentifier>, Arc<BoxFragment>),
+    BlockLevel(Option<InlineBoxIdentifier>, FragmentAndLogicalRect),
     Tab {
         inline_box_identifier: Option<InlineBoxIdentifier>,
         advance: Au,
@@ -839,7 +834,7 @@ pub(super) struct TextRunLineItem {
     pub text_fragment_run_data: Arc<SharedTextRunData>,
     pub info: FontAndScriptInfo,
     pub base_fragment_info: BaseFragmentInfo,
-    pub text: Vec<Arc<ShapedTextSlice>>,
+    pub shaped_text_slice: Option<Arc<ShapedTextSlice>>,
     /// The range of characters this [`TextRunLineItem`] represents within the text of its
     /// original DOM node (modified by text transformation).
     pub character_range_in_dom_node: Range<Utf32CodeUnits>,
@@ -851,62 +846,42 @@ pub(super) struct TextRunLineItem {
 impl TextRunLineItem {
     /// Trim the removable white space at the end of this [`TextRunLineItem`].
     pub(crate) fn trim_removable_white_space_at_end(&mut self) {
-        while let Some(last) = self.text.last_mut() {
-            if last.all_removable() {
-                self.text.pop();
-                continue;
+        if let Some(shaped_text_slice) = self.shaped_text_slice.as_mut() {
+            if shaped_text_slice.all_removable() {
+                self.shaped_text_slice = None;
+            } else {
+                *shaped_text_slice = shaped_text_slice.without_removable_white_space();
             }
-            *last = last.without_removable_white_space();
-            break;
         }
     }
 
     fn trim_whitespace_at_start(&mut self, whitespace_trimmed: &mut Au) -> bool {
-        let index_of_first_non_whitespace = self
-            .text
-            .iter()
-            .position(|slice| !slice.all_removable())
-            .unwrap_or(self.text.len());
-
-        *whitespace_trimmed += self
-            .text
-            .drain(0..index_of_first_non_whitespace)
-            .map(|glyph| glyph.total_advance())
-            .sum();
-
+        if let Some(shaped_text_slice) = &self.shaped_text_slice &&
+            shaped_text_slice.all_removable()
+        {
+            *whitespace_trimmed += shaped_text_slice.total_advance();
+            self.shaped_text_slice = None;
+        }
         // Only keep going if we only encountered whitespace.
-        self.text.is_empty()
+        self.shaped_text_slice.is_none()
     }
 
     /// Returns a [`TrailingWhiteSpace`] with the measurement of hanging
     /// and removable white space and boolean saying whether or not there
     /// was preceding content.
     pub(crate) fn trailing_white_space(&self) -> (TrailingWhiteSpace<Au>, bool) {
-        let mut hangable = Au::zero();
-        let mut removable = Au::zero();
-        let mut preceded_by_content = false;
-
-        for slice in self.text.iter().rev() {
-            if hangable.is_zero() {
-                removable += slice.removable_advance();
-            } else {
-                hangable += slice.removable_advance();
-            }
-            hangable += slice.hangable_advance();
-
-            if slice.has_non_hangable_non_removable_content() {
-                preceded_by_content = true;
-                break;
-            }
-        }
-
-        (
-            TrailingWhiteSpace {
-                hangable,
-                removable,
-            },
-            preceded_by_content,
-        )
+        let slice = self.shaped_text_slice.as_ref();
+        slice
+            .map(|slice| {
+                (
+                    TrailingWhiteSpace {
+                        hangable: slice.hangable_advance(),
+                        removable: slice.removable_advance(),
+                    },
+                    slice.has_non_hangable_non_removable_content(),
+                )
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -958,7 +933,7 @@ pub(super) struct AbsolutelyPositionedLineItem {
 }
 
 pub(super) struct FloatLineItem {
-    pub fragment: Arc<BoxFragment>,
+    pub fragment: WithLogicalRect<Arc<BoxFragment>>,
     /// Whether or not this float Fragment has been placed yet. Fragments that
     /// do not fit on a line need to be placed after the hypothetical block start
     /// of the next line.

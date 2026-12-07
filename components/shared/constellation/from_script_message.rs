@@ -51,7 +51,7 @@ use webgpu_traits::{WebGPU, WebGPUAdapterResponse};
 use crate::structured_data::{BroadcastChannelMsg, StructuredSerializedData};
 use crate::{
     LogEntry, MessagePortMsg, PortMessageTask, PortTransferInfo, SessionHistoryTraversalRequest,
-    WindowSizeType,
+    SharedWorkerConnect, WindowSizeType,
 };
 
 pub type ScriptToConstellationSender =
@@ -103,7 +103,7 @@ pub enum ServiceWorkerManagerMsg {
 
 /// <https://w3c.github.io/ServiceWorker/#dfn-state>
 /// A service worker has an associated state, which is one of:
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum ServiceWorkerState {
     /// "parsed".
     /// It is initially "parsed".
@@ -503,6 +503,8 @@ pub struct AuxiliaryWebViewCreationRequest {
     pub opener_webview_id: WebViewId,
     /// The pipeline opener browsing context.
     pub opener_pipeline_id: PipelineId,
+    /// When true, the embedder should place the new WebView in a new top-level window.
+    pub in_new_window: bool,
     /// Sender for the constellation’s response to our request.
     pub response_sender: GenericSender<Option<AuxiliaryWebViewCreationResponse>>,
 }
@@ -668,6 +670,7 @@ pub enum ConstellationInterest {
 /// Messages from the script to the constellation.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum ScriptToConstellationMessage {
+    ConnectSharedWorker(Box<SharedWorkerConnect>),
     ServiceWorkerStateUpdateDone(ServiceWorkerId, PipelineId),
     ServiceWorkerAlgorithm(ServiceWorkerAlgorithm),
     /// Request to complete the transfer of a set of ports to a router.
@@ -795,6 +798,7 @@ pub enum ScriptToConstellationMessage {
     /// aborted this indicates that the pipeline's `load` event has already been dispatched.
     LoadFinished {
         aborted: bool,
+        initial_about_blank: bool,
     },
     /// A new load has been requested, with an option to replace the current entry once loaded
     /// instead of adding a new entry.
@@ -856,8 +860,8 @@ pub enum ScriptToConstellationMessage {
     /// Create a WebGPU Adapter instance
     RequestAdapter(
         GenericCallback<WebGPUAdapterResponse>,
-        wgpu_core::instance::RequestAdapterOptions,
-        wgpu_core::id::AdapterId,
+        webgpu_traits::RequestAdapterOptions,
+        webgpu_traits::id::AdapterId,
     ),
     #[cfg(feature = "webgpu")]
     /// Get WebGPU channel

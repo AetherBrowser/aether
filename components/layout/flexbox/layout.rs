@@ -182,7 +182,7 @@ impl FlexLineItem<'_> {
         flex_context: &mut FlexContext,
         all_baselines: &mut Baselines,
         main_position_cursor: &mut Au,
-    ) -> (Arc<BoxFragment>, LogicalRect<Au>, PositioningContext) {
+    ) -> (FragmentAndLogicalRect, PositioningContext) {
         // https://drafts.csswg.org/css-flexbox/#algo-main-align
         // “Align the items along the main-axis”
         *main_position_cursor +=
@@ -270,11 +270,14 @@ impl FlexLineItem<'_> {
         let container_writing_mode = containing_block.style.writing_mode;
         let style = self.item.box_.style();
 
+        let physical_content_size = content_rect
+            .size
+            .to_physical_size(flex_context.containing_block.style.writing_mode);
         let mut fragment = BoxFragment::new(
             fragment_info,
             style.clone(),
             self.layout_result.fragments,
-            Default::default(),
+            physical_content_size,
             PhysicalBoxSides::from_logical(
                 flex_context.sides_to_flow_relative(self.item.padding),
                 flex_context.sides_to_flow_relative(self.item.border),
@@ -288,11 +291,6 @@ impl FlexLineItem<'_> {
         // descendants, then lay out any relevant absolutely-positioned children. This
         // will remove those children from `self.positioning_context`.
         if style.establishes_containing_block_for_absolute_descendants(flags) {
-            // `layout_collected_children()` assumes that the physical content rect
-            // has already been resolved.
-            fragment
-                .base
-                .set_rect(content_rect.as_physical_deprecated(flex_context.containing_block));
             self.layout_result
                 .positioning_context
                 .layout_collected_children(flex_context.layout_context, &mut fragment);
@@ -302,15 +300,14 @@ impl FlexLineItem<'_> {
             content_rect.start_corner += relative_adjustement(style, containing_block);
         }
 
-        let fragment = Arc::new(fragment);
+        let fragment = Fragment::Box(Arc::new(fragment));
         self.item
             .box_
             .independent_formatting_context
             .base
-            .set_fragment(Fragment::Box(fragment.clone()));
+            .set_fragment(fragment.clone());
         (
-            fragment,
-            content_rect,
+            FragmentAndLogicalRect::new(fragment, content_rect),
             self.layout_result.positioning_context,
         )
     }
@@ -321,9 +318,9 @@ impl FlexLineItem<'_> {
 struct FinalFlexLineLayout {
     /// The final cross size of this flex line.
     cross_size: Au,
-    /// The [`BoxFragment`]s and [`PositioningContext`]s of all flex items,
+    /// The [`FragmentAndLogicalRect`]s and [`PositioningContext`]s of all flex items,
     /// one per flex item in "order-modified document order."
-    item_fragments: Vec<(Arc<BoxFragment>, LogicalRect<Au>, PositioningContext)>,
+    item_fragments: Vec<(FragmentAndLogicalRect, PositioningContext)>,
     /// The 'shared alignment baseline' of this flex line. This is the baseline used for
     /// baseline-aligned items if there are any, otherwise `None`.
     shared_alignment_baseline: Option<Au>,
@@ -553,7 +550,7 @@ impl FlexContainer {
             },
             LengthPercentageOrNormal::Normal => Au::zero(),
         };
-        let extra_space_from_main_gap = main_gap * (item_infos.len() as i32 - 1);
+        let extra_space_from_main_gap = gap_sum(main_gap, item_infos.len());
         let mut container_max_content_size = extra_space_from_main_gap;
         let mut container_min_content_size = if self.config.flex_wrap == FlexWrap::NOWRAP {
             extra_space_from_main_gap
@@ -730,7 +727,7 @@ impl FlexContainer {
             .iter()
             .map(|layout| layout.line_size.cross)
             .sum::<Au>() +
-            cross_gap * (line_count as i32 - 1);
+            gap_sum(cross_gap, line_count);
         let content_block_size = match self.config.flex_axis {
             FlexAxis::Row => content_cross_size,
             FlexAxis::Column => container_main_size,
@@ -898,8 +895,8 @@ impl FlexContainer {
                     all_baselines.last = line_all_baselines.last;
                 }
 
-                for (_, content_rect, _) in &mut final_line_layout.item_fragments {
-                    content_rect.start_corner += flow_relative_line_position;
+                for (fragment_and_rect, _) in &mut final_line_layout.item_fragments {
+                    fragment_and_rect.logical_rect.start_corner += flow_relative_line_position;
                 }
                 final_line_layout.item_fragments
             },
@@ -922,15 +919,15 @@ impl FlexContainer {
                 FlexContent::FlexItemPlaceholder => {
                     // The `flex_item_fragments` iterator yields one fragment
                     // per flex item, in the original order.
-                    let (fragment, content_rect, mut child_positioning_context) =
+                    let (fragment_and_rect, mut child_positioning_context) =
                         flex_item_fragments.next().unwrap();
                     child_positioning_context.adjust_static_position_of_hoisted_fragments(
-                        &content_rect,
+                        &fragment_and_rect.logical_rect,
                         self.style.writing_mode,
                         PositioningContextLength::zero(),
                     );
                     positioning_context.append(child_positioning_context);
-                    FragmentAndLogicalRect::new(Fragment::Box(fragment), content_rect)
+                    fragment_and_rect
                 },
             })
             .collect::<Vec<_>>();
@@ -962,7 +959,7 @@ impl FlexContainer {
         let depends_on_block_constraints = true;
 
         IndependentFormattingContextLayoutResult {
-            fragments: FragmentChildren::Logical(fragments),
+            fragments: FragmentChildren(fragments),
             content_block_size,
             content_inline_size_for_table: None,
             baselines,
@@ -1047,6 +1044,10 @@ impl FlexContainer {
             });
         }
     }
+}
+
+fn gap_sum(gap: Au, count: usize) -> Au {
+    gap * count.saturating_sub(1) as i32
 }
 
 /// Align all flex lines per `align-content` according to
@@ -1220,7 +1221,7 @@ impl InitialFlexLineLayout<'_> {
         let item_count = items.len();
         let (item_used_main_sizes, free_space_in_main_axis) = Self::resolve_flexible_lengths(
             &items,
-            container_main_size - main_gap * (item_count as i32 - 1),
+            container_main_size - gap_sum(main_gap, item_count),
         );
 
         // https://drafts.csswg.org/css-flexbox/#algo-cross-item
@@ -2735,17 +2736,31 @@ impl FlexItemBox {
     ) -> Au {
         let mut positioning_context = PositioningContext::default();
 
+        let inline_stretch_size = flex_context
+            .containing_block
+            .inline_stretch_size(pbm_auto_is_zero.cross);
+
         // We are computing the intrinsic block size, so the tentative block size that we use
         // as an input to the intrinsic inline sizes needs to ignore the values of the sizing
         // properties in the block axis.
-        let tentative_block_size = SizeConstraint::default();
+        let tentative_block_size = self
+            .independent_formatting_context
+            .tentative_block_content_size(preferred_aspect_ratio, inline_stretch_size)
+            .map(|tentative_block_content_size| {
+                let block_stretch_size = flex_context
+                    .containing_block
+                    .block_stretch_size(pbm_auto_is_zero.main);
+                SizeConstraint::Definite(Size::Initial.resolve_for_preferred(
+                    Size::FitContent,
+                    block_stretch_size,
+                    &LazyCell::new(|| tentative_block_content_size),
+                ))
+            })
+            .unwrap_or_default();
 
         // TODO: This is wrong if the item writing mode is different from the flex
         // container's writing mode.
         let inline_size = LazyCell::new(|| {
-            let stretch_size = flex_context
-                .containing_block
-                .inline_stretch_size(pbm_auto_is_zero.cross);
             let get_content_size = || {
                 self.inline_content_sizes(
                     flex_context,
@@ -2757,7 +2772,7 @@ impl FlexItemBox {
                 LogicalAxis::Inline,
                 automatic_inline_size,
                 Au::zero,
-                stretch_size,
+                inline_stretch_size,
                 get_content_size,
                 false,
                 || None, /* ratio_dependent_block_size */

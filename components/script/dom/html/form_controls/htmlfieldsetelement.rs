@@ -3,11 +3,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::default::Default;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
+use script_bindings::dom::UnrootedDom;
 use stylo_dom::ElementState;
 
 use crate::dom::bindings::codegen::Bindings::HTMLFieldSetElementBinding::HTMLFieldSetElementMethods;
@@ -35,6 +37,7 @@ pub(crate) struct HTMLFieldSetElement {
     /// The first [`HTMLLegendElement`] child as of the last children change. Descendants of it
     /// are not disabled by this fieldset, so they must be updated when it changes.
     first_legend: MutNullableDom<HTMLLegendElement>,
+    elements: MutNullableDom<HTMLCollection>,
 }
 
 impl HTMLFieldSetElement {
@@ -53,6 +56,7 @@ impl HTMLFieldSetElement {
             form_owner: Default::default(),
             validity_state: Default::default(),
             first_legend: Default::default(),
+            elements: Default::default(),
         }
     }
 
@@ -63,9 +67,9 @@ impl HTMLFieldSetElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLFieldSetElement> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLFieldSetElement::new_inherited(
+            Rc::new(HTMLFieldSetElement::new_inherited(
                 local_name, prefix, document,
             )),
             document,
@@ -90,10 +94,17 @@ impl HTMLFieldSetElement {
 impl HTMLFieldSetElementMethods<crate::DomTypeHolder> for HTMLFieldSetElement {
     /// <https://html.spec.whatwg.org/multipage/#dom-fieldset-elements>
     fn Elements(&self, cx: &mut js::context::JSContext) -> DomRoot<HTMLCollection> {
-        HTMLCollection::new_with_filter_fn(cx, &self.owner_window(), self.upcast(), |element, _| {
-            element
-                .downcast::<HTMLElement>()
-                .is_some_and(HTMLElement::is_listed_element)
+        self.elements.or_init(|| {
+            HTMLCollection::new_with_filter_fn(
+                cx,
+                &self.owner_window(),
+                self.upcast(),
+                |element, _| {
+                    element
+                        .downcast::<HTMLElement>()
+                        .is_some_and(HTMLElement::is_listed_element)
+                },
+            )
         })
     }
 
@@ -222,6 +233,10 @@ impl VirtualMethods for HTMLFieldSetElement {
 impl FormControl for HTMLFieldSetElement {
     fn form_owner(&self) -> Option<DomRoot<HTMLFormElement>> {
         self.form_owner.get()
+    }
+
+    fn form_owner_unrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, HTMLFormElement>> {
+        self.form_owner.get_unrooted(no_gc)
     }
 
     fn set_form_owner(&self, _cx: &mut JSContext, form: Option<&HTMLFormElement>) {

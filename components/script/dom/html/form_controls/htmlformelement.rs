@@ -4,6 +4,7 @@
 
 use std::borrow::{Cow, ToOwned};
 use std::cell::Cell;
+use std::rc::Rc;
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use dom_struct::dom_struct;
@@ -151,9 +152,9 @@ impl HTMLFormElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLFormElement> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLFormElement::new_inherited(local_name, prefix, document)),
+            Rc::new(HTMLFormElement::new_inherited(local_name, prefix, document)),
             document,
             proto,
         )
@@ -865,7 +866,7 @@ impl HTMLFormElement {
         // TODO
 
         // Step 12. Let action be the submitter element's action.
-        let mut action = submitter.action();
+        let mut action = submitter.action(cx.no_gc());
 
         // Step 13. If action is the empty string, let action be the URL of the form document.
         if action.is_empty() {
@@ -907,7 +908,7 @@ impl HTMLFormElement {
         // for choosing a navigable given target, form's node navigable, and noopener.
         let Some(chosen) = doc.browsing_context().and_then(|source| {
             source
-                .choose_a_navigable(cx, &target.unwrap_or_default(), noopener)
+                .choose_a_navigable(cx, &target.unwrap_or_default(), noopener, false)
                 .0
         }) else {
             // Step 23. If targetNavigable is null, then return.
@@ -1632,7 +1633,7 @@ pub(crate) enum FormSubmitterElement<'a> {
 
 impl FormSubmitterElement<'_> {
     /// <https://html.spec.whatwg.org/multipage/#concept-fs-action>
-    fn action(&self) -> DOMString {
+    fn action(&self, no_gc: &NoGC) -> DOMString {
         match *self {
             FormSubmitterElement::Form(form) => form.Action(),
             FormSubmitterElement::Input(input_element) => input_element
@@ -1640,7 +1641,7 @@ impl FormSubmitterElement<'_> {
                 .get_nullable_string_attribute(&local_name!("formaction"))
                 .unwrap_or_else(|| {
                     input_element
-                        .form_owner()
+                        .form_owner_unrooted(no_gc)
                         .map(|form| form.Action())
                         .unwrap_or_default()
                 }),
@@ -1649,7 +1650,7 @@ impl FormSubmitterElement<'_> {
                 .get_nullable_string_attribute(&local_name!("formaction"))
                 .unwrap_or_else(|| {
                     button_element
-                        .form_owner()
+                        .form_owner_unrooted(no_gc)
                         .map(|form| form.Action())
                         .unwrap_or_default()
                 }),
@@ -1757,6 +1758,7 @@ impl FormSubmitterElement<'_> {
 
 pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
     fn form_owner(&self) -> Option<DomRoot<HTMLFormElement>>;
+    fn form_owner_unrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, HTMLFormElement>>;
     fn set_form_owner(&self, cx: &mut JSContext, form: Option<&HTMLFormElement>);
     fn to_html_element(&self) -> &HTMLElement;
 

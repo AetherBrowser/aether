@@ -176,7 +176,6 @@ skip = [
     # Duplicated by wgpu/egui+dependencies
     "objc2-ui-kit",
     "read-fonts",
-    "font-types",
     "skrifa",
     "vello_common",
     "vello_cpu",
@@ -208,12 +207,6 @@ skip = [
     "toml_datetime",
     "winnow",
 
-    # Duplicated by cssparser which brings in new versions
-    "phf",
-    "phf_generator",
-    "phf_macros",
-    "phf_shared",
-
     # Duplicated by serde_with crate (proc macro helpers, so no binary size increase)
     "darling",
     "darling_core",
@@ -222,6 +215,21 @@ skip = [
     # env_logger still uses jiff 0.2
     "jiff",
     "jiff-core",
+
+    # vello uses old version of wgpu
+    "wgpu-types",
+    "wgpu-naga-bridge",
+    "wgpu-hal",
+    "wgpu-core-deps-emscripten",
+    "wgpu-core-deps-apple",
+    "wgpu-core",
+    "naga-types",
+    "naga",
+
+    # duplicated by wgpu
+    "glow",
+    "bit-vec",
+    "bit-set",
 ]
 
 # github.com organizations to allow git sources for

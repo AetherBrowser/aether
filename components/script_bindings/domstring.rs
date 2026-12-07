@@ -627,10 +627,23 @@ impl TracedDOMString {
     /// This works the same as `make_ascii_lowercase` on std::string. This means that any character in [A-Z]
     /// will be transformed to lower case but other characters stay the same (either ASCII or not ASCII).
     pub fn make_ascii_lowercase(&mut self) {
-        self.0
-            .borrow_mut()
-            .ensure_rust_string()
-            .make_ascii_lowercase();
+        // Only convert a JavaScript string to a Rust string if it has characters to lowercase.
+        // Both Latin-1 and UTF-8 encode [A-Z] as the same bytes, which can't be part of other
+        // UTF-8 characters.
+        let has_ascii_uppercase = {
+            // This is safe as the bytes do not leave this block and no GC can happen.
+            let no_gc = unsafe { NoGC::new() };
+            self.encoded_bytes(&no_gc)
+                .bytes()
+                .iter()
+                .any(u8::is_ascii_uppercase)
+        };
+        if has_ascii_uppercase {
+            self.0
+                .borrow_mut()
+                .ensure_rust_string()
+                .make_ascii_lowercase();
+        }
     }
 
     pub fn push_str(&mut self, string_to_push: &str) {
@@ -669,12 +682,12 @@ impl TracedDOMString {
     }
 
     pub fn parse<T: FromStr>(&self) -> Result<T, <T as FromStr>::Err> {
-        self.str().parse::<T>()
+        self.with_str_reference(|string| string.parse::<T>())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#rules-for-parsing-floating-point-number-values>
     pub fn parse_floating_point_number(&self) -> Option<f64> {
-        parse_floating_point_number(&self.str())
+        self.with_str_reference(parse_floating_point_number)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#best-representation-of-the-number-as-a-floating-point-number>
@@ -688,11 +701,11 @@ impl TracedDOMString {
     }
 
     pub fn to_lowercase(&self) -> String {
-        self.str().to_lowercase()
+        self.with_str_reference(str::to_lowercase)
     }
 
     pub fn to_uppercase(&self) -> String {
-        self.str().to_uppercase()
+        self.with_str_reference(|s| s.to_uppercase())
     }
 
     pub fn strip_newlines(&mut self) {
@@ -737,15 +750,15 @@ impl TracedDOMString {
     }
 
     pub fn starts_with_str(&self, needle: &str) -> bool {
-        self.str().starts_with(needle)
+        self.with_str_reference(|string| string.starts_with(needle))
     }
 
     pub fn ends_with_str(&self, needle: &str) -> bool {
-        self.str().ends_with(needle)
+        self.with_str_reference(|string| string.ends_with(needle))
     }
 
     pub fn contains(&self, needle: &str) -> bool {
-        self.str().contains(needle)
+        self.with_str_reference(|string| string.contains(needle))
     }
 
     /// Returns whether this [`DOMString`] is an ASCII case-insensitive match for `other`,
@@ -901,7 +914,7 @@ impl TracedDOMString {
 
     /// Call the callback with a `&str` reference of the string stored in this [`DOMString`]. Note
     /// that if the [`DOMString`] cannot be interpreted as a Rust string a conversion will be done.
-    fn with_str_reference<Result>(&self, callback: fn(&str) -> Result) -> Result {
+    fn with_str_reference<Result>(&self, callback: impl Fn(&str) -> Result) -> Result {
         // This is safe as the bytes do not leave this function and no GC can happen. The result always has a
         // different lifetime which is enforced by creating the no_gc in this scope.
         let no_gc = unsafe { NoGC::new() };
@@ -1190,13 +1203,21 @@ impl From<&str> for DOMString {
 
 impl From<DOMString> for LocalName {
     fn from(dom_string: DOMString) -> LocalName {
-        dom_string.with_str_reference(|string| LocalName::from(string))
+        if let DOMStringType::Atom(AtomTypes::LocalName(local_name)) = &*dom_string.0.0.borrow() {
+            local_name.clone()
+        } else {
+            dom_string.with_str_reference(|string| LocalName::from(string))
+        }
     }
 }
 
 impl From<&DOMString> for LocalName {
     fn from(dom_string: &DOMString) -> LocalName {
-        dom_string.with_str_reference(|string| LocalName::from(string))
+        if let DOMStringType::Atom(AtomTypes::LocalName(local_name)) = &*dom_string.0.0.borrow() {
+            local_name.clone()
+        } else {
+            dom_string.with_str_reference(|string| LocalName::from(string))
+        }
     }
 }
 
@@ -1389,6 +1410,21 @@ mod tests {
         assert!(s.starts_with('A'));
         let s2 = DOMString::from("");
         assert!(s2.is_empty());
+    }
+
+    #[test]
+    fn make_ascii_lowercase_converts_only_strings_with_uppercase() {
+        // Without characters to lowercase, a Latin-1 string isn't converted.
+        let mut lowercase = from_latin1(b"data-id\xB2".to_vec());
+        lowercase.make_ascii_lowercase();
+        let traced: &TracedDOMString = &lowercase;
+        assert!(matches!(*traced.0.borrow(), DOMStringType::Latin1Vec(_)));
+        assert_eq!(&*lowercase.str(), "data-id²");
+
+        // Characters in [A-Z] are lowercased, but not the other ones.
+        let mut uppercase = from_latin1(b"Data-ID\xC0".to_vec());
+        uppercase.make_ascii_lowercase();
+        assert_eq!(&*uppercase.str(), "data-idÀ");
     }
 
     #[test]

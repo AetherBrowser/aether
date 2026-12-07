@@ -294,15 +294,20 @@ pub(crate) fn rasterize_svg(svg: &[u8], size_px: u32) -> Option<egui::ColorImage
 
 #[cfg(test)]
 mod tests {
+    /// egui 0.38 panics in debug if a frame's texture updates are dropped unused.
+    fn finish_ui(mut output: egui::FullOutput) {
+        output.textures_delta.clear();
+    }
+
     use super::*;
 
     #[test]
     fn back_svg_rasterizes() {
         let image =
             rasterize_svg(ToolbarIcon::Back.svg_bytes(), 32).expect("back.svg should rasterize");
-        assert_eq!(image.size, [32, 32]);
+        assert_eq!(image.resolution(), [32, 32]);
         assert!(
-            image.pixels.iter().any(|pixel| pixel.a() > 0),
+            image.pixels().iter().any(|pixel| pixel.a() > 0),
             "back icon should not be fully transparent"
         );
     }
@@ -312,7 +317,7 @@ mod tests {
         let covered_pixels = |icon: ToolbarIcon| {
             rasterize_svg(icon.svg_bytes(), 32)
                 .expect("bookmark icon should rasterize")
-                .pixels
+                .pixels()
                 .iter()
                 .filter(|pixel| pixel.a() > 0)
                 .count()
@@ -334,9 +339,9 @@ mod tests {
             ToolbarIcon::ChevronDown,
         ] {
             let image = rasterize_svg(icon.svg_bytes(), 32).expect("chevron should rasterize");
-            assert_eq!(image.size, [32, 32]);
+            assert_eq!(image.resolution(), [32, 32]);
             assert!(
-                image.pixels.iter().any(|pixel| pixel.a() > 0),
+                image.pixels().iter().any(|pixel| pixel.a() > 0),
                 "chevron icon should not be fully transparent"
             );
         }
@@ -346,9 +351,9 @@ mod tests {
     fn close_svg_rasterizes() {
         let image =
             rasterize_svg(ToolbarIcon::Close.svg_bytes(), 32).expect("close.svg should rasterize");
-        assert_eq!(image.size, [32, 32]);
+        assert_eq!(image.resolution(), [32, 32]);
         assert!(
-            image.pixels.iter().any(|pixel| pixel.a() > 0),
+            image.pixels().iter().any(|pixel| pixel.a() > 0),
             "close icon should not be fully transparent"
         );
     }
@@ -357,9 +362,9 @@ mod tests {
     fn forward_svg_rasterizes() {
         let image = rasterize_svg(ToolbarIcon::Forward.svg_bytes(), 32)
             .expect("forward.svg should rasterize");
-        assert_eq!(image.size, [32, 32]);
+        assert_eq!(image.resolution(), [32, 32]);
         assert!(
-            image.pixels.iter().any(|pixel| pixel.a() > 0),
+            image.pixels().iter().any(|pixel| pixel.a() > 0),
             "forward icon should not be fully transparent"
         );
     }
@@ -368,9 +373,9 @@ mod tests {
     fn home_svg_rasterizes() {
         let image =
             rasterize_svg(ToolbarIcon::Home.svg_bytes(), 32).expect("home.svg should rasterize");
-        assert_eq!(image.size, [32, 32]);
+        assert_eq!(image.resolution(), [32, 32]);
         assert!(
-            image.pixels.iter().any(|pixel| pixel.a() > 0),
+            image.pixels().iter().any(|pixel| pixel.a() > 0),
             "home icon should not be fully transparent"
         );
     }
@@ -379,9 +384,9 @@ mod tests {
     fn menu_svg_rasterizes() {
         let image =
             rasterize_svg(ToolbarIcon::Menu.svg_bytes(), 32).expect("menu.svg should rasterize");
-        assert_eq!(image.size, [32, 32]);
+        assert_eq!(image.resolution(), [32, 32]);
         assert!(
-            image.pixels.iter().any(|pixel| pixel.a() > 0),
+            image.pixels().iter().any(|pixel| pixel.a() > 0),
             "menu icon should not be fully transparent"
         );
     }
@@ -390,9 +395,9 @@ mod tests {
     fn plus_svg_rasterizes() {
         let image =
             rasterize_svg(ToolbarIcon::Plus.svg_bytes(), 32).expect("plus.svg should rasterize");
-        assert_eq!(image.size, [32, 32]);
+        assert_eq!(image.resolution(), [32, 32]);
         assert!(
-            image.pixels.iter().any(|pixel| pixel.a() > 0),
+            image.pixels().iter().any(|pixel| pixel.a() > 0),
             "plus icon should not be fully transparent"
         );
     }
@@ -401,9 +406,9 @@ mod tests {
     fn reload_svg_rasterizes() {
         let image = rasterize_svg(ToolbarIcon::Reload.svg_bytes(), 32)
             .expect("reload.svg should rasterize");
-        assert_eq!(image.size, [32, 32]);
+        assert_eq!(image.resolution(), [32, 32]);
         assert!(
-            image.pixels.iter().any(|pixel| pixel.a() > 0),
+            image.pixels().iter().any(|pixel| pixel.a() > 0),
             "reload icon should not be fully transparent"
         );
     }
@@ -412,9 +417,9 @@ mod tests {
     fn stop_svg_rasterizes() {
         let image = rasterize_svg(ToolbarIcon::Stop.svg_bytes(), 32)
             .expect("stop-reload.svg should rasterize");
-        assert_eq!(image.size, [32, 32]);
+        assert_eq!(image.resolution(), [32, 32]);
         assert!(
-            image.pixels.iter().any(|pixel| pixel.a() > 0),
+            image.pixels().iter().any(|pixel| pixel.a() > 0),
             "stop icon should not be fully transparent"
         );
     }
@@ -423,9 +428,9 @@ mod tests {
     fn context_fill_svg_rasterizes() {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity"><rect width="16" height="16"/></svg>"#;
         let image = rasterize_svg(svg, 32).expect("context-fill SVG should rasterize");
-        assert_eq!(image.size, [32, 32]);
+        assert_eq!(image.resolution(), [32, 32]);
         assert!(
-            image.pixels.iter().any(|pixel| pixel.a() > 0),
+            image.pixels().iter().any(|pixel| pixel.a() > 0),
             "context-fill should be treated as an opaque white fill"
         );
     }
@@ -435,7 +440,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut icons = ToolbarIconCache::default();
 
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        finish_ui(ctx.run_ui(egui::RawInput::default(), |ui| {
             assert_eq!(
                 icons.navigation_button(ui, ToolbarIcon::Back).rect.size(),
                 egui::Vec2::splat(NAVIGATION_CONTROL_SIZE)
@@ -444,7 +449,7 @@ mod tests {
                 icons.location_button(ui, ToolbarIcon::Bookmark).rect.size(),
                 egui::Vec2::splat(LOCATION_BUTTON_SIZE)
             );
-        });
+        }));
     }
 
     #[test]

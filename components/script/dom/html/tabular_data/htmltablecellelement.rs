@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::rc::Rc;
+
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
 use js::rust::HandleObject;
@@ -49,9 +51,9 @@ impl HTMLTableCellElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLTableCellElement> {
-        let n = Node::reflect_node_with_proto(
+        let n = Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLTableCellElement::new_inherited(
+            Rc::new(HTMLTableCellElement::new_inherited(
                 local_name, prefix, document,
             )),
             document,
@@ -97,6 +99,48 @@ impl HTMLTableCellElementMethods<crate::DomTypeHolder> for HTMLTableCellElement 
 
     // <https://html.spec.whatwg.org/multipage/#dom-tdth-width>
     make_nonzero_dimension_setter!(SetWidth, "width");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-th-abbr>
+    make_getter!(Abbr, "abbr");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-th-abbr>
+    make_setter!(SetAbbr, "abbr");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tdth-align>
+    make_getter!(Align, "align");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tdth-align>
+    make_setter!(SetAlign, "align");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tdth-axis>
+    make_getter!(Axis, "axis");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tdth-axis>
+    make_setter!(SetAxis, "axis");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tdth-ch>
+    make_getter!(Ch, "char");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tdth-ch>
+    make_setter!(SetCh, "char");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tdth-choff>
+    make_getter!(ChOff, "charoff");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tdth-choff>
+    make_setter!(SetChOff, "charoff");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tdth-nowrap>
+    make_bool_getter!(NoWrap, "nowrap");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tdth-nowrap>
+    make_bool_setter!(SetNoWrap, "nowrap");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tdth-valign>
+    make_getter!(VAlign, "valign");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tdth-valign>
+    make_setter!(SetVAlign, "valign");
 
     /// <https://html.spec.whatwg.org/multipage/#dom-tdth-cellindex>
     fn CellIndex(&self) -> i32 {

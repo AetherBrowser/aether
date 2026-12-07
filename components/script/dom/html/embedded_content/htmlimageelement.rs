@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell};
@@ -15,8 +16,7 @@ use js::rust::HandleObject;
 use layout_api::BoxAreaType;
 use mime::{self, Mime};
 use net_traits::image_cache::{
-    Image, ImageCache, ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable,
-    ImageResponse, PendingImageId,
+    Image, ImageCache, ImageCacheResult, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
 };
 use net_traits::request::{CorsSettings, Destination, Initiator, RequestId};
 use net_traits::{
@@ -25,6 +25,7 @@ use net_traits::{
 use num_traits::ToPrimitive;
 use pixels::{CorsStatus, ImageMetadata, Snapshot};
 use script_bindings::cell::DomRefCell;
+use script_bindings::dom::UnrootedDom;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_url::ServoUrl;
 use servo_url::origin::MutableOrigin;
@@ -325,7 +326,7 @@ impl HTMLImageElement {
         let trusted_node = Trusted::new(self);
         let generation = self.generation_id();
         let window = self.owner_window();
-        let callback = window.register_image_cache_listener(id, move |response, _| {
+        window.register_image_cache_listener(id, move |response, _| {
             let trusted_node = trusted_node.clone();
             let window = trusted_node.root().owner_window();
             let callback_type = change_type.clone();
@@ -354,12 +355,6 @@ impl HTMLImageElement {
                 }
             }));
         });
-
-        window.image_cache().add_listener(ImageLoadListener::new(
-            callback,
-            window.pipeline_id(),
-            id,
-        ));
     }
 
     fn fetch_request(&self, img_url: &ServoUrl, id: PendingImageId) {
@@ -1318,9 +1313,9 @@ impl HTMLImageElement {
         proto: Option<HandleObject>,
         creator: ElementCreator,
     ) -> DomRoot<HTMLImageElement> {
-        let image_element = Node::reflect_node_with_proto(
+        let image_element = Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLImageElement::new_inherited(
+            Rc::new(HTMLImageElement::new_inherited(
                 local_name, prefix, document, creator,
             )),
             document,
@@ -2042,6 +2037,10 @@ impl VirtualMethods for HTMLImageElement {
 impl FormControl for HTMLImageElement {
     fn form_owner(&self) -> Option<DomRoot<HTMLFormElement>> {
         self.form_owner.get()
+    }
+
+    fn form_owner_unrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, HTMLFormElement>> {
+        self.form_owner.get_unrooted(no_gc)
     }
 
     fn set_form_owner(&self, _cx: &mut JSContext, form: Option<&HTMLFormElement>) {

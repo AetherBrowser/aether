@@ -61,7 +61,8 @@ fun Servo(
     logStr: String?,
     onLoadingStateChange: (LoadingState) -> Unit,
     onTitleChange: (String) -> Unit,
-    client: Servo.Client,
+    onUrlChange: (String) -> Unit,
+    onAlert: (String) -> Unit,
     navigator: ServoNavigator,
     modifier: Modifier = Modifier,
 ) {
@@ -75,13 +76,14 @@ fun Servo(
             logStr = logStr,
             experimentalMode = experimentalModeEnabled,
             scope = scope,
-            client = client,
             context = context,
             navigator = navigator,
             onImeShow = { softKeyboardVisible = true },
             onImeHide = { softKeyboardVisible = false },
             onLoadingStateChange = onLoadingStateChange,
             onTitleChange = onTitleChange,
+            onUrlChange = onUrlChange,
+            onAlert = onAlert,
         )
     }
 
@@ -403,26 +405,25 @@ private const val COMPOSITION_START = 0
 private const val COMPOSITION_UPDATE = 1
 private const val COMPOSITION_END = 2
 
-class Servo
-internal constructor(
+internal class Servo(
     args: String?,
     url: String?,
     logStr: String?,
     experimentalMode: Boolean,
     private val scope: CoroutineScope,
-    client: Client,
     context: Context,
     navigator: ServoNavigator,
     onImeShow: () -> Unit,
     onImeHide: () -> Unit,
     onLoadingStateChange: (LoadingState) -> Unit,
     onTitleChange: (String) -> Unit,
+    onUrlChange: (String) -> Unit,
+    onAlert: (String) -> Unit,
 ) {
     private val jni = JNIServo()
     internal val glDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
     private val servoCallbacks =
         Callbacks(
-            client,
             jni,
             scope,
             glDispatcher,
@@ -431,6 +432,8 @@ internal constructor(
             onImeHide,
             onLoadingStateChange,
             onTitleChange,
+            onUrlChange,
+            onAlert,
         )
 
     init {
@@ -543,14 +546,7 @@ internal constructor(
         scope.launch(glDispatcher) { jni.doFrame() }
     }
 
-    interface Client {
-        fun onAlert(message: String)
-
-        fun onUrlChanged(url: String)
-    }
-
     private class Callbacks(
-        private var client: Client,
         private val jni: JNIServo,
         private val scope: CoroutineScope,
         private val glDispatcher: CoroutineDispatcher,
@@ -559,7 +555,9 @@ internal constructor(
         private val onImeHide: () -> Unit,
         private val onLoadingStateChange: (LoadingState) -> Unit,
         private val onTitleChange: (String) -> Unit,
-    ) : JNIServo.Callbacks, Client {
+        private val onUrlChange: (String) -> Unit,
+        private val onAlert: (String) -> Unit,
+    ) : JNIServo.Callbacks {
         var suspended: Boolean = false
 
         override fun wakeup() {
@@ -569,7 +567,7 @@ internal constructor(
         }
 
         override fun onAlert(message: String) {
-            scope.launch { client.onAlert(message) }
+            scope.launch { onAlert.invoke(message) }
         }
 
         override fun onImeShow() {
@@ -593,7 +591,7 @@ internal constructor(
         }
 
         override fun onUrlChanged(url: String) {
-            scope.launch { client.onUrlChanged(url) }
+            scope.launch { onUrlChange(url) }
         }
 
         override fun onHistoryChanged(canGoBack: Boolean, canGoForward: Boolean) {

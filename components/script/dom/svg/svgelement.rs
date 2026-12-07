@@ -2,9 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::rc::Rc;
+
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use script_bindings::codegen::GenericBindings::ElementBinding::ScrollLogicalPosition;
 use script_bindings::codegen::GenericBindings::WindowBinding::ScrollBehavior;
@@ -22,9 +24,8 @@ use crate::dom::bindings::codegen::Bindings::HTMLOrSVGOrMathMLElementBinding::Fo
 use crate::dom::bindings::codegen::Bindings::SVGElementBinding::SVGElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
-use crate::dom::css::cssstyledeclaration::{
-    CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner,
-};
+use crate::dom::css::cssstyledeclaration::{CSSModificationAccess, CSSStyleOwner};
+use crate::dom::css::cssstyleproperties::CSSStyleProperties;
 use crate::dom::document::Document;
 use crate::dom::document::focus::FocusableArea;
 use crate::dom::domstringmap::DOMStringMap;
@@ -44,7 +45,7 @@ use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement};
 #[dom_struct]
 pub(crate) struct SVGElement {
     element: Element,
-    style_decl: MutNullableDom<CSSStyleDeclaration>,
+    style_decl: MutNullableDom<CSSStyleProperties>,
     dataset: MutNullableDom<DOMStringMap>,
 }
 
@@ -77,9 +78,9 @@ impl SVGElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<SVGElement> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(SVGElement::new_inherited(tag_name, prefix, document)),
+            Rc::new(SVGElement::new_inherited(tag_name, prefix, document)),
             document,
             proto,
         )
@@ -154,10 +155,10 @@ impl VirtualMethods for SVGElement {
 
 impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
-    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleDeclaration> {
+    fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleProperties> {
         self.style_decl.or_init(|| {
             let global = self.owner_window();
-            CSSStyleDeclaration::new(
+            CSSStyleProperties::new(
                 cx,
                 &global,
                 CSSStyleOwner::Element(Dom::from_ref(self.upcast())),
@@ -179,6 +180,27 @@ impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
     /// <https://html.spec.whatwg.org/multipage/#dom-noncedelement-nonce>
     fn Nonce(&self) -> DOMString {
         self.as_element().nonce_value().into()
+    }
+
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__ownerSVGElement>
+    fn GetOwnerSVGElement(&self, no_gc: &NoGC) -> Option<DomRoot<SVGSVGElement>> {
+        let mut ancestor = self
+            .upcast::<Node>()
+            .parent_in_flat_tree(no_gc)
+            .into_parent();
+        while let Some(node) = ancestor {
+            let element = node.downcast::<Element>()?;
+            if element.namespace() != &ns!(svg) ||
+                element.local_name() == &local_name!("foreignObject")
+            {
+                return None;
+            }
+            if let Some(svg) = node.downcast::<SVGSVGElement>() {
+                return Some(DomRoot::from_ref(svg));
+            }
+            ancestor = node.parent_in_flat_tree(no_gc).into_parent();
+        }
+        None
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-noncedelement-nonce>

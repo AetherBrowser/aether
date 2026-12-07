@@ -9,18 +9,17 @@ use app_units::Au;
 use euclid::default::{Point2D, Rect, Size2D};
 use fonts_traits::{FontDataAndIndex, FontIdentifier, LocalFontIdentifier, SkrifaFont};
 use freetype_sys::{
-    FT_F26Dot6, FT_Get_Char_Index, FT_Get_Kerning, FT_GlyphSlot, FT_KERNING_DEFAULT,
-    FT_LOAD_DEFAULT, FT_LOAD_NO_HINTING, FT_Load_Glyph, FT_Size_Metrics, FT_SizeRec, FT_UInt,
-    FT_ULong, FT_Vector,
+    FT_F26Dot6, FT_Get_Char_Index, FT_GlyphSlot, FT_LOAD_DEFAULT, FT_LOAD_NO_HINTING,
+    FT_Load_Glyph, FT_Size_Metrics, FT_SizeRec, FT_UInt, FT_ULong,
 };
 use log::debug;
 use memmap2::Mmap;
 use parking_lot::ReentrantMutex;
 use read_fonts::TableProvider;
 use read_fonts::types::Tag;
-use skrifa::font::Blob;
+use skrifa::font::{Blob, Variation};
 use style::Zero;
-use webrender_api::{FontInstanceFlags, FontInstancePlatformOptions, FontVariation};
+use webrender_api::{FontInstanceFlags, FontInstancePlatformOptions};
 
 use super::library_handle::FreeTypeLibraryHandle;
 use crate::FontData;
@@ -56,7 +55,6 @@ pub struct PlatformFont {
     face: ReentrantMutex<FreeTypeFace>,
     requested_face_size: Au,
     actual_face_size: Au,
-    variations: Vec<FontVariation>,
     synthetic_bold: bool,
     /// A member that allows using `skrifa` to read values from this font.
     /// Eventually, this should be eliminated in favor of reading the shared
@@ -83,7 +81,6 @@ impl PlatformFontMethods for PlatformFont {
             face: ReentrantMutex::new(face),
             requested_face_size,
             actual_face_size,
-            variations: vec![],
             synthetic_bold: false,
             data_and_index: FontDataAndIndex {
                 data: font_data.clone(),
@@ -121,7 +118,6 @@ impl PlatformFontMethods for PlatformFont {
             face: ReentrantMutex::new(face),
             requested_face_size,
             actual_face_size,
-            variations: vec![],
             synthetic_bold: false,
             data_and_index: FontDataAndIndex {
                 data: FontData::MemoryMapped(memory_mapped_font_data),
@@ -137,14 +133,9 @@ impl PlatformFontMethods for PlatformFont {
         )
     }
 
-    fn copy_with_variations(
-        mut self,
-        _: &FontIdentifier,
-        variations: &[FontVariation],
-    ) -> Result<Self, &'static str> {
+    fn copy_with_variations(self, variations: &[Variation]) -> Result<Self, &'static str> {
         let library = FreeTypeLibraryHandle::get().lock();
-        self.variations = self
-            .face
+        self.face
             .lock()
             .set_variations_for_font(variations, &library)?;
         Ok(self)
@@ -170,22 +161,6 @@ impl PlatformFontMethods for PlatformFont {
                 None
             }
         }
-    }
-
-    fn glyph_h_kerning(&self, first_glyph: GlyphId, second_glyph: GlyphId) -> FractionalPixel {
-        let face = self.face.lock();
-
-        let mut delta = FT_Vector { x: 0, y: 0 };
-        unsafe {
-            FT_Get_Kerning(
-                face.as_ptr(),
-                first_glyph,
-                second_glyph,
-                FT_KERNING_DEFAULT,
-                &mut delta,
-            );
-        }
-        fixed_26_dot_6_to_float(delta.x) * self.unscalable_font_metrics_scale()
     }
 
     fn glyph_h_advance(&self, glyph: GlyphId) -> Option<FractionalPixel> {
@@ -316,11 +291,11 @@ impl PlatformFontMethods for PlatformFont {
                 .unwrap_or(max_advance);
         }
 
-        let zero_horizontal_advance = self
+        let zero_advance = self
             .glyph_index('0')
             .and_then(|idx| self.glyph_h_advance(idx))
             .map(Au::from_f64_px);
-        let ic_horizontal_advance = self
+        let ic_advance = self
             .glyph_index('\u{6C34}')
             .and_then(|idx| self.glyph_h_advance(idx))
             .map(Au::from_f64_px);
@@ -341,9 +316,9 @@ impl PlatformFontMethods for PlatformFont {
             descent: Au::from_f64_px(max_descent),
             max_advance: Au::from_f64_px(max_advance),
             average_advance: Au::from_f64_px(average_advance),
-            line_gap: Au::from_f64_px(line_height),
-            zero_horizontal_advance,
-            ic_horizontal_advance,
+            line_height: Au::from_f64_px(line_height),
+            zero_advance,
+            ic_advance,
             space_advance: Au::from_f64_px(space_advance),
         }
     }
@@ -400,10 +375,6 @@ impl PlatformFontMethods for PlatformFont {
             hinting: FALLBACK_HINTING_STYLE,
             ..Default::default()
         }
-    }
-
-    fn variations(&self) -> &[FontVariation] {
-        &self.variations
     }
 }
 

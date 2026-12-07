@@ -13,8 +13,9 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_dom_object;
 use script_bindings::weakref::WeakRef;
 use servo_canvas_traits::webgl::{
-    TexFormat, WebGLCommand, WebGLError, WebGLFramebufferBindingRequest, WebGLFramebufferId,
-    WebGLRenderbufferId, WebGLResult, WebGLTextureId, WebGLVersion, webgl_channel,
+    TexComponentType, TexFormat, WebGLCommand, WebGLError, WebGLFramebufferBindingRequest,
+    WebGLFramebufferId, WebGLRenderbufferId, WebGLResult, WebGLTextureId, WebGLVersion,
+    webgl_channel,
 };
 #[cfg(feature = "webxr")]
 use webxr_api::Viewport;
@@ -331,6 +332,17 @@ impl WebGLFramebuffer {
             .collect()
     }
 
+    /// Returns whether any draw buffer writes to an integer color buffer.
+    pub(crate) fn has_integer_color_draw_buffer(&self) -> bool {
+        self.color_draw_buffers.borrow().iter().any(|&buffer| {
+            matches!(
+                self.attachment_effective_format(buffer)
+                    .and_then(TexFormat::component_type),
+                Some(TexComponentType::SignedInt | TexComponentType::UnsignedInt)
+            )
+        })
+    }
+
     pub(crate) fn color_read_buffer_is_texture(&self) -> bool {
         matches!(
             self.attachment(self.read_buffer()),
@@ -495,8 +507,7 @@ impl WebGLFramebuffer {
             constants::RGBA,
             constants::RGBA4,
         ][..];
-        // The color-renderable formats of OpenGL ES 3.0.6 table 3.13, plus those of
-        // EXT_color_buffer_float.
+        // The color-renderable formats of OpenGL ES 3.0.6 table 3.13.
         let webgl2_color_constraints = &[
             constants::R8,
             constants::R8I,
@@ -523,23 +534,22 @@ impl WebGLFramebuffer {
             constants::RGBA16UI,
             constants::RGBA32I,
             constants::RGBA32UI,
-            // TODO: gate these behind EXT_color_buffer_float once Servo exposes it.
-            constants::R16F,
-            constants::RG16F,
-            constants::RGBA16F,
-            constants::R32F,
-            constants::RG32F,
-            constants::RGBA32F,
-            constants::R11F_G11F_B10F,
         ][..];
         let empty_color_constrains = &[][..];
         let extra_color_constraints = match self.webgl_version {
             WebGLVersion::WebGL1 => empty_color_constrains,
             WebGLVersion::WebGL2 => webgl2_color_constraints,
         };
+        let float_color_constraints = self
+            .upcast()
+            .context()
+            .map_or(empty_color_constrains, |context| {
+                context.extension_manager().color_buffer_float_formats()
+            });
         let color_constraints = webgl1_color_constraints
             .iter()
-            .chain(extra_color_constraints.iter());
+            .chain(extra_color_constraints.iter())
+            .chain(float_color_constraints.iter());
 
         let has_c = self.colors.iter().any(|att| att.borrow().is_some());
         for attachment in self.colors.iter() {

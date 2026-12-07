@@ -2,8 +2,8 @@ name: Update contributor table
 
 on:
   schedule:
-    # 00:00 UTC on the 1st and the 15th of every month.
-    - cron: "0 0 1,15 * *"
+    # 00:14 UTC on the 1st and the 15th of every month.
+    - cron: "14 0 1,15 * *"
   workflow_dispatch:
 
 permissions:

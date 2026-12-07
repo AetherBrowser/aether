@@ -4,12 +4,14 @@
 
 use std::cell::Cell;
 use std::default::Default;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
+use script_bindings::dom::UnrootedDom;
 use style::selector_parser::PseudoElement;
 use stylo_dom::ElementState;
 
@@ -80,9 +82,9 @@ impl HTMLButtonElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLButtonElement> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLButtonElement::new_inherited(
+            Rc::new(HTMLButtonElement::new_inherited(
                 local_name, prefix, document,
             )),
             document,
@@ -349,7 +351,7 @@ impl HTMLButtonElement {
         self.validity_state(cx)
             .perform_validation_and_update(cx, ValidationFlags::all());
 
-        if let Some(form) = self.form_owner() {
+        if let Some(form) = self.form_owner_unrooted(cx.no_gc()) {
             form.invalidate_default_button(cx.no_gc());
         }
     }
@@ -486,6 +488,10 @@ impl FormControl for HTMLButtonElement {
         self.form_owner.get()
     }
 
+    fn form_owner_unrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, HTMLFormElement>> {
+        self.form_owner.get_unrooted(no_gc)
+    }
+
     fn set_form_owner(&self, _cx: &mut JSContext, form: Option<&HTMLFormElement>) {
         self.form_owner.set(form);
     }
@@ -549,7 +555,11 @@ impl Activatable for HTMLButtonElement {
         }
 
         // Step 2. If element's node document is not fully active, then return.
-        if !self.upcast::<Node>().owner_document().is_fully_active() {
+        if !self
+            .upcast::<Node>()
+            .owner_document_unrooted(cx.no_gc())
+            .is_fully_active()
+        {
             return;
         }
 

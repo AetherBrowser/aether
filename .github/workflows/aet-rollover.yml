@@ -1,8 +1,8 @@
 name: Move unfinished items to next iteration
 on:
   schedule:
-    # Run this job every Monday at 00:01.
-    - cron: '0 1 * * 1'
+    # Run this job every Monday at 00:14.
+    - cron: '14 0 * * 1'
   workflow_dispatch:
 
 jobs:
