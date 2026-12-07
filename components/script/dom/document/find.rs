@@ -187,7 +187,7 @@ impl Document {
         } else {
             Vec::new()
         };
-        self.finish_find(cx, generation, chosen.as_ref(), ranges, false);
+        self.finish_find(cx, generation, chosen.as_ref(), ranges, hits.is_empty());
         DOMString::from(format!("{chosen_index}/{}", hits.len()))
     }
 
