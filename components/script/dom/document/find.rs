@@ -140,10 +140,10 @@ impl Document {
                 let utf16_end = utf16_at + utf16_len(&needle);
                 from = at + needle.len();
                 from_utf16 = utf16_end;
-                let Some(start) = locate(&segs, combined_utf16, utf16_at) else {
+                let Some(start) = locate(&segs, combined_utf16, utf16_at, false) else {
                     continue;
                 };
-                let Some(end) = locate(&segs, combined_utf16, utf16_end) else {
+                let Some(end) = locate(&segs, combined_utf16, utf16_end, true) else {
                     continue;
                 };
                 let total = hits.len() as u32 + 1;
@@ -575,7 +575,12 @@ fn utf16_len(text: &str) -> u32 {
 }
 
 /// `index` is a UTF-16 offset into the concatenated folded text.
-fn locate(segs: &[Segment], combined_length: u32, index: u32) -> Option<(DomRoot<Text>, u32)> {
+fn locate(
+    segs: &[Segment],
+    combined_length: u32,
+    index: u32,
+    exclusive_end: bool,
+) -> Option<(DomRoot<Text>, u32)> {
     if segs.is_empty() {
         return None;
     }
@@ -592,6 +597,11 @@ fn locate(segs: &[Segment], combined_length: u32, index: u32) -> Option<(DomRoot
             hi = mid as isize - 1;
         } else if index >= seg.start + seg.length {
             lo = mid as isize + 1;
+        } else if exclusive_end && index == seg.start && mid > 0 {
+            // An exclusive end on a segment boundary belongs to the previous text
+            // node. Starting the next node would pull in hidden nodes between them.
+            let previous = &segs[mid - 1];
+            return Some((previous.node.clone(), *previous.map.last().unwrap_or(&0)));
         } else {
             let offset = seg.map[(index - seg.start) as usize];
             return Some((seg.node.clone(), offset));
