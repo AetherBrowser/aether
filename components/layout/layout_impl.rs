@@ -97,6 +97,7 @@ use crate::dom::NodeExt;
 use crate::query::{
     BoxAreaInclusion, find_character_offset_in_fragment_descendants, get_the_text_steps,
     process_box_area_request, process_box_areas_request, process_client_rect_request,
+    process_text_offset_rect,
     process_containing_block_descendant_query, process_containing_block_query,
     process_current_css_zoom_query, process_effective_overflow_query,
     process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
@@ -638,6 +639,22 @@ impl Layout for LayoutThread {
                 stacking_context_tree,
                 point_in_viewport,
             )
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_text_offset_rect(
+        &self,
+        node: TrustedNodeAddress,
+        offset: u32,
+    ) -> Option<Rect<Au, CSSPixel>> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            let fragment_tree = self.fragment_tree.borrow();
+            let fragment_tree = fragment_tree.as_ref()?;
+            let stacking_context_tree = self.stacking_context_tree.borrow();
+            let stacking_context_tree = stacking_context_tree.as_ref()?;
+            process_text_offset_rect(fragment_tree, stacking_context_tree, node, offset)
         })
     }
 

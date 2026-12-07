@@ -1000,7 +1000,7 @@ impl Gui {
                     let Some(bar) = self.find_bars.get_mut(&id)
                 {
                     let (find_rect, find_command) =
-                        bar.show(ctx, toolbar_icons, egui::Id::new(("find_bar_query", id)));
+                        bar.show(ctx, toolbar_icons, egui::Id::unique(("find_bar_query", id)));
                     self.find_bar_rect = find_rect.unwrap_or(egui::Rect::NOTHING);
                     find_command.map(|command| {
                         let index = match command {

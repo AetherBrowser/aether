@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use egui::{Key, TextEdit, WidgetInfo, WidgetType};
+use egui::{Key, Role, TextEdit, WidgetInfo};
 
 use crate::desktop::icons::{ToolbarIcon, ToolbarIconCache};
 
@@ -135,7 +135,7 @@ impl FindBar {
                     .fill(fill)
                     .inner_margin(egui::Margin::symmetric(8, 4)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.set_min_height(BAR_HEIGHT);
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -145,10 +145,10 @@ impl FindBar {
                         TextEdit::singleline(&mut self.query)
                             .id(field_id)
                             .hint_text("Find")
-                            .vertical_align(egui::Align::Center),
+                            .align(egui::Align2::LEFT_CENTER),
                     );
                     field.widget_info(|| {
-                        let mut info = WidgetInfo::new(WidgetType::TextEdit);
+                        let mut info = WidgetInfo::new(Role::TextInput);
                         info.label = Some("Find".into());
                         info
                     });
@@ -208,7 +208,7 @@ impl FindBar {
                     let mut highlight_all = self.highlight_all;
                     let highlight = ui.checkbox(&mut highlight_all, "Highlight all");
                     highlight.widget_info(|| {
-                        let mut info = WidgetInfo::new(WidgetType::Checkbox);
+                        let mut info = WidgetInfo::new(Role::CheckBox);
                         info.label = Some("Highlight all".into());
                         info.selected = Some(highlight_all);
                         info
@@ -288,7 +288,7 @@ fn icon_button(
 ) -> egui::Response {
     let response = icons.button(ui, icon).on_hover_text(label);
     response.widget_info(|| {
-        let mut info = WidgetInfo::new(WidgetType::Button);
+        let mut info = WidgetInfo::new(Role::Button);
         info.label = Some(label.into());
         info
     });

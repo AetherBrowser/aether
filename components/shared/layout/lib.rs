@@ -422,6 +422,13 @@ pub trait Layout {
         node: TrustedNodeAddress,
         point_in_viewport: Point2D<Au, CSSPixel>,
     ) -> Option<(OpaqueNode, Utf32CodeUnits)>;
+    /// Viewport rectangle of the caret at `offset` in `node`, when `node` is a text node.
+    /// The offset is a DOM UTF-16 offset, the same unit as a `Range` boundary.
+    fn query_text_offset_rect(
+        &self,
+        node: TrustedNodeAddress,
+        offset: u32,
+    ) -> Option<Rect<Au, CSSPixel>>;
     /// Find the text segment of the given [`SegmentGranularity`] at the given `offset` in the
     /// given node. Returns `None` when `node` is not a text node or due to any other failure.
     fn query_text_segment(

@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use app_units::Au;
-use euclid::{Point2D, Rect, Size2D};
+use euclid::{Point2D, Rect, Size2D, Vector2D};
 use html5ever::local_name;
 use js::context::{JSContext, NoGC};
 use layout_api::{ScrollContainerQueryFlags, TrustedNodeAddress};
@@ -223,8 +223,9 @@ impl Document {
     }
 }
 
-/// Scroll the match the way Firefox does. Markers at its start and end give the rectangle of
-/// the whole selection. That rectangle is centered vertically when it is not fully visible,
+/// Scroll the match the way Firefox does. The end marker is the point that must land on
+/// screen: the rectangle from the start of a long line to the match would only move the
+/// view part of the way. That point is centered vertically when it is not fully visible,
 /// and shifted horizontally only far enough to bring it inside. A match already on screen
 /// stays where it is.
 fn scroll_match(
@@ -242,11 +243,23 @@ fn scroll_match(
         return;
     }
 
+    // The caret in the text run, not a marker element. On a long unbreakable line the
+    // marker wraps to the next line while the glyphs stay past the right edge.
+    if let Some(rect) = document
+        .window()
+        .text_offset_rect(cx, &end_node, end_offset)
+    {
+        if let Some(anchor) = end_node.GetParentElement() {
+            scroll_to_rect(cx, &anchor, rect);
+            return;
+        }
+    }
+
     // The end marker goes in first so the start offset still refers to the same text.
     let end_marker = place_marker(cx, document, &end_node, end_offset);
     let start_marker = place_marker(cx, document, &start_node, start_offset);
-    if let Some(anchor) = start_marker.as_ref().or(end_marker.as_ref()) {
-        scroll_markers(cx, anchor, start_marker.as_ref(), end_marker.as_ref());
+    if let Some(anchor) = end_marker.as_ref().or(start_marker.as_ref()) {
+        scroll_markers(cx, anchor, end_marker.as_ref().or(start_marker.as_ref()), None);
     } else if let Some(host) = start_node.downcast::<Element>() {
         center(cx, host);
     } else if let Some(host) = start_node.GetParentElement() {
@@ -299,15 +312,34 @@ fn remove_marker(cx: &mut JSContext, marker: Option<&Element>) {
     }
 }
 
+fn scroll_to_rect(cx: &mut JSContext, anchor: &Element, rect: Rect<Au, CSSPixel>) {
+    let mut scrolling_box = anchor.scrolling_box(cx, ScrollContainerQueryFlags::empty());
+    while let Some(current) = scrolling_box {
+        scrolling_box = current.parent(cx);
+        // `rect` is in document space. The scroll helper assumes viewport space and then
+        // adds the current offset, so subtract the live scroll first. Otherwise a match
+        // to the left of a view parked on the right looks like it is already on screen.
+        let scroll = current.scroll_position(cx);
+        let visible = rect.translate(Vector2D::new(
+            Au::from_f32_px(-scroll.x),
+            Au::from_f32_px(-scroll.y),
+        ));
+        let position = current.determine_find_scroll_position(cx, visible);
+        if position != current.scroll_position(cx) {
+            current.scroll_to(cx, position, ScrollBehavior::Auto);
+        }
+    }
+}
+
 fn scroll_markers(
     cx: &mut JSContext,
     anchor: &Element,
     start: Option<&DomRoot<Element>>,
     end: Option<&DomRoot<Element>>,
 ) {
-    let mut scrolling_box = anchor.scrolling_box(ScrollContainerQueryFlags::empty());
+    let mut scrolling_box = anchor.scrolling_box(cx, ScrollContainerQueryFlags::empty());
     while let Some(current) = scrolling_box {
-        scrolling_box = current.parent();
+        scrolling_box = current.parent(cx);
         let Some(rect) = match_rect(cx, start, end) else {
             break;
         };
@@ -318,7 +350,8 @@ fn scroll_markers(
     }
 }
 
-/// Rectangle covering both markers. Its edges are the selection bounds Firefox scrolls.
+/// Rectangle covering the markers that were passed. Find passes only the end marker,
+/// so a match on a long line scrolls to the match rather than to the line.
 fn match_rect(
     cx: &mut JSContext,
     start: Option<&DomRoot<Element>>,

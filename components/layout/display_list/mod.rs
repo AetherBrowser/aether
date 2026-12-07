@@ -1224,6 +1224,7 @@ impl Fragment {
             })
             .unwrap_or_default();
 
+        Self::build_display_list_for_find_highlights(fragment, builder, state, line_box_rect);
         Self::build_display_list_for_text_selection(fragment, builder, state, line_box_rect);
 
         let Some(shaped_text_slice) = shaped_text_slice else {
@@ -1257,8 +1258,6 @@ impl Fragment {
                 true, /* should_inflate */
             );
         }
-
-        Self::build_display_list_for_find_highlights(fragment, builder, state, line_box_rect);
 
         for decoration in [
             TextDecorationLine::UNDERLINE,
@@ -1563,34 +1562,22 @@ impl Fragment {
         let mut current_advance = Au::zero();
         let mut start_advance = None;
         let mut end_advance = None;
-        for glyph_store in fragment.glyphs.iter() {
-            let glyph_store_character_count = glyph_store.character_count();
-            if current_character_index + glyph_store_character_count < range_start {
-                current_advance += glyph_store.total_advance() +
-                    (fragment.justification_adjustment *
-                        glyph_store.total_word_separators() as i32);
-                current_character_index += glyph_store_character_count;
-                continue;
+        let Some(shaped_text_slice) = &fragment.shaped_text_slice else {
+            return;
+        };
+        for glyph in shaped_text_slice.glyphs() {
+            if current_character_index >= range_start {
+                start_advance = start_advance.or(Some(current_advance));
             }
 
-            if current_character_index >= range_end {
-                break;
+            current_character_index += glyph.character_count();
+            current_advance += glyph.advance();
+            if glyph.char_is_word_separator() {
+                current_advance += fragment.justification_adjustment;
             }
 
-            for glyph in glyph_store.glyphs() {
-                if current_character_index >= range_start {
-                    start_advance = start_advance.or(Some(current_advance));
-                }
-
-                current_character_index += glyph.character_count();
-                current_advance += glyph.advance();
-                if glyph.char_is_word_separator() {
-                    current_advance += fragment.justification_adjustment;
-                }
-
-                if current_character_index <= range_end {
-                    end_advance = Some(current_advance);
-                }
+            if current_character_index <= range_end {
+                end_advance = Some(current_advance);
             }
         }
 

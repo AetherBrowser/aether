@@ -16,7 +16,7 @@ use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, ScrollTreeNodeId};
 use servo_base::print_tree::PrintTree;
-use servo_base::text::Utf32CodeUnits;
+use servo_base::text::{RangeAny, Utf32CodeUnits};
 use servo_url::ServoUrl;
 use style::Zero;
 use style::logical_geometry::WritingMode;
@@ -541,6 +541,49 @@ impl TextFragment {
     /// Like [`Self::character_offset`], but returning the character offset in layout text (after
     /// applying white space collapse and the `text-transform` property), instead of the original DOM
     /// text.
+    /// Local rectangle of the caret at `dom_offset`, relative to this fragment's parent.
+    /// `preferred` is set when the caret sits after a character of this fragment, which is
+    /// the overflowing run on a long line rather than the next fragment that wrapped.
+    pub(crate) fn caret_rect_for_dom_offset(
+        &self,
+        dom_offset: u32,
+    ) -> Option<(PhysicalRect<Au>, bool)> {
+        let transformed = self.run_data.map_dom_range_to_transformed_range(RangeAny::new(
+            Some(Utf32CodeUnits(dom_offset)),
+            Some(Utf32CodeUnits(dom_offset)),
+        ));
+        let target = transformed.start;
+        let range = &self.character_range_in_dom_node;
+        if target < range.start || target > range.end {
+            return None;
+        }
+
+        let mut index = range.start;
+        let mut advance = Au::zero();
+        if let Some(shaped_text_slice) = &self.shaped_text_slice {
+            for glyph in shaped_text_slice.glyphs() {
+                if index >= target {
+                    break;
+                }
+                index += glyph.character_count();
+                advance += glyph.advance();
+                if glyph.char_is_word_separator() {
+                    advance += self.justification_adjustment;
+                }
+            }
+        }
+
+        let rect = self.base.rect();
+        // The match sits before the caret. Cover that side so scrolling back from the
+        // right edge brings the word itself into view, not only the point after it.
+        let pad = Au::from_px(48);
+        let caret = Rect::new(
+            Point2D::new(rect.origin.x + advance - pad, rect.origin.y),
+            Size2D::new(pad, rect.size.height),
+        );
+        Some((caret, target > range.start))
+    }
+
     fn unmapped_character_offset(
         &self,
         point_in_fragment: Point2D<Au, CSSPixel>,
