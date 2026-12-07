@@ -548,10 +548,12 @@ impl TextFragment {
         &self,
         dom_offset: u32,
     ) -> Option<(PhysicalRect<Au>, bool)> {
-        let transformed = self.run_data.map_dom_range_to_transformed_range(RangeAny::new(
-            Some(Utf32CodeUnits(dom_offset)),
-            Some(Utf32CodeUnits(dom_offset)),
-        ));
+        let transformed = self
+            .run_data
+            .map_dom_range_to_transformed_range(RangeAny::new(
+                Some(Utf32CodeUnits(dom_offset)),
+                Some(Utf32CodeUnits(dom_offset)),
+            ));
         let target = transformed.start;
         let range = &self.character_range_in_dom_node;
         if target < range.start || target > range.end {

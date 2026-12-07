@@ -250,8 +250,8 @@ fn scroll_match(
     // marker wraps to the next line while the glyphs stay past the right edge.
     if let Some(rect) = document
         .window()
-        .text_offset_rect(cx, &end_node, end_offset)
-        && let Some(anchor) = end_node.GetParentElement()
+        .text_offset_rect(cx, &end_node, end_offset) &&
+        let Some(anchor) = end_node.GetParentElement()
     {
         scroll_to_rect(cx, &anchor, rect);
         return;
@@ -261,7 +261,12 @@ fn scroll_match(
     let end_marker = place_marker(cx, document, &end_node, end_offset);
     let start_marker = place_marker(cx, document, &start_node, start_offset);
     if let Some(anchor) = end_marker.as_ref().or(start_marker.as_ref()) {
-        scroll_markers(cx, anchor, end_marker.as_ref().or(start_marker.as_ref()), None);
+        scroll_markers(
+            cx,
+            anchor,
+            end_marker.as_ref().or(start_marker.as_ref()),
+            None,
+        );
     } else if let Some(host) = start_node.downcast::<Element>() {
         center(cx, host);
     } else if let Some(host) = start_node.GetParentElement() {
