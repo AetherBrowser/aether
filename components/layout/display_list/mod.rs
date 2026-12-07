@@ -1566,17 +1566,22 @@ impl Fragment {
             return;
         };
         for glyph in shaped_text_slice.glyphs() {
-            if current_character_index >= range_start {
+            let glyph_start = current_character_index;
+            let glyph_end = glyph_start + glyph.character_count();
+            let overlaps = glyph_end > range_start && glyph_start < range_end;
+            // A ligature covers several characters with one advance. Include the
+            // whole glyph when the match starts or ends inside it.
+            if overlaps {
                 start_advance = start_advance.or(Some(current_advance));
             }
 
-            current_character_index += glyph.character_count();
+            current_character_index = glyph_end;
             current_advance += glyph.advance();
             if glyph.char_is_word_separator() {
                 current_advance += fragment.justification_adjustment;
             }
 
-            if current_character_index <= range_end {
+            if overlaps {
                 end_advance = Some(current_advance);
             }
         }
