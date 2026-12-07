@@ -443,7 +443,8 @@ fn gap_breaks(
     styles: &mut HashMap<*const Element, StyleFlags>,
     no_gc: &NoGC,
 ) -> bool {
-    for next in from.following_nodes(body, ShadowIncluding::No).skip(1) {
+    // `following_nodes` yields the first node after `from`, not `from` itself.
+    for next in from.following_nodes(body, ShadowIncluding::No) {
         if to.CompareDocumentPosition(no_gc, &next) & NodeConstants::DOCUMENT_POSITION_FOLLOWING !=
             0
         {
