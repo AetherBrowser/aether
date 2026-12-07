@@ -84,17 +84,17 @@ impl Document {
         let mut cx = unsafe { script_bindings::script_runtime::temp_cx() };
         let cx = &mut cx;
         if self.find_generation() > generation {
-            return DOMString::from("0/0");
+            return DOMString::from_static("0/0");
         }
         self.set_find_generation(generation);
 
         let Some(body) = self.GetBody() else {
             self.finish_find(cx, generation, None, Vec::new(), true);
-            return DOMString::from("0/0");
+            return DOMString::from_static("0/0");
         };
         if query.is_empty() {
             self.finish_find(cx, generation, None, Vec::new(), true);
-            return DOMString::from("0/0");
+            return DOMString::from_static("0/0");
         }
 
         let body_node = body.upcast::<Node>();
@@ -248,11 +248,10 @@ fn scroll_match(
     if let Some(rect) = document
         .window()
         .text_offset_rect(cx, &end_node, end_offset)
+        && let Some(anchor) = end_node.GetParentElement()
     {
-        if let Some(anchor) = end_node.GetParentElement() {
-            scroll_to_rect(cx, &anchor, rect);
-            return;
-        }
+        scroll_to_rect(cx, &anchor, rect);
+        return;
     }
 
     // The end marker goes in first so the start offset still refers to the same text.
@@ -282,7 +281,7 @@ fn place_marker(
     let parent = node.GetParentNode()?;
     let marker = document.create_element(cx, "span");
     let marker_node = marker.upcast::<Node>();
-    let _ = marker_node.SetTextContent(cx, Some(DOMString::from("\u{200b}")));
+    let _ = marker_node.SetTextContent(cx, Some(DOMString::from_static("\u{200b}")));
     let text_len = node
         .downcast::<CharacterData>()
         .map(|data| data.Length())
