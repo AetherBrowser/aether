@@ -249,6 +249,7 @@ dependencies = [
  "servo",
  "servo-allocator",
  "servo-base",
+ "servo-pixels",
  "servo-webdriver-server",
  "signal-hook-registry",
  "surfman",
