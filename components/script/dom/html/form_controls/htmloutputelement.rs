@@ -2,11 +2,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::rc::Rc;
+
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
+use script_bindings::dom::UnrootedDom;
 use script_bindings::domstring::TracedDOMString;
 
 use crate::dom::bindings::codegen::Bindings::HTMLOutputElementBinding::HTMLOutputElementMethods;
@@ -55,9 +58,9 @@ impl HTMLOutputElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLOutputElement> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLOutputElement::new_inherited(
+            Rc::new(HTMLOutputElement::new_inherited(
                 local_name, prefix, document,
             )),
             document,
@@ -178,6 +181,10 @@ impl VirtualMethods for HTMLOutputElement {
 impl FormControl for HTMLOutputElement {
     fn form_owner(&self) -> Option<DomRoot<HTMLFormElement>> {
         self.form_owner.get()
+    }
+
+    fn form_owner_unrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, HTMLFormElement>> {
+        self.form_owner.get_unrooted(no_gc)
     }
 
     fn set_form_owner(&self, _cx: &mut JSContext, form: Option<&HTMLFormElement>) {

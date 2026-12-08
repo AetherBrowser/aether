@@ -5,6 +5,7 @@
 use std::cell::{Cell, Ref};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
@@ -16,13 +17,12 @@ use style::selector_parser::PseudoElement;
 
 use crate::dom::bindings::codegen::Bindings::HTMLDetailsElementBinding::HTMLDetailsElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLSlotElementBinding::HTMLSlotElement_Binding::HTMLSlotElementMethods;
-use crate::dom::bindings::codegen::Bindings::NodeBinding::GetRootNodeOptions;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
 use crate::dom::bindings::codegen::UnionTypes::ElementOrText;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::bindings::root::{Dom, DomRoot, UnrootedDom};
 use crate::dom::document::Document;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
@@ -191,9 +191,9 @@ impl HTMLDetailsElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLDetailsElement> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLDetailsElement::new_inherited(
+            Rc::new(HTMLDetailsElement::new_inherited(
                 local_name, prefix, document,
             )),
             document,
@@ -217,16 +217,21 @@ impl HTMLDetailsElement {
     fn update_shadow_tree_contents(&self, cx: &mut JSContext) {
         let shadow_tree = self.shadow_tree(cx);
 
-        if let Some(summary) = self.find_corresponding_summary_element() {
-            shadow_tree
-                .summary
-                .Assign(cx, vec![ElementOrText::Element(DomRoot::upcast(summary))]);
+        let summary = self.find_corresponding_summary_element();
+        if let Some(summary) = summary.as_ref() {
+            shadow_tree.summary.Assign(
+                cx,
+                vec![ElementOrText::Element(DomRoot::upcast(summary.clone()))],
+            );
         }
 
         let mut slottable_children = vec![];
         for child in self.upcast::<Node>().children() {
             if let Some(element) = child.downcast::<Element>() {
-                if element.local_name() == &local_name!("summary") {
+                if summary
+                    .as_ref()
+                    .is_some_and(|summary| summary.upcast::<Element>() == element)
+                {
                     continue;
                 }
 
@@ -312,17 +317,18 @@ impl HTMLDetailsElement {
         } else {
             // This is the slow case, which is hopefully not too common.
             self.upcast::<Node>()
-                .GetRootNode(&GetRootNodeOptions::empty())
-                .traverse_preorder(ShadowIncluding::No)
-                .flat_map(DomRoot::downcast::<HTMLDetailsElement>)
+                .root_node_unrooted(cx.no_gc())
+                .traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::No)
+                .flat_map(UnrootedDom::downcast::<HTMLDetailsElement>)
                 .filter(|details_element| {
                     details_element
                         .upcast::<Element>()
-                        .get_string_attribute(&local_name!("name")) ==
-                        name
+                        .get_attribute_string_ref(&local_name!("name"))
+                        .is_some_and(|attr_name| name == attr_name.value().as_ref())
                 })
-                .filter(|group_member| &**group_member != self)
+                .filter(|group_member| **group_member != self)
                 .find(|group_member| group_member.Open())
+                .map(|group_member| group_member.as_rooted())
         };
 
         if let Some(other_open_member) = other_open_member {

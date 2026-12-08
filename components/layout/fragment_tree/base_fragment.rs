@@ -20,6 +20,7 @@ use web_atoms::{LocalName, local_name, ns};
 
 use crate::dom::NodeExt;
 use crate::dom_traversal::NodeAndStyleInfo;
+use crate::fragment_tree::debug::PrintableRect;
 use crate::geom::{PhysicalPoint, PhysicalRect, PhysicalSize, SyncPhysicalRectAu};
 
 /// The Container Timing attributes aren't static atoms, so intern them once.
@@ -67,24 +68,27 @@ pub(crate) struct BaseFragment {
 
 impl std::fmt::Debug for BaseFragment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut formatter = f.debug_struct("BaseFragment");
-        let mut formatter = formatter.field("tag", &self.tag);
-        if !self.flags.is_empty() {
-            formatter = formatter.field("flags", &self.flags);
-        }
-        formatter
-            .field("rect", &self.rect())
-            .field("status", &self.status())
-            .finish()
+        let node = self
+            .tag
+            .map(|tag| format!("{:?}", tag.node))
+            .unwrap_or_else(|| String::from("Anonymous"));
+        let mut flags = String::new();
+        bitflags::parser::to_writer(&self.flags, &mut flags)?;
+        let rect = PrintableRect(self.rect());
+        write!(f, "{rect:?} {node} {:?} {flags}", self.status())
     }
 }
 
 impl BaseFragment {
-    pub(crate) fn new(base_fragment_info: BaseFragmentInfo, rect: PhysicalRect<Au>) -> Self {
+    pub(crate) fn new(base_fragment_info: BaseFragmentInfo, size: PhysicalSize<Au>) -> Self {
+        // The entire rect will be overwritten later by `FragmentChildren::into_physical_fragments`
+        // when this fragment is set as a child of its parent fragment, but the size may be used
+        // during layout such as if a child of this fragment has a different writing mode.
+        let origin = PhysicalPoint::zero();
         Self {
             tag: base_fragment_info.tag,
             flags: base_fragment_info.flags,
-            rect: SyncPhysicalRectAu::new(rect),
+            rect: SyncPhysicalRectAu::new(PhysicalRect::new(origin, size)),
             status: AtomicU8::new(FragmentStatus::New as u8),
         }
     }
@@ -97,16 +101,6 @@ impl BaseFragment {
     #[inline]
     pub(crate) fn set_rect(&self, new_rect: PhysicalRect<Au>) {
         self.rect.set(new_rect);
-    }
-
-    #[inline]
-    pub(crate) fn translate_rect(&self, offset: PhysicalSize<Au>) {
-        self.rect.translate(offset)
-    }
-
-    #[inline]
-    pub(crate) fn set_rect_origin(&self, offset: PhysicalPoint<Au>) {
-        self.rect.set_origin(offset)
     }
 
     pub(crate) fn is_anonymous(&self) -> bool {

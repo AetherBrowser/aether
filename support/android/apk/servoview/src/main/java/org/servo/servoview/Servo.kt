@@ -42,7 +42,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.PlatformTextInputModifierNode
 import androidx.compose.ui.platform.establishTextInputSession
-import androidx.lifecycle.compose.LifecycleResumeEffect
 import java.text.BreakIterator
 import java.util.concurrent.Executors
 import kotlin.coroutines.EmptyCoroutineContext
@@ -60,7 +59,9 @@ fun Servo(
     initialUrl: String?,
     logStr: String?,
     onLoadingStateChange: (LoadingState) -> Unit,
-    client: Servo.Client,
+    onTitleChange: (String) -> Unit,
+    onUrlChange: (String) -> Unit,
+    onAlert: (String) -> Unit,
     navigator: ServoNavigator,
     modifier: Modifier = Modifier,
 ) {
@@ -74,19 +75,17 @@ fun Servo(
             logStr = logStr,
             experimentalMode = experimentalModeEnabled,
             scope = scope,
-            client = client,
             context = context,
             navigator = navigator,
             onImeShow = { softKeyboardVisible = true },
             onImeHide = { softKeyboardVisible = false },
             onLoadingStateChange = onLoadingStateChange,
+            onTitleChange = onTitleChange,
+            onUrlChange = onUrlChange,
+            onAlert = onAlert,
         )
     }
 
-    LifecycleResumeEffect(servo) {
-        servo.suspend(false)
-        onPauseOrDispose { servo.suspend(true) }
-    }
     LaunchedEffect(Unit) {
         while (true) {
             withFrameNanos { servo.onDoFrame() }
@@ -401,25 +400,25 @@ private const val COMPOSITION_START = 0
 private const val COMPOSITION_UPDATE = 1
 private const val COMPOSITION_END = 2
 
-class Servo
-internal constructor(
+internal class Servo(
     args: String?,
     url: String?,
     logStr: String?,
     experimentalMode: Boolean,
     private val scope: CoroutineScope,
-    client: Client,
     context: Context,
     navigator: ServoNavigator,
     onImeShow: () -> Unit,
     onImeHide: () -> Unit,
     onLoadingStateChange: (LoadingState) -> Unit,
+    onTitleChange: (String) -> Unit,
+    onUrlChange: (String) -> Unit,
+    onAlert: (String) -> Unit,
 ) {
     private val jni = JNIServo()
     internal val glDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
     private val servoCallbacks =
         Callbacks(
-            client,
             jni,
             scope,
             glDispatcher,
@@ -427,6 +426,9 @@ internal constructor(
             onImeShow,
             onImeHide,
             onLoadingStateChange,
+            onTitleChange,
+            onUrlChange,
+            onAlert,
         )
 
     init {
@@ -527,10 +529,6 @@ internal constructor(
         scope.launch(glDispatcher) { jni.resumePainting(surface, size) }
     }
 
-    fun suspend(suspended: Boolean) {
-        servoCallbacks.suspended = suspended
-    }
-
     fun setExperimentalMode(enable: Boolean) {
         scope.launch(glDispatcher) { jni.setExperimentalMode(enable) }
     }
@@ -539,16 +537,7 @@ internal constructor(
         scope.launch(glDispatcher) { jni.doFrame() }
     }
 
-    interface Client {
-        fun onAlert(message: String)
-
-        fun onTitleChanged(title: String)
-
-        fun onUrlChanged(url: String)
-    }
-
     private class Callbacks(
-        private var client: Client,
         private val jni: JNIServo,
         private val scope: CoroutineScope,
         private val glDispatcher: CoroutineDispatcher,
@@ -556,17 +545,16 @@ internal constructor(
         private val onImeShow: () -> Unit,
         private val onImeHide: () -> Unit,
         private val onLoadingStateChange: (LoadingState) -> Unit,
-    ) : JNIServo.Callbacks, Client {
-        var suspended: Boolean = false
-
+        private val onTitleChange: (String) -> Unit,
+        private val onUrlChange: (String) -> Unit,
+        private val onAlert: (String) -> Unit,
+    ) : JNIServo.Callbacks {
         override fun wakeup() {
-            if (!suspended) {
-                scope.launch(glDispatcher) { jni.performUpdates() }
-            }
+            scope.launch(glDispatcher) { jni.performUpdates() }
         }
 
         override fun onAlert(message: String) {
-            scope.launch { client.onAlert(message) }
+            scope.launch { onAlert.invoke(message) }
         }
 
         override fun onImeShow() {
@@ -586,11 +574,11 @@ internal constructor(
         }
 
         override fun onTitleChanged(title: String) {
-            scope.launch { client.onTitleChanged(title) }
+            scope.launch { onTitleChange(title) }
         }
 
         override fun onUrlChanged(url: String) {
-            scope.launch { client.onUrlChanged(url) }
+            scope.launch { onUrlChange(url) }
         }
 
         override fun onHistoryChanged(canGoBack: Boolean, canGoForward: Boolean) {

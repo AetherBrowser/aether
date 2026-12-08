@@ -38,11 +38,15 @@ selectors = { workspace = true }
 serde = { workspace = true }
 servo-background-hang-monitor-api = { workspace = true }
 servo-base = { workspace = true }
+servo-constellation-traits = { workspace = true }
 servo-url = { workspace = true }
 servo_arc = { workspace = true }
 stylo = { workspace = true }
 stylo_traits = { workspace = true }
 webrender_api = { workspace = true }
+
+[dev-dependencies]
+fonts = { workspace = true, features = ["harfrust"] }
 
 [lints]
 workspace = true

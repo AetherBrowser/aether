@@ -17,14 +17,16 @@ use paint_api::display_list::{
 use servo_base::id::ScrollTreeNodeId;
 use servo_base::print_tree::PrintTree;
 use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
-use servo_geometry::MaxRect;
+use servo_geometry::{MaxRect, au_rect_to_f32_rect};
 use style::Zero;
 use style::color::AbsoluteColor;
 use style::computed_values::overflow_x::T as ComputedOverflow;
 use style::computed_values::position::T as ComputedPosition;
 use style::computed_values::text_decoration_style::T as TextDecorationStyle;
 use style::computed_values::text_decoration_thickness::T as TextDecorationThickness;
+use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
+use style::selector_parser::PseudoElement;
 use style::values::computed::angle::Angle;
 use style::values::computed::{ClipRectOrAuto, Length, TextDecorationLine};
 use style::values::generics::box_::{OverflowClipMarginBox, Perspective};
@@ -228,15 +230,13 @@ impl StackingContextTree {
         fragment_tree: &FragmentTree,
         viewport_details: ViewportDetails,
         pipeline_id: wr::PipelineId,
+        top_layer_contents: TopLayerContents<'_>,
         first_reflow: bool,
         debug: &DiagnosticsLogging,
     ) -> Self {
         let scrollable_overflow = fragment_tree.scrollable_overflow();
         let scroll_area = scrollable_overflow.union(&fragment_tree.initial_containing_block);
-        let scroll_area = LayoutSize::from_untyped(Size2D::new(
-            scroll_area.size.width.to_f32_px(),
-            scroll_area.size.height.to_f32_px(),
-        ));
+        let scroll_area = au_rect_to_f32_rect(scroll_area).to_box2d().cast_unit();
 
         let viewport_size = viewport_details.layout_size();
         let paint_info = PaintDisplayListInfo::new(
@@ -296,6 +296,13 @@ impl StackingContextTree {
                 &StackingContextParentInfo::default(),
             );
         }
+
+        top_layer_contents.build_stacking_context(
+            fragment_tree,
+            &containing_block_info,
+            &mut stacking_context_tree,
+            &mut root_stacking_context,
+        );
 
         root_stacking_context.sort();
         stacking_context_tree.root_stacking_context = root_stacking_context;
@@ -420,20 +427,17 @@ pub(crate) struct FragmentTextDecoration {
     pub color: AbsoluteColor,
     pub style: TextDecorationStyle,
     pub thickness: TextDecorationThickness,
-    pub underline_offset: Au,
+    pub underline_offset: AuOrAuto,
 }
 
 /// Resolve the `text-underline-offset` against the used font-size of the element
 ///
 /// <https://drafts.csswg.org/css-text-decor-4/#underline-offset>:
-pub(crate) fn resolve_underline_offset(style: &ComputedValues) -> Au {
-    style
-        .get_text_underline_offset()
-        .map(|offset| {
-            let font_size = style.get_font().font_size.computed_size.0;
-            offset.resolve(font_size).into()
-        })
-        .auto_is(Au::zero)
+pub(crate) fn resolve_underline_offset(style: &ComputedValues) -> AuOrAuto {
+    style.get_text_underline_offset().map(|offset| {
+        let font_size = style.get_font().font_size.computed_size.0;
+        offset.resolve(font_size).into()
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq)]
@@ -632,6 +636,12 @@ impl Fragment {
                     Some(Fragment::Box(box_fragment)) => box_fragment,
                     _ => unreachable!("Found hoisted box with missing or non-BoxFragment."),
                 };
+
+                // Top layer elements are handled separately at the stacking tree root, so their
+                // placeholder is ignored.
+                if box_fragment.style().in_top_layer() {
+                    return;
+                }
 
                 box_fragment.build_stacking_context_tree(
                     stacking_context_tree,
@@ -1114,10 +1124,10 @@ impl BoxFragmentWithStyle<'_> {
                     let mut offsets_from_border = SideOffsets2D::new_all_same(clip_margin_offset);
                     match overflow_clip_margin.visual_box {
                         OverflowClipMarginBox::ContentBox => {
-                            offsets_from_border -= (self.border + self.padding).to_webrender();
+                            offsets_from_border -= (self.border() + self.padding()).to_webrender();
                         },
                         OverflowClipMarginBox::PaddingBox => {
-                            offsets_from_border -= self.border.to_webrender();
+                            offsets_from_border -= self.border().to_webrender();
                         },
                         OverflowClipMarginBox::BorderBox => {},
                     };
@@ -1329,24 +1339,24 @@ impl BoxFragment {
         let vertical_offset_bounds = wr::StickyOffsetBounds::new(
             -offset_bound(
                 distance_from_border_box_to_cb.top,
-                self.margin.top,
+                self.margin().top,
                 computed_margin.top,
             ),
             offset_bound(
                 distance_from_border_box_to_cb.bottom,
-                self.margin.bottom,
+                self.margin().bottom,
                 computed_margin.bottom,
             ),
         );
         let horizontal_offset_bounds = wr::StickyOffsetBounds::new(
             -offset_bound(
                 distance_from_border_box_to_cb.left,
-                self.margin.left,
+                self.margin().left,
                 computed_margin.left,
             ),
             offset_bound(
                 distance_from_border_box_to_cb.right,
-                self.margin.right,
+                self.margin().right,
                 computed_margin.right,
             ),
         );
@@ -1546,6 +1556,73 @@ impl PositioningFragment {
                 stacking_context,
                 parent_info,
             );
+        }
+    }
+}
+
+pub(crate) struct TopLayerContents<'a>(&'a [OpaqueNode]);
+
+impl<'a> TopLayerContents<'a> {
+    pub(crate) fn new(top_layer_nodes: &'a [OpaqueNode]) -> Self {
+        Self(top_layer_nodes)
+    }
+
+    fn position_key_inner(&self, fragment: &BoxFragment) -> Option<(usize, bool)> {
+        let tag = fragment.base.tag?;
+        Some((
+            self.0
+                .iter()
+                .position(|opaque_node| *opaque_node == tag.node)?,
+            // This causes backdrop pseudos to be sorted first in the stacking context tree.
+            tag.pseudo_element_chain.primary != Some(PseudoElement::Backdrop),
+        ))
+    }
+
+    /// Generate a key that can be used to sort the top layer contents into their render order.
+    fn position_key(&self, fragment: &BoxFragment) -> (usize, bool) {
+        self.position_key_inner(fragment)
+            .unwrap_or((usize::MAX, true))
+    }
+
+    fn build_stacking_context(
+        &self,
+        fragment_tree: &FragmentTree,
+        containing_block_info: &ContainingBlockManager<'_, ContainingBlock>,
+        stacking_context_tree: &mut StackingContextTree,
+        root_stacking_context: &mut StackingContext,
+    ) {
+        // From <https://drafts.csswg.org/css-position-4/#top-styling>:
+        // > Every element rendered in the top layer, as well as its corresponding ::backdrop
+        // > pseudo-element, are rendered with the following qualities:
+        // > ...
+        // > - It is rendered as an atomic unit as if it were a sibling of the document’s root.
+        // > ...
+        let mut top_layer_box_fragments = fragment_tree
+            .root_fragments
+            .iter()
+            .filter_map(|fragment| {
+                let box_fragment = fragment.retrieve_box_fragment()?;
+                let in_top_layer = box_fragment.style().in_top_layer();
+                in_top_layer.then(|| (self.position_key(&box_fragment), box_fragment))
+            })
+            .collect::<Vec<_>>();
+        top_layer_box_fragments.sort_by_key(|(key, _)| *key);
+
+        let first_top_layer_child = root_stacking_context.children.len();
+        for (_, box_fragment) in top_layer_box_fragments {
+            box_fragment.build_stacking_context_tree(
+                stacking_context_tree,
+                containing_block_info,
+                root_stacking_context,
+                &StackingContextParentInfo::default(),
+            );
+        }
+
+        // The top layer paints above everything else regardless of `z-index`. Since the sort is
+        // stable and the top layer elements are the added in order to the end of the list are
+        // added last, they keep the correct order.
+        for child in &mut root_stacking_context.children[first_top_layer_child..] {
+            child.z_index = i32::MAX;
         }
     }
 }

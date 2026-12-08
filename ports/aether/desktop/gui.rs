@@ -19,13 +19,13 @@ use std::fs;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use egui::text::{CCursor, CCursorRange};
 use egui::text_edit::TextEditState;
 use egui::{
-    Button, FontDefinitions, Id, Key, Label, LayerId, Order, PaintCallback, Panel, WidgetInfo,
-    WidgetType,
+    Button, FontDefinitions, Id, Key, Label, LayerId, Order, PaintCallback, Panel, Role, WidgetInfo,
 };
 #[cfg(any(
     target_os = "windows",
@@ -46,8 +46,8 @@ use euclid::{Length, Point2D, Rect, Scale, Size2D};
 use log::info;
 use log::warn;
 use servo::{
-    DeviceIndependentPixel, DevicePixel, Image, LoadStatus, OffscreenRenderingContext, PixelFormat,
-    RenderingContext, WebView, WebViewId,
+    DeviceIndependentPixel, DevicePixel, EmbedderControlId, Image, LoadStatus,
+    OffscreenRenderingContext, PixelFormat, RenderingContext, TooltipControl, WebView, WebViewId,
 };
 use url::Url;
 use winit::event::WindowEvent;
@@ -55,7 +55,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::Window;
 
 use crate::desktop::event_loop::AppEvent;
-use crate::desktop::headed_window;
+use crate::desktop::headed_window::{self, TOOLTIP_DELAY};
 use crate::desktop::icons::{
     LOCATION_BUTTON_SIZE, NAVIGATION_CONTROL_SIZE, TOOLBAR_BUTTON_CORNER_RADIUS, ToolbarIcon,
     ToolbarIconCache,
@@ -69,6 +69,13 @@ use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
 use crate::window::{
     ServoShellWindow, TopLevelWebViewCreationRequest, can_view_source, new_tab_url,
 };
+
+pub struct ActiveTooltip {
+    id: EmbedderControlId,
+    webview_id: WebViewId,
+    text: String,
+    shown_at: Instant,
+}
 
 /// Space between the bookmark star and the frame of the location bar.
 const BOOKMARK_STAR_INSET: f32 = (NAVIGATION_CONTROL_SIZE - LOCATION_BUTTON_SIZE) / 2.0;
@@ -86,7 +93,7 @@ const LOCATION_TEXT_MARGIN: egui::Margin = egui::Margin {
 
 /// The egui id of the location bar.
 fn location_id() -> Id {
-    Id::new("location_input")
+    Id::unique("location_input")
 }
 
 /// The location bar text for `url`: empty on the new tab page, as in other browsers.
@@ -124,6 +131,8 @@ pub struct Gui {
 
     /// The text to display in the status bar on the bottom of the window.
     status_text: Option<String>,
+
+    pub tooltip: Option<ActiveTooltip>,
 
     /// Whether or not the current `WebView` can navigate backward.
     can_go_back: bool,
@@ -366,6 +375,7 @@ impl Gui {
             location_focus_requested: false,
             load_status: LoadStatus::Complete,
             status_text: None,
+            tooltip: None,
             can_go_back: false,
             can_go_forward: false,
             favicon_textures: Default::default(),
@@ -479,7 +489,7 @@ impl Gui {
             })
             .inner;
         star.widget_info(|| {
-            let mut info = WidgetInfo::new(WidgetType::Button);
+            let mut info = WidgetInfo::new(Role::Button);
             info.label = Some(label.into());
             info.selected = Some(bookmarked);
             info
@@ -551,7 +561,7 @@ impl Gui {
                     .fill(egui::Color32::TRANSPARENT),
             );
             close_button.widget_info(|| {
-                let mut info = WidgetInfo::new(WidgetType::Button);
+                let mut info = WidgetInfo::new(Role::Button);
                 info.label = Some("Close".into());
                 info
             });
@@ -586,7 +596,7 @@ impl Gui {
                     .button(ui, ToolbarIcon::Close)
                     .on_hover_text("Close developer tools");
                 close_button.widget_info(|| {
-                    let mut info = WidgetInfo::new(WidgetType::Button);
+                    let mut info = WidgetInfo::new(Role::Button);
                     info.label = Some("Close developer tools".into());
                     info
                 });
@@ -609,7 +619,7 @@ impl Gui {
             .frame(frame)
             .exact_size(split_width)
             .resizable(false)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 (close_clicked, close_button_rect) = Self::devtools_header(ui, toolbar_icons);
                 // Fill the dock so the reserved rect is the full right half,
                 // not just the header row.
@@ -658,7 +668,7 @@ impl Gui {
                 let frame = egui::Frame::default()
                     .fill(ctx.style().visuals.window_fill)
                     .inner_margin(4.0);
-                Panel::top("toolbar").frame(frame).show_inside(ctx, |ui| {
+                Panel::top("toolbar").frame(frame).show(ctx, |ui| {
                     ui.allocate_ui_with_layout(
                         ui.available_size(),
                         egui::Layout::left_to_right(egui::Align::Center),
@@ -673,7 +683,7 @@ impl Gui {
                                 })
                                 .inner;
                             back_button.widget_info(|| {
-                                let mut info = WidgetInfo::new(WidgetType::Button);
+                                let mut info = WidgetInfo::new(Role::Button);
                                 info.label = Some("Back".into());
                                 info
                             });
@@ -690,7 +700,7 @@ impl Gui {
                                 })
                                 .inner;
                             forward_button.widget_info(|| {
-                                let mut info = WidgetInfo::new(WidgetType::Button);
+                                let mut info = WidgetInfo::new(Role::Button);
                                 info.label = Some("Forward".into());
                                 info
                             });
@@ -705,7 +715,7 @@ impl Gui {
                                         .navigation_button(ui, ToolbarIcon::Stop)
                                         .on_hover_text("Stop");
                                     stop_button.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("Stop".into());
                                         info
                                     });
@@ -718,7 +728,7 @@ impl Gui {
                                         .navigation_button(ui, ToolbarIcon::Reload)
                                         .on_hover_text("Reload");
                                     reload_button.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("Reload".into());
                                         info
                                     });
@@ -735,7 +745,7 @@ impl Gui {
                                 .navigation_button(ui, ToolbarIcon::Home)
                                 .on_hover_text("Home");
                             home_button.widget_info(|| {
-                                let mut info = WidgetInfo::new(WidgetType::Button);
+                                let mut info = WidgetInfo::new(Role::Button);
                                 info.label = Some("Home".into());
                                 info
                             });
@@ -753,7 +763,7 @@ impl Gui {
                                         .navigation_button(ui, ToolbarIcon::Menu)
                                         .on_hover_text("Menu");
                                     menu_button_response.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("Menu".into());
                                         info.selected = Some(app_menu.is_open());
                                         info
@@ -773,7 +783,7 @@ impl Gui {
                                         )
                                         .on_hover_text("Enable experimental prefs");
                                     prefs_toggle.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("Enable experimental preferences".into());
                                         info.selected = Some(experimental_preferences_enabled);
                                         info
@@ -805,7 +815,7 @@ impl Gui {
                                         egui::TextEdit::singleline(location)
                                             .id(location_id)
                                             .margin(LOCATION_TEXT_MARGIN)
-                                            .vertical_align(egui::Align::Center)
+                                            .align(egui::Align2::LEFT_CENTER)
                                             .hint_text("Search or enter address"),
                                     );
 
@@ -897,7 +907,7 @@ impl Gui {
                 });
 
                 // A simple Tab header strip
-                let outer = Panel::top("tabs").show_inside(ctx, |ui| {
+                let outer = Panel::top("tabs").show(ctx, |ui| {
                     // Add scroll for overflowing tabs
                     egui::ScrollArea::horizontal()
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -924,7 +934,7 @@ impl Gui {
                                         .button(ui, ToolbarIcon::Plus)
                                         .on_hover_text("New tab");
                                     new_tab_button.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("New tab".into());
                                         info
                                     });
@@ -986,7 +996,7 @@ impl Gui {
                 !window
                     .webview_collection()
                     .values()
-                    .any(|webview| egui::Id::new(webview.id()) == focused_widget)
+                    .any(|webview| egui::Id::unique(webview.id()) == focused_widget)
             }) {
                 self.webview_widget_focused = false;
             }
@@ -1036,11 +1046,24 @@ impl Gui {
             if let Some(status_text) = &self.status_text {
                 egui::Tooltip::always_open(
                     ctx.clone(),
-                    LayerId::new(Order::Tooltip, Id::new("tooltip")),
-                    "tooltip layer".into(),
+                    LayerId::new(Order::Tooltip, Id::unique("tooltip")),
+                    Id::unique("tooltip layer"),
                     webview_rect.right_bottom(),
                 )
                 .show(|ui| ui.add(Label::new(status_text.clone()).extend()));
+            }
+
+            if let Some(tooltip) = &self.tooltip &&
+                tooltip.shown_at.elapsed() >= TOOLTIP_DELAY
+            {
+                egui::Tooltip::always_open(
+                    ctx.clone(),
+                    LayerId::new(Order::Tooltip, Id::unique("embedder_tooltip")),
+                    Id::unique("embedder tooltip layer"),
+                    webview_rect.right_bottom(),
+                )
+                .at_pointer()
+                .show(|ui| ui.add(Label::new(tooltip.text.clone()).extend()));
             }
 
             window.repaint_webviews();
@@ -1178,6 +1201,52 @@ impl Gui {
         status_changed
     }
 
+    pub(crate) fn show_tooltip(&mut self, webview_id: WebViewId, control: &TooltipControl) {
+        self.tooltip = Some(ActiveTooltip {
+            id: control.id,
+            webview_id,
+            text: control.text.clone(),
+            shown_at: Instant::now(),
+        });
+    }
+
+    /// Clears the tooltip only if it is still the one identified by `id`, so a late hide
+    /// for an old tooltip doesn't remove a newer one.
+    pub(crate) fn hide_tooltip(&mut self, id: EmbedderControlId) -> bool {
+        if self
+            .tooltip
+            .as_ref()
+            .is_some_and(|tooltip| tooltip.id == id)
+        {
+            self.tooltip = None;
+            return true;
+        }
+        false
+    }
+
+    /// restart the delay if a tooltip is waiting to be shown. Return true if this did.
+    pub(crate) fn restart_pending_tooltip_delay(&mut self) -> bool {
+        match self.tooltip {
+            Some(ref mut tooltip) if tooltip.shown_at.elapsed() != Duration::from_millis(0) => {
+                tooltip.shown_at = Instant::now();
+                true
+            },
+            _ => false,
+        }
+    }
+
+    pub(crate) fn dismiss_tooltips_for_webview(&mut self, webview_id: WebViewId) -> bool {
+        if self
+            .tooltip
+            .as_ref()
+            .is_some_and(|tooltip| tooltip.webview_id == webview_id)
+        {
+            self.tooltip = None;
+            return true;
+        }
+        false
+    }
+
     fn update_status_text(&mut self, window: &ServoShellWindow) -> bool {
         let state_status = window
             .active_webview()
@@ -1304,6 +1373,11 @@ fn load_pending_favicons(
 
 #[cfg(test)]
 mod tests {
+    /// egui 0.38 panics in debug if a frame's texture updates are dropped unused.
+    fn finish_ui(mut output: egui::FullOutput) {
+        output.textures_delta.clear();
+    }
+
     use euclid::Point2D;
 
     use super::*;
@@ -1372,7 +1446,7 @@ mod tests {
         let mut icons = ToolbarIconCache::default();
         let mut text = String::new();
 
-        let _ = ctx.run_ui(screen_input(vec![]), |ui| {
+        finish_ui(ctx.run_ui(screen_input(vec![]), |ui| {
             let (field, star) = location_bar_with_star(ui, &mut icons, &mut text);
 
             assert!(
@@ -1384,7 +1458,7 @@ mod tests {
             assert_eq!(star.rect.right(), field.rect.right() - BOOKMARK_STAR_INSET);
             assert_eq!(star.rect.center().y, field.rect.center().y);
             assert!(field.rect.right() - star.rect.left() <= LOCATION_TEXT_MARGIN.right as f32);
-        });
+        }));
     }
 
     #[test]
@@ -1393,12 +1467,12 @@ mod tests {
         let mut icons = ToolbarIconCache::default();
         let mut text = String::new();
         let mut star_center = egui::Pos2::ZERO;
-        let _ = ctx.run_ui(screen_input(vec![]), |ui| {
+        finish_ui(ctx.run_ui(screen_input(vec![]), |ui| {
             star_center = location_bar_with_star(ui, &mut icons, &mut text)
                 .1
                 .rect
                 .center();
-        });
+        }));
 
         let button = |pressed| egui::Event::PointerButton {
             pos: star_center,
@@ -1412,14 +1486,14 @@ mod tests {
             vec![button(false)],
             vec![],
         ] {
-            let _ = ctx.run_ui(screen_input(events), |ui| {
+            finish_ui(ctx.run_ui(screen_input(events), |ui| {
                 let (field, star) = location_bar_with_star(ui, &mut icons, &mut text);
 
                 star_clicked |= star.clicked();
                 assert!(!field.clicked());
                 assert!(!field.has_focus());
                 assert!(!field.hovered());
-            });
+            }));
         }
         assert!(star_clicked);
     }
@@ -1435,7 +1509,7 @@ mod tests {
             close_button_rect: egui::Rect::NOTHING,
         };
 
-        let _ = ctx.run_ui(screen_input(vec![]), |ui| {
+        finish_ui(ctx.run_ui(screen_input(vec![]), |ui| {
             let content = ui.available_rect_before_wrap();
             dock = Gui::show_devtools_dock(ui, &mut icons);
             page = ui.available_rect_before_wrap();
@@ -1452,7 +1526,7 @@ mod tests {
             assert!(dock.panel_rect.height() > content.height() * 0.9);
             assert!(dock.close_button_rect.center().x > content.center().x);
             assert!(!dock.close_clicked);
-        });
+        }));
     }
 
     #[test]
@@ -1461,15 +1535,17 @@ mod tests {
         let mut icons = ToolbarIconCache::default();
         let mut close_button_rect = egui::Rect::NOTHING;
 
-        let _ = ctx.run_ui(screen_input(vec![]), |ui| {
+        finish_ui(ctx.run_ui(screen_input(vec![]), |ui| {
             close_button_rect = Gui::show_devtools_dock(ui, &mut icons).close_button_rect;
-        });
+        }));
         assert!(close_button_rect.is_positive());
 
         let mut close_clicked = false;
-        let _ = ctx.run_ui(screen_input(click(close_button_rect.center())), |ui| {
-            close_clicked = Gui::show_devtools_dock(ui, &mut icons).close_clicked;
-        });
+        finish_ui(
+            ctx.run_ui(screen_input(click(close_button_rect.center())), |ui| {
+                close_clicked = Gui::show_devtools_dock(ui, &mut icons).close_clicked;
+            }),
+        );
         assert!(close_clicked);
     }
 

@@ -11,8 +11,7 @@ use embedder_traits::{
 };
 use js::context::{JSContext, NoGC};
 use keyboard_types::{
-    CompositionEvent, CompositionState, Key, KeyState, KeyboardEvent as KeyboardTypesEvent,
-    Modifiers, NamedKey, ShortcutMatcher,
+    Key, KeyState, KeyboardEvent as KeyboardTypesEvent, Modifiers, NamedKey, ShortcutMatcher,
 };
 use layout_api::{QueryMsg, SegmentGranularity};
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
@@ -397,7 +396,10 @@ impl Document {
             // TODO: composition should be supported once editing hosts have selection support
             EditingAction::MoveCursor(..) |
             EditingAction::StartComposition |
-            EditingAction::EndComposition(..) => return false,
+            EditingAction::EndComposition |
+            EditingAction::SetCompositionCursor(..) |
+            EditingAction::DeleteSurroundingBefore(..) |
+            EditingAction::DeleteSurroundingAfter(..) => return false,
             EditingAction::SelectAll | EditingAction::Clipboard(_) => {
                 unreachable!("Should have been handled before this point.")
             },
@@ -635,6 +637,15 @@ impl EditingContext {
         }
     }
 
+    pub(crate) fn has_active_composition(&self) -> bool {
+        match self {
+            EditingContext::TextControl(element) => {
+                element.text_control_element().has_active_composition()
+            },
+            EditingContext::Document(..) => false,
+        }
+    }
+
     pub(crate) fn copying_enabled(&self) -> bool {
         match self {
             EditingContext::TextControl(element) => {
@@ -653,7 +664,7 @@ impl EditingContext {
     pub(crate) fn pasting_enabled(&self) -> bool {
         match self {
             EditingContext::TextControl(element) => {
-                !element.text_control_element().read_only_or_disabled()
+                !element.text_control_element().is_read_only_or_disabled()
             },
             EditingContext::Document(..) => {
                 // TODO(mrobinson): Add support for integration with contenteditable.
@@ -983,12 +994,4 @@ pub(crate) fn editing_action_from_keyboard_event(
             _ => None,
         })
         .flatten()
-}
-
-pub(crate) fn editing_action_from_composition_event(event: &CompositionEvent) -> EditingAction {
-    match event.state {
-        CompositionState::Start => EditingAction::StartComposition,
-        CompositionState::Update => EditingAction::InsertCompositionText(event.data.to_string()),
-        CompositionState::End => EditingAction::EndComposition(event.data.to_string()),
-    }
 }

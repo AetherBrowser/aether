@@ -27,7 +27,7 @@ use crate::dom::WeakLayoutBox;
 use crate::formatting_contexts::{Baselines, IndependentFormattingContext};
 use crate::fragment_tree::{
     BoxFragment, CollapsedBlockMargins, Fragment, FragmentAndLogicalRect, FragmentChildren,
-    FragmentFlags, SpecificLayoutInfo,
+    FragmentFlags, PhysicalBoxSides, SpecificLayoutInfo,
 };
 use crate::geom::{
     LogicalRect, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize, PhysicalVec,
@@ -38,7 +38,7 @@ use crate::positioned::{
 };
 use crate::sizing::{
     ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize, Size,
-    SizeConstraint,
+    SizeConstraint, compute_ratio_dependent_block_size,
 };
 use crate::style_ext::{Clamp, ContentBoxSizesAndPBM, LayoutStyle};
 
@@ -133,7 +133,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
     }
 
     #[expect(unsafe_code)]
-    fn resolve_calc_value(&self, val: *const (), basis: f32) -> f32 {
+    fn resolve_calc_value(&self, val: taffy::CalcHandle, basis: f32) -> f32 {
         // SAFETY:
         // - The calc `val` here is the same pointer we return to Taffy in `convert::length_percentage`
         //   so it is safe to cast the type back to `*const CalcLengthPercentage`
@@ -141,7 +141,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         //   computation methods, so we can be sure that the pointer we have passed it is still valid.
         // - The reference we create here has a lifetime that does not escape this function, so it does
         //   not matter if the pointer is later destroyed.
-        let calc = unsafe { &*(val as *const CalcLengthPercentage) };
+        let calc = unsafe { &*(val.ptr() as *const CalcLengthPercentage) };
         calc.resolve(CSSPixelLength::new(basis)).px()
     }
 
@@ -193,6 +193,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 // TODO: pass min- and max- size
                 let tentative_block_size = content_box_known_dimensions
                     .height
+                    .filter(|_| inputs.known_dimensions_are_definite.height)
                     .map(Au::from_f32_px)
                     .map_or_else(SizeConstraint::default, SizeConstraint::Definite);
 
@@ -241,6 +242,10 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                         Au::zero,
                         None,
                         independent_context.layout_style().is_table(),
+                        compute_ratio_dependent_block_size(
+                            preferred_aspect_ratio,
+                            Au::from_f32_px(inline_size),
+                        ),
                     ),
                     Some(height) => Au::from_f32_px(height).into(),
                 };
@@ -600,10 +605,12 @@ impl TaffyContainer {
                             fragment_info,
                             independent_box.style().clone(),
                             std::mem::take(&mut child.child_fragments),
-                            content_rect,
-                            padding,
-                            border,
-                            margin,
+                            content_rect.size,
+                            PhysicalBoxSides {
+                                padding,
+                                border,
+                                margin,
+                            },
                             child_specific_layout_info,
                         )
                         .with_baselines(Baselines {
@@ -719,7 +726,7 @@ impl TaffyContainer {
         debug_assert!(out_of_flow_candidates.next().is_none());
 
         IndependentFormattingContextLayoutResult {
-            fragments: FragmentChildren::Logical(fragments_and_rects),
+            fragments: FragmentChildren(fragments_and_rects),
             content_block_size: container_content_size.block,
             content_inline_size_for_table: None,
             baselines: Baselines {

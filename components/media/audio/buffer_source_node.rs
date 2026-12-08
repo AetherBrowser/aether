@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::any::Any;
 use std::sync::Arc;
 
 use malloc_size_of_derive::MallocSizeOf;
@@ -160,6 +161,7 @@ impl AudioNodeEngine for AudioBufferSourceNode {
         0
     }
 
+    /// <https://webaudio.github.io/web-audio-api/#playback-AudioBufferSourceNode>
     fn process(&mut self, mut inputs: Chunk, info: &BlockInfo) -> Chunk {
         debug_assert!(inputs.is_empty());
 
@@ -179,13 +181,20 @@ impl AudioNodeEngine for AudioBufferSourceNode {
         let buffer = self.buffer.as_ref().unwrap();
 
         let (mut actual_loop_start, mut actual_loop_end) = (0., buffer.len() as f64);
+        // https://webaudio.github.io/web-audio-api/#looping-AudioBufferSourceNode
+        // > The effective loop start and end points are required to lie within
+        // > the range of zero and the buffer duration, as specified in the algorithm below.
+        // > loopEnd is further constrained to be at or after loopStart.
+        // > If any of these constraints are violated,
+        // > the loop is considered to include the entire buffer contents.
         if self.loop_enabled {
-            let loop_start = self.loop_start.unwrap_or(0.);
-            let loop_end = self.loop_end.unwrap_or(0.);
+            let length = buffer.len() as f64;
+            let loop_start = self.loop_start.unwrap_or(0.) * (buffer.sample_rate as f64);
+            let loop_end = self.loop_end.unwrap_or(0.) * (buffer.sample_rate as f64);
 
-            if loop_start >= 0. && loop_end > loop_start {
-                actual_loop_start = loop_start * (buffer.sample_rate as f64);
-                actual_loop_end = loop_end * (buffer.sample_rate as f64);
+            if loop_start >= 0. && loop_end > 0. && loop_start < loop_end && loop_end <= length {
+                actual_loop_start = loop_start;
+                actual_loop_end = loop_end;
             }
         }
 
@@ -357,6 +366,10 @@ impl AudioNodeEngine for AudioBufferSourceNode {
             ParamType::Detune => &mut self.detune,
             _ => panic!("Unknown param {:?} for AudioBufferSourceNode", id),
         }
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
     }
 
     make_message_handler!(

@@ -88,7 +88,7 @@ pub(super) struct AccessibilityUpdate<'update> {
     /// Sent with the initial [`accesskit::TreeUpdate`], and whenever the root node changes.
     /// This is a property of the update, rather than the tree, because it only needs to exist for
     /// updates where one of those two conditions is true.
-    accesskit_tree: Option<accesskit::Tree>,
+    accesskit_tree: Option<accesskit::TreeInfo>,
     /// Nodes that changed their relation to the tree within the current update.
     tree_changes: FxHashMap<NodeId, TreeChange>,
     /// Whether the tree's focused node has changed in this update.
@@ -217,7 +217,7 @@ impl AccessibilityTree {
             self.populate_pending_scroll_updates_from_scroll_tree(context);
         }
 
-        update.accesskit_tree = Some(accesskit::Tree::new(root_id));
+        update.accesskit_tree = Some(accesskit::TreeInfo::new(root_id));
 
         self.root_node = Some(root_node);
     }
@@ -768,14 +768,14 @@ impl<'update> AccessibilityUpdate<'update> {
         self.damage_map.insert(node_id, damage);
     }
 
-    pub(super) fn insert_dom_node(&self, node_id: NodeId, dom_node: ServoLayoutNode<'update>) {
-        self.dom_node_map.borrow_mut().insert(node_id, dom_node);
-    }
-
     pub(super) fn take_damage(&mut self, node_id: &NodeId) -> AccessibilityDamage {
         self.damage_map
             .remove(node_id)
             .unwrap_or(AccessibilityDamage::empty())
+    }
+
+    pub(super) fn insert_dom_node(&self, node_id: NodeId, dom_node: ServoLayoutNode<'update>) {
+        self.dom_node_map.borrow_mut().insert(node_id, dom_node);
     }
 
     pub(super) fn take_dom_node(&mut self, node_id: &NodeId) -> Option<ServoLayoutNode<'update>> {
@@ -816,7 +816,7 @@ fn test_accessibility_update_add_some_nodes_twice() {
     .map(|(id, role)| {
         let id = NodeId(id);
         let node = tree.get_or_create_node_with_id(id, &mut root_update);
-        node.borrow_mut().set_role(role);
+        let _ = node.borrow_mut().set_role(None, role);
         (id, node)
     })
     .collect();
@@ -842,7 +842,7 @@ fn test_accessibility_update_add_some_nodes_twice() {
         update.add(&mut node_4);
         update.add(&mut node_4);
 
-        node_3.set_role(Role::ScrollView);
+        let _ = node_3.set_role(None, Role::ScrollView);
         update.add(&mut node_3);
     }
 

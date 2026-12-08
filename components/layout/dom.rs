@@ -83,14 +83,15 @@ impl InnerDOMLayoutData {
 
     fn fragments(&self) -> Vec<Fragment> {
         self.with_fragments(<[Fragment]>::to_vec)
-            .unwrap_or_default()
     }
 
-    /// Run `callback` on the fragments without cloning them. Returns `None` if the node has no box.
-    fn with_fragments<T>(&self, callback: impl FnOnce(&[Fragment]) -> T) -> Option<T> {
+    /// Run `callback` on the fragments without cloning them. Calls the callback on the empty array if the node has no box.
+    fn with_fragments<T>(&self, callback: impl Fn(&[Fragment]) -> T) -> T {
         let self_box = self.self_box.borrow();
-        let layout_box = self_box.as_ref()?;
-        layout_box.with_base(|base| callback(&base.fragments()))
+        self_box
+            .as_ref()
+            .and_then(|layout_box| layout_box.with_base(|base| callback(&base.fragments())))
+            .unwrap_or_else(|| callback(&[]))
     }
 
     fn repair_style(&self, node: &ServoLayoutNode, context: &SharedStyleContext) {
@@ -556,8 +557,8 @@ pub(crate) trait NodeExt<'dom> {
 
     fn fragments_for_pseudo(&self, pseudo_element: Option<PseudoElement>) -> Vec<Fragment>;
 
-    /// Run `callback` on the fragments without cloning them. Returns `None` if the node has no box.
-    fn with_fragments<T>(&self, callback: impl FnOnce(&[Fragment]) -> T) -> Option<T>;
+    /// Run `callback` on the fragments without cloning them. Calls the callback on the empty array if the node has no box.
+    fn with_fragments<T>(&self, callback: impl Fn(&[Fragment]) -> T) -> T;
     /// Run `callback` on the `LayoutBoxBase` of this node's box or the box of its pseudo-element.
     /// Returns `None` if there is no such box.
     fn with_layout_box_base<T>(&self, callback: impl FnOnce(&LayoutBoxBase) -> T) -> Option<T>;
@@ -825,8 +826,11 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         }
     }
 
-    fn with_fragments<T>(&self, callback: impl FnOnce(&[Fragment]) -> T) -> Option<T> {
-        self.inner_layout_data()?.with_fragments(callback)
+    fn with_fragments<T>(&self, callback: impl Fn(&[Fragment]) -> T) -> T {
+        self.inner_layout_data().map_or_else(
+            || callback(&[]),
+            |layout_data| layout_data.with_fragments(&callback),
+        )
     }
 
     fn repair_style(&self, context: &SharedStyleContext) {
@@ -911,6 +915,17 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             self.pseudo_element_chain().is_empty(),
             "Shouldn't try to rebuild box tree from a pseudo-element"
         );
+
+        // Do not attempt this kind of incremental layout when elements are in the top layer.
+        //
+        // TODO: This can cause a full box tree rebuild to escape to the entire page, so this should
+        // be handled incrementally as well. It requires special handling for the backdrop pseudo,
+        // which we do not implement yet.
+        let was_in_top_layer = self.with_layout_box_base(|base| base.style.in_top_layer());
+        if info.style.in_top_layer() || was_in_top_layer != Some(false) {
+            return false;
+        }
+
         // TODO: Use a `LazyCell` once `LazyCell::into_inner()` stabilizes.
         let contents = OnceCell::new();
         let compute_contents = || Contents::for_element(info.node, layout_context);

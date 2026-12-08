@@ -15,7 +15,30 @@ use crate::database::{
 /// The condition on `places` of a row without visits.
 const NO_VISIT: &str = "NOT EXISTS (SELECT 1 FROM visits WHERE visits.place_id = places.id)";
 
+pub(crate) struct StoredVisit {
+    pub(crate) url: String,
+    pub(crate) title: Option<String>,
+    pub(crate) visit_date: i64,
+}
+
 impl PlacesStore {
+    /// Every visit, newest first.
+    pub(crate) fn list_visits(&self) -> rusqlite::Result<Vec<StoredVisit>> {
+        let mut statement = self.connection.prepare(
+            "SELECT places.url, places.title, visits.visit_date
+             FROM visits JOIN places ON places.id = visits.place_id
+             ORDER BY visits.visit_date DESC, visits.id DESC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(StoredVisit {
+                url: row.get(0)?,
+                title: row.get(1)?,
+                visit_date: row.get(2)?,
+            })
+        })?;
+        rows.collect()
+    }
+
     /// Deletes the visits before `date`, and the places that nothing refers to anymore.
     pub(crate) fn delete_visits_before(&mut self, date: SystemTime) -> rusqlite::Result<()> {
         self.delete_visits("DELETE FROM visits WHERE visit_date < ?1", date)

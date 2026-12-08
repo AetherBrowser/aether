@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::rc::Rc;
+
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, QualName, local_name, ns};
 use js::context::JSContext;
@@ -13,7 +15,7 @@ use crate::dom::bindings::codegen::Bindings::HTMLTableSectionElementBinding::HTM
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::error::{ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::{DomRoot, LayoutDom};
+use crate::dom::bindings::root::{DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::element::attributes::storage::AttrRef;
@@ -27,6 +29,7 @@ use crate::dom::node::{Node, NodeTraits};
 #[dom_struct]
 pub(crate) struct HTMLTableSectionElement {
     htmlelement: HTMLElement,
+    rows: MutNullableDom<HTMLCollection>,
 }
 
 impl HTMLTableSectionElement {
@@ -37,6 +40,7 @@ impl HTMLTableSectionElement {
     ) -> HTMLTableSectionElement {
         HTMLTableSectionElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
+            rows: Default::default(),
         }
     }
 
@@ -47,9 +51,9 @@ impl HTMLTableSectionElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLTableSectionElement> {
-        let n = Node::reflect_node_with_proto(
+        let n = Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLTableSectionElement::new_inherited(
+            Rc::new(HTMLTableSectionElement::new_inherited(
                 local_name, prefix, document,
             )),
             document,
@@ -64,15 +68,17 @@ impl HTMLTableSectionElement {
 impl HTMLTableSectionElementMethods<crate::DomTypeHolder> for HTMLTableSectionElement {
     /// <https://html.spec.whatwg.org/multipage/#dom-tbody-rows>
     fn Rows(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
-        HTMLCollection::new_with_filter_fn(
-            cx,
-            &self.owner_window(),
-            self.upcast(),
-            |element, root| {
-                element.is::<HTMLTableRowElement>() &&
-                    element.upcast::<Node>().GetParentNode().as_deref() == Some(root)
-            },
-        )
+        self.rows.or_init(|| {
+            HTMLCollection::new_with_filter_fn(
+                cx,
+                &self.owner_window(),
+                self.upcast(),
+                |element, root| {
+                    element.is::<HTMLTableRowElement>() &&
+                        element.upcast::<Node>().GetParentNode().as_deref() == Some(root)
+                },
+            )
+        })
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-tbody-insertrow>
@@ -107,6 +113,30 @@ impl HTMLTableSectionElementMethods<crate::DomTypeHolder> for HTMLTableSectionEl
             |n| n.is::<HTMLTableRowElement>(),
         )
     }
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tbody-align>
+    make_getter!(Align, "align");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tbody-align>
+    make_setter!(SetAlign, "align");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tbody-ch>
+    make_getter!(Ch, "char");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tbody-ch>
+    make_setter!(SetCh, "char");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tbody-choff>
+    make_getter!(ChOff, "charoff");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tbody-choff>
+    make_setter!(SetChOff, "charoff");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tbody-valign>
+    make_getter!(VAlign, "valign");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tbody-valign>
+    make_setter!(SetVAlign, "valign");
 }
 
 impl LayoutDom<'_, HTMLTableSectionElement> {

@@ -27,6 +27,7 @@ use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::input_type::ValueChangeEvents;
 use crate::dom::node::focus::{FocusNavigationScopeOwner, FocusTrigger};
+use crate::dom::text_control::TextControlElement;
 use crate::dom::types::{Element, EventTarget, FocusEvent, HTMLElement, HTMLIFrameElement, Window};
 use crate::dom::{Document, Event, EventBubbles, EventCancelable, Node, NodeTraits};
 use crate::realms::enter_auto_realm;
@@ -346,6 +347,68 @@ impl DocumentFocusHandler {
         self.focused_area().focus_chain()
     }
 
+    /// Whether this [`Document`] definitely has the top-level focus in its WebView. When this
+    /// question cannot be answered cheaply (trees that span multiple ScriptThreads), it returns
+    /// `false`.
+    ///
+    /// A `Document` updates its focus state right away when it runs the focusing steps, but the
+    /// other `Document`s in the WebView only learn about it asynchronously from the Constellation.
+    /// The question can only answered definitely if all of the `Document`s are in the same
+    /// ScriptThread and agree.
+    pub(crate) fn definitely_has_top_level_focus(&self) -> bool {
+        fn no_other_document_has_focus(
+            document: &Document,
+            documents_with_focus: &[DomRoot<Document>],
+        ) -> bool {
+            document.iframes().iter().all(|iframe| {
+                if iframe.browsing_context_id().is_none() {
+                    return true;
+                }
+                let Some(content_document) = iframe
+                    .GetContentWindow()
+                    .and_then(|window_proxy| window_proxy.document())
+                else {
+                    return false;
+                };
+                (documents_with_focus.contains(&content_document) ||
+                    !content_document.focus_handler().has_focus()) &&
+                    no_other_document_has_focus(&content_document, documents_with_focus)
+            })
+        }
+
+        if !self.has_focus() {
+            return false;
+        }
+
+        let mut document = self.window.Document();
+        let mut documents_with_focus = vec![];
+        while !document.window().is_top_level() {
+            // The navigable container is only available when its `Document` is in this script
+            // thread.
+            let window_proxy = document.window().window_proxy();
+            let Some(container) = window_proxy.frame_element() else {
+                return false;
+            };
+            let parent = container.owner_document();
+            let parent_focus_handler = parent.focus_handler();
+            if !parent_focus_handler.has_focus() ||
+                !matches!(
+                    &*parent_focus_handler.focused_area(),
+                    FocusableArea::IFrameViewport { iframe_element, .. }
+                        if iframe_element.upcast::<Element>() == container
+                )
+            {
+                return false;
+            }
+            documents_with_focus.push(document);
+            document = parent;
+        }
+
+        // The top-level `Document` isn't the content of a navigable, so it doesn't need to be in
+        // `documents_with_focus`.
+        no_other_document_has_focus(&document, &documents_with_focus)
+    }
+
     /// Reassign the focus context to the element that last requested focus during this
     /// transaction, or the document if no elements requested it.
     pub(crate) fn focus(
@@ -485,6 +548,16 @@ impl DocumentFocusHandler {
         // Note: `old_focus_chain` might be empty!
         let last_old_focus_chain_entry = old_focus_chain.len().saturating_sub(1);
         for (index, entry) in old_focus_chain.iter().enumerate() {
+            // This is not part of the specification, but this ensures that `compositionend` is fired
+            // before `blur`.
+            if let Some(element) = entry.element() {
+                if let Some(input) = element.downcast::<HTMLInputElement>() {
+                    input.end_composition_and_fire_compositionend_event(cx);
+                } else if let Some(text_area) = element.downcast::<HTMLTextAreaElement>() {
+                    text_area.end_composition_and_fire_compositionend_event(cx);
+                }
+            }
+
             // Step 2.1: If entry is an input element, and the change event applies to the element,
             // and the element does not have a defined activation behavior, and the user has
             // changed the element's value or its list of selected files while the control was

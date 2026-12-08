@@ -89,7 +89,7 @@ use app_units::{Au, MAX_AU};
 use atomic_refcell::AtomicRef;
 use bitflags::bitflags;
 use construct::InlineFormattingContextBuilder;
-use fonts::{FontMetrics, FontRef, ShapedTextSlice};
+use fonts::{FontMetrics, FontMetricsType, FontRef, ShapedTextSlice};
 use icu_locale_core::LanguageIdentifier;
 use icu_properties::props::{EnumeratedProperty, LineBreak as ICULineBreak};
 use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
@@ -115,7 +115,7 @@ use style::values::generics::box_::BaselineShiftKeyword;
 use style::values::generics::font::LineHeight;
 use style::values::specified::box_::BaselineSource;
 use style::values::specified::text::TextAlignKeyword;
-use style::values::specified::{AlignmentBaseline, TextAlignLast, TextJustify};
+use style::values::specified::{AlignmentBaseline, DominantBaseline, TextAlignLast, TextJustify};
 use text_run::{TextRun, get_font_for_first_font_for_style};
 use unicode_bidi::{BidiInfo, Level};
 
@@ -140,6 +140,7 @@ use crate::flow::{
 use crate::formatting_contexts::{Baselines, IndependentFormattingContext};
 use crate::fragment_tree::{
     CollapsedMargin, Fragment, FragmentChildren, FragmentFlags, PositioningFragment,
+    WithLogicalRect,
 };
 use crate::geom::{LogicalRect, LogicalSides1D, LogicalVec2};
 use crate::layout_box_base::LayoutBoxBase;
@@ -240,19 +241,17 @@ impl BlockLevelBox {
             true, /* has_inline_parent */
         );
 
-        let Some(fragment) = fragment.retrieve_box_fragment() else {
-            unreachable!("The fragment should be a Fragment::Box()");
+        if let Some(box_fragment) = fragment.fragment.retrieve_box_fragment() {
+            // If this Fragment's layout depends on the block size of the containing block,
+            // then the entire layout of the inline formatting context does as well.
+            layout.depends_on_block_constraints |= box_fragment.base.flags.contains(
+                FragmentFlags::SIZE_DEPENDS_ON_BLOCK_CONSTRAINTS_AND_CAN_BE_CHILD_OF_FLEX_ITEM,
+            );
         };
-
-        // If this Fragment's layout depends on the block size of the containing block,
-        // then the entire layout of the inline formatting context does as well.
-        layout.depends_on_block_constraints |= fragment.base.flags.contains(
-            FragmentFlags::SIZE_DEPENDS_ON_BLOCK_CONSTRAINTS_AND_CAN_BE_CHILD_OF_FLEX_ITEM,
-        );
 
         layout.push_line_item_to_unbreakable_segment(LineItem::BlockLevel(
             layout.current_inline_box_identifier(),
-            fragment.clone(),
+            fragment,
         ));
 
         layout.commit_current_segment_to_line();
@@ -618,23 +617,18 @@ impl LineUnderConstruction {
             .iter()
             .rev()
             .filter_map(|item| match item {
-                LineItem::TextRun(_, text_run) => Some(
-                    text_run
-                        .text
-                        .iter()
-                        .rev()
-                        .map(|shaped_text_slice| {
-                            let mut word_separators = shaped_text_slice.total_word_separators();
-                            if !saw_content {
-                                word_separators -=
-                                    shaped_text_slice.hanging_and_removable_word_separators();
-                            }
-                            saw_content |=
-                                shaped_text_slice.has_non_hangable_non_removable_content();
-                            word_separators
-                        })
-                        .sum::<usize>(),
-                ),
+                LineItem::TextRun(_, text_run) => Some(text_run.shaped_text_slice.as_ref().map_or(
+                    0,
+                    |shaped_text_slice| {
+                        let mut word_separators = shaped_text_slice.total_word_separators();
+                        if !saw_content {
+                            word_separators -=
+                                shaped_text_slice.hanging_and_removable_word_separators();
+                        }
+                        saw_content |= shaped_text_slice.has_non_hangable_non_removable_content();
+                        word_separators
+                    },
+                )),
                 LineItem::Atomic(..) | LineItem::Tab { .. } => {
                     saw_content = true;
                     None
@@ -1011,7 +1005,7 @@ struct InlineFormattingContextLayout<'layout_data> {
     /// A vector of fragment that are laid out. This includes one [`Fragment::Positioning`]
     /// per line that is currently laid out plus fragments for all floats, which
     /// are currently laid out at the top-level of each [`InlineFormattingContext`].
-    fragments: Vec<Fragment>,
+    fragments: Vec<WithLogicalRect<Fragment>>,
 
     /// Information about the line currently being laid out into [`LineItem`]s.
     current_line: LineUnderConstruction,
@@ -1321,7 +1315,7 @@ impl InlineFormattingContextLayout<'_> {
         };
 
         // Set up the new line now that we no longer need the old one.
-        let line_to_layout = std::mem::replace(
+        let mut line_to_layout = std::mem::replace(
             &mut self.current_line,
             LineUnderConstruction::new(LogicalVec2 {
                 inline: Au::zero(),
@@ -1345,7 +1339,7 @@ impl InlineFormattingContextLayout<'_> {
         }
 
         if line_to_layout.has_floats_waiting_to_be_placed {
-            place_pending_floats(self, &line_to_layout.line_items);
+            place_pending_floats(self, &mut line_to_layout.line_items);
         }
 
         let start_position = LogicalVec2 {
@@ -1388,17 +1382,17 @@ impl InlineFormattingContextLayout<'_> {
         // we do not need to include it in the `start_corner` of the line's main Fragment.
         let containing_block = self.containing_block();
         let containing_block_writing_mode = containing_block.style.writing_mode;
+        let line_size = LogicalVec2 {
+            inline: containing_block.inline_size(),
+            block: effective_block_advance.resolve(),
+        };
         let logical_line_rect = LogicalRect {
             start_corner: LogicalVec2 {
                 inline: Au::zero(),
                 block: block_start_position,
             },
-            size: LogicalVec2 {
-                inline: containing_block.inline_size(),
-                block: effective_block_advance.resolve(),
-            },
+            size: line_size,
         };
-        let physical_line_rect = logical_line_rect.as_physical_deprecated(containing_block);
 
         self.positioning_context
             .adjust_static_position_of_hoisted_fragments(
@@ -1407,13 +1401,14 @@ impl InlineFormattingContextLayout<'_> {
                 start_positioning_context_length,
             );
 
+        let fragment = Fragment::Positioning(PositioningFragment::new_anonymous(
+            self.root_nesting_level.style.clone(),
+            line_size,
+            FragmentChildren(fragments),
+            true, /* is_line_box */
+        ));
         self.fragments
-            .push(Fragment::Positioning(PositioningFragment::new_anonymous(
-                self.root_nesting_level.style.clone(),
-                physical_line_rect,
-                FragmentChildren::PhysicalDeprecated(fragments),
-                true, /* is_line_box */
-            )));
+            .push(WithLogicalRect::new(fragment, logical_line_rect));
     }
 
     fn available_line_space(&self) -> Au {
@@ -1527,7 +1522,7 @@ impl InlineFormattingContextLayout<'_> {
         (adjusted_line_start, justification_adjustment)
     }
 
-    fn place_float_fragment(&mut self, float: &FloatLineItem) {
+    fn place_float_fragment(&mut self, float: &mut FloatLineItem) {
         let state = self
             .sequential_layout_state
             .as_mut()
@@ -1536,15 +1531,16 @@ impl InlineFormattingContextLayout<'_> {
         let block_offset_from_containining_block_top = state
             .current_block_position_including_margins() -
             state.current_containing_block_offset();
-        let float_content_rect = state.place_float_fragment(
-            &float.fragment,
+        float.fragment.logical_rect = state.place_float_fragment(
+            &float.fragment.fragment,
+            &float.fragment.logical_rect,
             self.placement_state.containing_block,
             CollapsedMargin::zero(),
             block_offset_from_containining_block_top,
         );
         self.positioning_context
             .adjust_static_position_of_hoisted_fragments_in_range(
-                &float_content_rect,
+                &float.fragment.logical_rect,
                 self.placement_state.containing_block.style.writing_mode,
                 &float.range,
             )
@@ -1566,7 +1562,7 @@ impl InlineFormattingContextLayout<'_> {
         let containing_block = self.containing_block();
         let float_fragment = &float_item.fragment;
         let logical_margin_rect_size = LogicalVec2::from_physical_size(
-            &float_fragment.margin_rect().size,
+            &float_fragment.fragment.margin_rect().size,
             containing_block.style.writing_mode,
         );
         let inline_size = logical_margin_rect_size.inline.max(Au::zero());
@@ -1800,7 +1796,8 @@ impl InlineFormattingContextLayout<'_> {
         // If the metrics of this font don't match the default font, we are likely using another
         // font from the font list or a fallback and should incorporate its block size into the block
         // size of the container.
-        let font_metrics = info.font_info.font.metrics();
+        let metrics_type = current_inline_container_state.style.font_metrics_type();
+        let font_metrics = info.font_info.font.metrics(metrics_type);
         if current_inline_container_state
             .font_metrics
             .block_metrics_meaningfully_differ(font_metrics)
@@ -1841,7 +1838,7 @@ impl InlineFormattingContextLayout<'_> {
         self.push_line_item_to_unbreakable_segment(LineItem::TextRun(
             current_inline_box_identifier,
             TextRunLineItem {
-                text: vec![slice],
+                shaped_text_slice: Some(slice),
                 text_fragment_run_data: text_run.run_data.clone(),
                 base_fragment_info: text_run.base_fragment_info,
                 info: info.clone(),
@@ -1878,7 +1875,7 @@ impl InlineFormattingContextLayout<'_> {
         self.push_line_item_to_unbreakable_segment(LineItem::TextRun(
             self.current_inline_box_identifier(),
             TextRunLineItem {
-                text: Default::default(),
+                shaped_text_slice: None,
                 text_fragment_run_data: caret_placeholder.run_data,
                 base_fragment_info: caret_placeholder.base_fragment_info,
                 info: FontAndScriptInfo::simple_for_font(font),
@@ -1998,6 +1995,10 @@ impl InlineFormattingContextLayout<'_> {
 
             removal_start -= 1;
 
+            if !state.writing_direction_reversed {
+                state.leading_edge_on_current_line.set(false);
+            }
+
             let inline_start = state.pbm_inline_start();
             self.current_line.inline_position -= inline_start;
             self.current_line_segment.inline_size += inline_start;
@@ -2087,6 +2088,16 @@ impl InlineFormattingContextLayout<'_> {
         for item in segment_items.iter_mut() {
             if let LineItem::Float(_, float_item) = item {
                 self.place_float_line_item_for_commit_to_line(float_item, potential_line_length);
+            }
+            if let LineItem::InlineStartBoxPaddingBorderMargin(state) = item &&
+                !state.writing_direction_reversed
+            {
+                state.leading_edge_on_current_line.set(true);
+            }
+            if let LineItem::InlineEndBoxPaddingBorderMargin(state) = item &&
+                state.writing_direction_reversed
+            {
+                state.leading_edge_on_current_line.set(true);
             }
         }
 
@@ -2384,7 +2395,7 @@ impl InlineFormattingContext {
             layout.placement_state.finish();
 
         IndependentFormattingContextLayoutResult {
-            fragments: FragmentChildren::PhysicalDeprecated(layout.fragments),
+            fragments: FragmentChildren(layout.fragments),
             content_block_size,
             collapsible_margins_in_children,
             baselines,
@@ -2542,7 +2553,7 @@ impl InlineFormattingContext {
 
             // Each "space" character in the tab is considered both a letter and a word separator for
             // the purposes of applying word spacing and letter spacing.
-            font.metrics().space_advance + word_spacing + letter_spacing
+            font.horizontal_metrics().space_advance + word_spacing + letter_spacing
         });
 
         let tab_stop_advance = match style.get_inherited_text().tab_size {
@@ -2563,9 +2574,9 @@ impl InlineFormattingContext {
         // > In the cases where it is impossible or impractical to determine the measure of the “0”
         // > glyph, it must be assumed to be 0.5em wide by 1em tall.
         let half_ch_advance = font
-            .metrics()
-            .zero_horizontal_advance
-            .unwrap_or(font.metrics().em_size.scale_by(0.5))
+            .horizontal_metrics()
+            .zero_advance
+            .unwrap_or(font.horizontal_metrics().em_size.scale_by(0.5))
             .scale_by(0.5);
         let number_of_tab_stops =
             (current_inline_advance + half_ch_advance).to_f32_px() / tab_stop_advance.to_f32_px();
@@ -2598,9 +2609,10 @@ impl InlineContainerState {
         parent_container: Option<&InlineContainerState>,
         default_font: Option<FontRef>,
     ) -> Self {
+        let metrics_type = style.font_metrics_type();
         let font_metrics = default_font
             .as_ref()
-            .map(|font| font.metrics().clone())
+            .map(|font| font.metrics(metrics_type).clone())
             .unwrap_or_else(FontMetrics::empty);
         let mut baseline_offset = Au::zero();
         let mut strut_block_sizes = {
@@ -2617,7 +2629,7 @@ impl InlineContainerState {
             // The baseline offset from `vertical-align` might adjust where our block size contribution is
             // within the line.
             baseline_offset = parent_container.get_cumulative_baseline_offset_for_child(
-                style.get_alignment_baseline(),
+                *style.get_alignment_baseline(),
                 style.get_baseline_shift(),
                 &strut_block_sizes,
             );
@@ -2672,7 +2684,7 @@ impl InlineContainerState {
         let mut descent = font_metrics.descent;
         if style.get_font().line_height == LineHeight::Normal {
             let half_leading_from_line_gap =
-                (font_metrics.line_gap - descent - ascent).scale_by(0.5);
+                (font_metrics.line_height - descent - ascent).scale_by(0.5);
             ascent += half_leading_from_line_gap;
             descent += half_leading_from_line_gap;
         }
@@ -2731,9 +2743,71 @@ impl InlineContainerState {
         )
     }
 
+    fn resolve_alignment_baseline_for_child(
+        &self,
+        child_alignment_baseline: AlignmentBaseline,
+        child_block_size: &LineBlockSizes,
+    ) -> Au {
+        match child_alignment_baseline {
+            AlignmentBaseline::Baseline => {
+                // The `baseline` keyword uses the dominant baseline choice of the parent.
+                let baseline = match self.style.get_dominant_baseline() {
+                    DominantBaseline::Auto
+                        if self.style.font_metrics_type() == FontMetricsType::Horizontal =>
+                    {
+                        AlignmentBaseline::Alphabetic
+                    },
+                    DominantBaseline::Auto => AlignmentBaseline::Central,
+                    DominantBaseline::Alphabetic => AlignmentBaseline::Alphabetic,
+                    DominantBaseline::TextTop => AlignmentBaseline::TextTop,
+                    DominantBaseline::Middle => AlignmentBaseline::Middle,
+                    DominantBaseline::TextBottom => AlignmentBaseline::TextBottom,
+                    DominantBaseline::Central => AlignmentBaseline::Central,
+                    DominantBaseline::Ideographic => AlignmentBaseline::Ideographic,
+                    DominantBaseline::Mathematical => AlignmentBaseline::Mathematical,
+                    DominantBaseline::Hanging => AlignmentBaseline::Hanging,
+                };
+                self.resolve_alignment_baseline_for_child(baseline, child_block_size)
+            },
+            AlignmentBaseline::Alphabetic => {
+                // FIXME(#50198): The alphabetic baseline is typically at zero, but not always.
+                // Blink and WebKit seem to make the same assumption, though.
+                Au::zero()
+            },
+            AlignmentBaseline::TextTop => {
+                child_block_size.size_for_baseline_positioning.ascent - self.font_metrics.ascent
+            },
+            AlignmentBaseline::Middle => {
+                // "Align the vertical midpoint of the box with the baseline of the parent
+                // box plus half the x-height of the parent."
+                (child_block_size.size_for_baseline_positioning.ascent -
+                    child_block_size.size_for_baseline_positioning.descent -
+                    self.font_metrics.x_height)
+                    .scale_by(0.5)
+            },
+            AlignmentBaseline::TextBottom => {
+                self.font_metrics.descent - child_block_size.size_for_baseline_positioning.descent
+            },
+            AlignmentBaseline::Central => {
+                // FIXME: This is just a heuristic for horizontal orientation, halfway between
+                // text-top and text-bottom. It should be between ideographic-over and
+                // ideographic-under, assigned to bsln value 1 in TrueType AAT.
+                (child_block_size.size_for_baseline_positioning.ascent - self.font_metrics.ascent +
+                    self.font_metrics.descent -
+                    child_block_size.size_for_baseline_positioning.descent)
+                    .scale_by(0.5)
+            },
+            AlignmentBaseline::Ideographic |
+            AlignmentBaseline::Mathematical |
+            AlignmentBaseline::Hanging => {
+                todo!("Disabled behind layout.css.baseline-metric.modern.enabled")
+            },
+        }
+    }
+
     fn get_cumulative_baseline_offset_for_child(
         &self,
-        child_alignment_baseline: &AlignmentBaseline,
+        child_alignment_baseline: AlignmentBaseline,
         child_baseline_shift: &BaselineShift,
         child_block_size: &LineBlockSizes,
     ) -> Au {
@@ -2743,24 +2817,7 @@ impl InlineContainerState {
             &self.font_metrics,
         );
         self.baseline_offset +
-            match child_alignment_baseline {
-                AlignmentBaseline::Baseline => Au::zero(),
-                AlignmentBaseline::TextTop => {
-                    child_block_size.size_for_baseline_positioning.ascent - self.font_metrics.ascent
-                },
-                AlignmentBaseline::Middle => {
-                    // "Align the vertical midpoint of the box with the baseline of the parent
-                    // box plus half the x-height of the parent."
-                    (child_block_size.size_for_baseline_positioning.ascent -
-                        child_block_size.size_for_baseline_positioning.descent -
-                        self.font_metrics.x_height)
-                        .scale_by(0.5)
-                },
-                AlignmentBaseline::TextBottom => {
-                    self.font_metrics.descent -
-                        child_block_size.size_for_baseline_positioning.descent
-                },
-            } +
+            self.resolve_alignment_baseline_for_child(child_alignment_baseline, child_block_size) +
             match child_baseline_shift {
                 // `top` and `bottom are not actually relative to the baseline, but this value is unused
                 // in those cases.
@@ -2794,7 +2851,11 @@ impl IndependentFormattingContext {
         // We need to know the inline size of the atomic before deciding whether to do the line break.
         let mut child_positioning_context = PositioningContext::default();
         let IndependentFloatOrAtomicLayoutResult {
-            mut fragment,
+            fragment:
+                WithLogicalRect {
+                    mut fragment,
+                    logical_rect,
+                },
             baselines,
             pbm_sums,
         } = self.layout_float_or_atomic_inline(
@@ -2811,28 +2872,19 @@ impl IndependentFormattingContext {
 
         // Offset the content rectangle by the physical offset of the padding, border, and margin.
         let container_writing_mode = layout.containing_block().style.writing_mode;
-        let pbm_physical_offset = pbm_sums
-            .start_offset()
-            .to_physical_size(container_writing_mode);
-        fragment.base.translate_rect(pbm_physical_offset);
 
         // Apply baselines.
         fragment = fragment.with_baselines(baselines);
 
         // Lay out absolutely positioned children if this new atomic establishes a containing block
         // for absolutes.
-        let positioning_context = if self.is_replaced() {
-            None
-        } else {
-            if fragment
-                .style()
-                .establishes_containing_block_for_absolute_descendants(fragment.base.flags)
-            {
-                child_positioning_context
-                    .layout_collected_children(layout.layout_context, &mut fragment);
-            }
-            Some(child_positioning_context)
-        };
+        if fragment
+            .style()
+            .establishes_containing_block_for_absolute_descendants(fragment.base.flags)
+        {
+            child_positioning_context
+                .layout_collected_children(layout.layout_context, &mut fragment);
+        }
 
         if layout.text_wrap_mode == TextWrapMode::Wrap &&
             !layout
@@ -2842,8 +2894,7 @@ impl IndependentFormattingContext {
             layout.process_soft_wrap_opportunity();
         }
 
-        let size = pbm_sums.sum() +
-            LogicalVec2::from_physical_size(&fragment.base.rect().size, container_writing_mode);
+        let size = pbm_sums.sum() + logical_rect.size;
         let baseline_offset = self
             .pick_baseline(&fragment.baselines(container_writing_mode))
             .map(|baseline| pbm_sums.block_start + baseline)
@@ -2868,7 +2919,7 @@ impl IndependentFormattingContext {
             AtomicLineItem {
                 fragment,
                 size,
-                positioning_context,
+                positioning_context: child_positioning_context,
                 baseline_offset_in_parent,
                 baseline_offset_in_item: baseline_offset,
                 bidi_level,
@@ -2925,7 +2976,7 @@ impl IndependentFormattingContext {
         let baseline_offset = ifc
             .current_inline_container_state()
             .get_cumulative_baseline_offset_for_child(
-                style.get_alignment_baseline(),
+                *style.get_alignment_baseline(),
                 style.get_baseline_shift(),
                 &contribution,
             );
@@ -2938,20 +2989,22 @@ impl IndependentFormattingContext {
 impl FloatBox {
     fn layout_into_line_items(&self, layout: &mut InlineFormattingContextLayout) {
         let old_len = layout.positioning_context.len();
-        let fragment = Arc::new(self.layout(
-            layout.layout_context,
-            layout.positioning_context,
-            layout.placement_state.containing_block,
-        ));
+        let fragment_with_rect = self
+            .layout(
+                layout.layout_context,
+                layout.positioning_context,
+                layout.placement_state.containing_block,
+            )
+            .map_fragment(Arc::new);
         let new_len = layout.positioning_context.len();
 
         self.contents
             .base
-            .set_fragment(Fragment::Box(fragment.clone()));
+            .set_fragment(Fragment::Box(fragment_with_rect.fragment.clone()));
         layout.push_line_item_to_unbreakable_segment(LineItem::Float(
             layout.current_inline_box_identifier(),
             FloatLineItem {
-                fragment,
+                fragment: fragment_with_rect,
                 needs_placement: true,
                 range: old_len..new_len,
             },
@@ -2959,8 +3012,8 @@ impl FloatBox {
     }
 }
 
-fn place_pending_floats(ifc: &mut InlineFormattingContextLayout, line_items: &[LineItem]) {
-    for item in line_items.iter() {
+fn place_pending_floats(ifc: &mut InlineFormattingContextLayout, line_items: &mut [LineItem]) {
+    for item in line_items.iter_mut() {
         if let LineItem::Float(_, float_line_item) = item &&
             float_line_item.needs_placement
         {
@@ -2977,7 +3030,7 @@ pub(super) fn line_height(
     let font = parent_style.get_font();
     let font_size = font.font_size.computed_size();
     let mut line_height = match font.line_height {
-        LineHeight::Normal => font_metrics.line_gap,
+        LineHeight::Normal => font_metrics.line_height,
         LineHeight::Number(number) => (font_size * number.0).into(),
         LineHeight::Length(length) => length.0.into(),
     };
@@ -2986,7 +3039,7 @@ pub(super) fn line_height(
     // the size of `normal`.
     // <https://html.spec.whatwg.org/multipage/#the-input-element-as-a-text-entry-widget>
     if flags.contains(InlineContainerStateFlags::IS_SINGLE_LINE_TEXT_INPUT) {
-        line_height.max_assign(font_metrics.line_gap);
+        line_height.max_assign(font_metrics.line_height);
     }
 
     line_height

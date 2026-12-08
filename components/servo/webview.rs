@@ -7,8 +7,8 @@ use std::hash::Hash;
 use std::rc::{Rc, Weak};
 
 use accesskit::{
-    Affine as AccesskitAffine, Node as AccesskitNode, NodeId, Rect as AccesskitRect, Role, Tree,
-    TreeId, TreeUpdate, Uuid as AccesskitUuid,
+    Affine as AccesskitAffine, Node as AccesskitNode, NodeId, Rect as AccesskitRect, Role, TreeId,
+    TreeInfo, TreeUpdate, Uuid as AccesskitUuid,
 };
 use dpi::PhysicalSize;
 use embedder_traits::{
@@ -43,7 +43,9 @@ use crate::gamepad_delegate::{DefaultGamepadDelegate, GamepadDelegate};
 use crate::geolocation_delegate::{DefaultGeolocationDelegate, GeolocationDelegate};
 use crate::responders::AutomaticResponder;
 use crate::servo::PendingHandledInputEvent;
-use crate::webview_delegate::{CreateNewWebViewRequest, DefaultWebViewDelegate, WebViewDelegate};
+use crate::webview_delegate::{
+    CreateNewWebViewRequest, DefaultWebViewDelegate, TooltipControl, WebViewDelegate,
+};
 use crate::{
     ColorPicker, ContextMenu, EmbedderControl, InputMethodControl, SelectElement, Servo,
     UserContentManager, WebRenderDebugOption,
@@ -142,6 +144,9 @@ pub(crate) struct WebViewInner {
 
     /// The current index in the back / forward list.
     back_forward_list_index: usize,
+
+    /// The current opened context menu.
+    open_context_menu: Cell<Option<EmbedderControlId>>,
 }
 
 impl Drop for WebViewInner {
@@ -175,7 +180,7 @@ impl WebView {
                 .unwrap_or_else(|| Rc::new(DefaultGamepadDelegate)),
             geolocation_delegate: builder
                 .geolocation_delegate
-                .unwrap_or_else(|| Rc::new(DefaultGeolocationDelegate)),
+                .unwrap_or_else(|| Rc::new(DefaultGeolocationDelegate::default())),
             accesskit_tree_id: None,
             grafted_accesskit_tree_id: None,
             grafted_accesskit_tree_epoch: None,
@@ -191,6 +196,7 @@ impl WebView {
             back_forward_list: Default::default(),
             back_forward_list_index: 0,
             user_content_manager: builder.user_content_manager.clone(),
+            open_context_menu: Default::default(),
         })));
 
         let viewport_details = webview.viewport_details();
@@ -258,11 +264,13 @@ impl WebView {
 
     pub(crate) fn request_create_new(
         &self,
+        in_new_window: bool,
         response_sender: GenericSender<Option<NewWebViewDetails>>,
     ) {
         let request = CreateNewWebViewRequest {
             servo: self.servo(),
             responder: AutomaticResponder::new(response_sender, None),
+            in_new_window,
         };
         self.delegate().request_create_new(self.clone(), request);
     }
@@ -857,6 +865,13 @@ impl WebView {
                 })
             },
             EmbedderControlRequest::ContextMenu(mut context_menu_request) => {
+                // Close the old open context menu before opening another one anywhere.
+                if let Some(old_id) = self.inner().open_context_menu.replace(Some(control_id)) &&
+                    old_id.pipeline_id != control_id.pipeline_id
+                {
+                    self.delegate().hide_embedder_control(self.clone(), old_id);
+                }
+
                 for item in context_menu_request.items.iter_mut() {
                     match item {
                         ContextMenuItem::Item {
@@ -883,6 +898,12 @@ impl WebView {
             },
             EmbedderControlRequest::FilePicker { .. } => {
                 unreachable!("This message should be routed through the FileManagerThread")
+            },
+            EmbedderControlRequest::Tooltip(tooltip_request) => {
+                EmbedderControl::Tooltip(TooltipControl {
+                    id: control_id,
+                    text: tooltip_request.text,
+                })
             },
         };
 
@@ -1015,7 +1036,7 @@ impl WebView {
             self.clone(),
             TreeUpdate {
                 nodes: vec![(root_node_id, root_node), (graft_node_id, graft_node)],
-                tree: Some(Tree {
+                tree: Some(TreeInfo {
                     root: root_node_id,
                     toolkit_name: None,
                     toolkit_version: None,
@@ -1039,7 +1060,7 @@ impl WebView {
             self.clone(),
             TreeUpdate {
                 nodes: vec![],
-                tree: Some(Tree {
+                tree: Some(TreeInfo {
                     root: root_node_id,
                     toolkit_name: None,
                     toolkit_version: None,

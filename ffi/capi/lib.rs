@@ -2,8 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+mod input;
+mod javascript;
 mod options;
 mod preferences;
+mod refresh_driver;
 mod rendering_context;
 mod servo;
 mod webview;

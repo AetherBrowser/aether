@@ -34,6 +34,7 @@ use script_bindings::cell::{DomRefCell, Ref, RefMut};
 use script_bindings::codegen::GenericBindings::DocumentTypeBinding::DocumentTypeMethods;
 use script_bindings::codegen::GenericBindings::ElementBinding::ElementMethods;
 use script_bindings::codegen::GenericBindings::EventBinding::EventMethods;
+use script_bindings::codegen::GenericBindings::HTMLButtonElementBinding::HTMLButtonElementMethods;
 use script_bindings::codegen::GenericBindings::ProcessingInstructionBinding::ProcessingInstructionMethods;
 use script_bindings::codegen::InheritTypes::{DocumentFragmentTypeId, TextTypeId};
 use script_bindings::domstring::TracedDOMString;
@@ -1692,13 +1693,12 @@ impl Node {
     ) -> Fallible<Option<DomRoot<Element>>> {
         // > The querySelector(selectors) method steps are to return the first result of running scope-match
         // > a selectors string selectors against this, if the result is not an empty list; otherwise null.
-        let document_url = self.owner_document().url().get_arc();
+        let document = self.owner_document();
+        let document_url = document.url().get_arc();
 
         // If there are any duplicate ids, their targets may need to be updated in the id map before
         // layout runs, so that the map can gather their elements in DOM order.
-        self.owner_document()
-            .id_map()
-            .resolve_all(no_gc, self.owner_doc().upcast());
+        document.id_map().resolve_all(no_gc, document.upcast());
 
         // SAFETY: traced_node is unrooted, but we have a reference to "self" so it won't be freed.
         let traced_node = Dom::from_ref(self);
@@ -1722,13 +1722,12 @@ impl Node {
     ) -> Fallible<DomRoot<NodeList>> {
         // > The querySelectorAll(selectors) method steps are to return the static result of running scope-match
         // > a selectors string selectors against this.
-        let document_url = self.owner_document().url().get_arc();
+        let document = self.owner_document();
+        let document_url = document.url().get_arc();
 
         // If there are any duplicate ids, their targets may need to be updated in the id map before
         // layout runs, so that the map can gather their elements in DOM order.
-        self.owner_document()
-            .id_map()
-            .resolve_all(cx.no_gc(), self.owner_doc().upcast());
+        document.id_map().resolve_all(cx.no_gc(), document.upcast());
 
         let unrooted_node = UnrootedDom::from_ref(self, cx.no_gc());
         let matching_elements = with_layout_state(|| {
@@ -1743,7 +1742,7 @@ impl Node {
 
         // NodeList::new_simple_list immediately collects the iterator, so we're not leaking LayoutDom
         // elements here.
-        Ok(NodeList::new_simple_list(cx, &self.owner_window(), iter))
+        Ok(NodeList::new_simple_list(cx, document.window(), iter))
     }
 
     pub(crate) fn ancestors(&self) -> impl Iterator<Item = DomRoot<Node>> + use<> {
@@ -1931,7 +1930,7 @@ impl Node {
     #[cfg(feature = "devtools")]
     pub(crate) fn summarize(&self, cx: &mut JSContext) -> devtools_traits::NodeInfo {
         use crate::conversions::Convert;
-        use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
+        use crate::dom::bindings::codegen::Bindings::CSSStylePropertiesBinding::CSSStylePropertiesMethods;
         let USVString(base_uri) = self.BaseURI();
         let node_type = self.NodeType();
         let pipeline = self.owner_window().pipeline_id();
@@ -1962,7 +1961,7 @@ impl Node {
         let element = self.downcast::<Element>();
         let display = element
             .map(|elem| window.GetComputedStyle(cx, elem, None))
-            .map(|style| style.Display().into());
+            .map(|style| style.Display(cx.no_gc()).into());
 
         // It is not entirely clear when this should be set to false.
         // Firefox considers nodes with "display: contents" to be displayed.
@@ -2458,7 +2457,7 @@ impl Node {
         }
 
         // Step 3. Let target be the result of running node's get the commandfor-associated element.
-        let target = button.command_for_element(cx);
+        let target = button.GetCommandForElement(cx);
 
         // Step 4. If target is null, then return node's popover target element.
         let Some(target) = target else {
@@ -2466,7 +2465,7 @@ impl Node {
         };
 
         // Step 5. If node has a form owner:
-        if button.form_owner().is_some() {
+        if button.form_owner_unrooted(cx.no_gc()).is_some() {
             // Step 5.1. If element is a submit button, then return null.
             if button.is_submit_button() {
                 return None;
@@ -3913,6 +3912,29 @@ impl Node {
             Ordering::Less
         }
     }
+
+    /// <https://dom.spec.whatwg.org/#dom-node-getrootnode>
+    ///
+    /// > The getRootNode(options) method steps are to return
+    /// > this’s shadow-including root if options["composed"] is true;
+    /// > otherwise this’s root.
+    ///
+    /// Since options["composed"] is by default false, this assumes that
+    /// no GetRootNodeOptions are passed from JS. Therefore, only use this
+    /// method internally when you know it does not need to be composed.
+    pub(crate) fn root_node_unrooted<'a>(&self, no_gc: &'a NoGC) -> UnrootedDom<'a, Node> {
+        if let Some(shadow_root) = self.containing_shadow_root_unrooted(no_gc) {
+            return UnrootedDom::upcast::<Node>(shadow_root);
+        }
+
+        if self.is_connected() {
+            UnrootedDom::upcast::<Node>(self.owner_document_unrooted(no_gc))
+        } else {
+            self.inclusive_ancestors_unrooted(no_gc, ShadowIncluding::Yes)
+                .last()
+                .unwrap()
+        }
+    }
 }
 
 impl NodeMethods<crate::DomTypeHolder> for Node {
@@ -4517,9 +4539,8 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
         // DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC, and either
         // DOCUMENT_POSITION_PRECEDING or DOCUMENT_POSITION_FOLLOWING, with the constraint
         // that this is to be consistent, together.
-        let options = GetRootNodeOptions { composed: false };
-        let node1_root = node1.map(|node| node.GetRootNode(&options));
-        let node2_root = node2.map(|node| node.GetRootNode(&options));
+        let node1_root = node1.map(|node| node.root_node_unrooted(no_gc));
+        let node2_root = node2.map(|node| node.root_node_unrooted(no_gc));
         if node1_root.is_none() || node2_root.is_none() || node1_root != node2_root {
             // Auto-deref and compare the addresses of GC-owned `&Node`s,
             // more stable than addresses of SmallVec-owned `&Root<Dom<Node>>`
@@ -4652,6 +4673,11 @@ pub(crate) trait NodeTraits {
     fn owner_global(&self) -> DomRoot<GlobalScope>;
     /// If this [`Node`] is contained in a [`ShadowRoot`] return it, otherwise `None`.
     fn containing_shadow_root(&self) -> Option<DomRoot<ShadowRoot>>;
+    /// If this [`Node`] is contained in a [`ShadowRoot`] return it, otherwise `None`.
+    fn containing_shadow_root_unrooted<'no_gc>(
+        &self,
+        no_gc: &'no_gc NoGC,
+    ) -> Option<UnrootedDom<'no_gc, ShadowRoot>>;
     /// Get the stylesheet owner for this node: either the [`Document`] or the [`ShadowRoot`]
     /// of the node.
     fn stylesheet_list_owner(&self) -> StyleSheetListOwner;
@@ -4683,6 +4709,13 @@ impl<T: DerivedFrom<Node> + DomObject> NodeTraits for T {
 
     fn containing_shadow_root(&self) -> Option<DomRoot<ShadowRoot>> {
         Node::containing_shadow_root(self.upcast())
+    }
+
+    fn containing_shadow_root_unrooted<'no_gc>(
+        &self,
+        no_gc: &'no_gc NoGC,
+    ) -> Option<UnrootedDom<'no_gc, ShadowRoot>> {
+        Node::containing_shadow_root_unrooted(self.upcast(), no_gc)
     }
 
     fn stylesheet_list_owner(&self) -> StyleSheetListOwner {
