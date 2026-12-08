@@ -154,8 +154,10 @@ pub struct Gui {
     /// Action chosen in the application menu, performed by the window after the update.
     app_menu_action: Option<BrowserAction>,
 
-    /// Whether the docked developer tools panel is open beside the page.
-    devtools_open: bool,
+    /// Pages whose docked developer tools panel is open.
+    ///
+    /// Opening the panel on one page leaves the others unchanged.
+    devtools_open: HashSet<WebViewId>,
 
     /// Screen rect of the docked developer tools panel, in device-independent pixels.
     ///
@@ -382,7 +384,7 @@ impl Gui {
             toolbar_icons: Default::default(),
             app_menu: Default::default(),
             app_menu_action: None,
-            devtools_open: false,
+            devtools_open: Default::default(),
             devtools_rect: egui::Rect::NOTHING,
             sent_webview_accesskit_trees: Default::default(),
             pending_accesskit_updates: vec![],
@@ -406,8 +408,11 @@ impl Gui {
         self.location_focus_requested = true;
     }
 
-    pub(crate) fn toggle_developer_tools(&mut self) {
-        self.devtools_open = !self.devtools_open;
+    /// Opens or closes the docked developer tools for this page only.
+    pub(crate) fn toggle_developer_tools(&mut self, webview_id: WebViewId) {
+        if !self.devtools_open.remove(&webview_id) {
+            self.devtools_open.insert(webview_id);
+        }
     }
 
     /// Opens or closes the application menu from the keyboard on the next update.
@@ -971,11 +976,19 @@ impl Gui {
                 *toolbar_height = Length::default();
             }
 
+            // The dock follows the active page. A closed page drops its open state.
+            self.devtools_open
+                .retain(|id| window.webview_by_id(*id).is_some());
+            let devtools_open = window
+                .active_webview()
+                .is_some_and(|webview| self.devtools_open.contains(&webview.id()));
             // Split the page area in half: the WebView keeps the left, developer tools the right.
-            if self.devtools_open {
+            if devtools_open {
                 let dock = Self::show_devtools_dock(ctx, toolbar_icons);
                 if dock.close_clicked {
-                    self.devtools_open = false;
+                    if let Some(webview) = window.active_webview() {
+                        self.devtools_open.remove(&webview.id());
+                    }
                     self.devtools_rect = egui::Rect::NOTHING;
                 } else {
                     self.devtools_rect = dock.panel_rect;
