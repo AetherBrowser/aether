@@ -80,7 +80,6 @@ subtlecrypto = ["servo/subtlecrypto"]
 tracing = ["dep:tracing", "dep:tracing-subscriber", "servo/tracing"]
 tracing-hitrace = ["tracing", "dep:hitrace"]
 tracing-perfetto = ["tracing", "dep:tracing-perfetto"]
-vello = ["servo/vello"]
 webgl_backtrace = ["servo/webgl_backtrace"]
 webgl = ["servo/webgl"]
 webgpu = ["servo/webgpu"]
@@ -95,12 +94,14 @@ crossbeam-channel = { workspace = true }
 dpi = { workspace = true }
 euclid = { workspace = true }
 flate2 = { workspace = true }
+headers = { workspace = true }
 hitrace = { workspace = true, optional = true }
 image = { workspace = true }
 keyboard-types = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
 mime_guess = { workspace = true }
+pixels = { workspace = true }
 raw-window-handle = { workspace = true }
 rustls = { workspace = true, features = ["aws-lc-rs"] }
 servo = { workspace = true, features = ["background_hang_monitor", "bluetooth", "geolocation", "testbinding"], default-features = false }
@@ -159,7 +160,6 @@ egui_glow = { workspace = true, features = ["winit"] }
 encoding_rs = { workspace = true }
 gilrs = { workspace = true }
 glow = { workspace = true }
-headers = { workspace = true }
 itertools = { workspace = true }
 mime = { workspace = true }
 resvg = { workspace = true }

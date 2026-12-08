@@ -549,7 +549,9 @@ impl HeadedWindow {
                     open_in_new_tab(url);
                 }
             },
-            BrowserAction::ToggleDeveloperTools => self.gui.borrow_mut().toggle_developer_tools(),
+            BrowserAction::ToggleDeveloperTools => {
+                self.gui.borrow_mut().toggle_developer_tools(webview.id())
+            },
             BrowserAction::ToggleAppMenu if shows_toolbar => {
                 self.gui.borrow_mut().toggle_app_menu()
             },

@@ -779,7 +779,7 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         #[cfg(target_env = "ohos")]
         log_to_file: cmd_args.log_to_file,
         memory_output: cmd_args.memory_output,
-        config_directory: config_directory.clone(),
+        config_directory,
     };
 
     let Ok(debug_options) = parse_diagnostics_logging(cmd_args.debug) else {
