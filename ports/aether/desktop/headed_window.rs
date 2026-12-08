@@ -172,6 +172,12 @@ pub struct HeadedWindow {
     tooltip_timer: TooltipTimer,
 }
 
+impl Drop for HeadedWindow {
+    fn drop(&mut self) {
+        self.gui.borrow_mut().paint(&self.winit_window);
+    }
+}
+
 impl HeadedWindow {
     #[servo::servo_tracing::instrument(level = "debug", name = "HeadedWindow::new", skip_all)]
     pub(crate) fn new(
