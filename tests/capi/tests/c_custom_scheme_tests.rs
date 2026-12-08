@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-pub(crate) mod resource;
-pub(crate) mod servo;
-pub(crate) mod urlinfo;
+#[test]
+fn c_custom_scheme_tests() {
+    servo_capi_tests::c_api_test(servo_capi_tests::run_c_custom_scheme_tests);
+}

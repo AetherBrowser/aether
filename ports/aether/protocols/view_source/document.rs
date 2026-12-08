@@ -7,7 +7,7 @@
 use super::markup::{self, Token, TokenKind};
 
 /// Inlined rather than linked, so the listing pulls in no subresources.
-const STYLE: &str = include_str!("../../../../../resources/view-source.css");
+const STYLE: &str = include_str!("../../../../resources/view-source.css");
 
 /// Servo has no CSS counters, so line numbers are written into the markup. They live
 /// in their own element so that the stylesheet can set them apart from the source.

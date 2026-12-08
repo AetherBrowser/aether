@@ -32,10 +32,10 @@ use servo::protocol_handler::{
     ResourceFetchTiming, Response, ResponseBody,
 };
 
-use crate::desktop::protocols::processes::ProcessSampler;
-use crate::desktop::protocols::resource::ResourceProtocolHandler;
 use crate::history::HistoryPage;
 use crate::prefs::EXPERIMENTAL_PREFS;
+use crate::protocols::processes::ProcessSampler;
+use crate::protocols::resource::ResourceProtocolHandler;
 
 pub struct ServoProtocolHandler {
     process_sampler: Mutex<ProcessSampler>,
