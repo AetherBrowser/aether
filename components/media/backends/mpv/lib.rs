@@ -47,6 +47,13 @@ const BASE_OPTIONS: &[(&str, &str)] = &[
     ("ytdl", "no"),
     ("load-auto-profiles", "no"),
     ("audio-display", "no"),
+    ("load-stats-overlay", "no"),
+    ("load-console", "no"),
+    ("load-select", "no"),
+    ("load-positioning", "no"),
+    ("load-context-menu", "no"),
+    ("load-commands", "no"),
+    ("clipboard-backends", ""),
 ];
 
 /// Options of the libmpv instance of each player, on top of `BASE_OPTIONS`.
@@ -74,6 +81,7 @@ const PLAYER_OPTIONS: &[(&str, &str)] = &[
     ("sws-allow-zimg", "no"),
     ("sws-fast", "yes"),
     ("sws-scaler", "bilinear"),
+    ("vd-lavc-threads", "4"),
     ("keep-open", "yes"),
     ("cache", "yes"),
     ("demuxer-max-bytes", "32MiB"),
