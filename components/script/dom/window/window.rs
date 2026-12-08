@@ -3230,6 +3230,33 @@ impl Window {
         )
     }
 
+    /// Viewport rectangle of the caret at a DOM UTF-16 `offset` in a text `node`.
+    pub(crate) fn text_offset_rect(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        offset: u32,
+    ) -> Option<Rect<Au, CSSPixel>> {
+        self.layout_reflow(cx, QueryMsg::TextIndexOrSegmentQuery);
+        self.layout
+            .borrow()
+            .query_text_offset_rect(node.to_trusted_node_address(), offset)
+    }
+
+    /// Border rectangles of the text fragments of `node` overlapping DOM offsets `[start, end)`.
+    pub(crate) fn text_range_rects(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        start: u32,
+        end: u32,
+    ) -> CSSPixelRectVec {
+        self.layout_reflow(cx, QueryMsg::TextIndexOrSegmentQuery);
+        self.layout
+            .borrow()
+            .query_text_range_rects(node.to_trusted_node_address(), start, end)
+    }
+
     pub(crate) fn box_area_query(
         &self,
         cx: &mut JSContext,

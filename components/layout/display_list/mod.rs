@@ -95,6 +95,10 @@ const INSERTION_POINT_LOGICAL_WIDTH: Au = Au(AU_PER_PX);
 static UNFOCUSED_SELECTION_COLOR: LazyLock<AbsoluteColor> =
     LazyLock::new(|| AbsoluteColor::srgb_legacy(200, 200, 200, 1.0));
 
+/// Find-in-page mark. Opaque, because the glyphs are painted after this rectangle.
+static FIND_HIGHLIGHT_COLOR: LazyLock<AbsoluteColor> =
+    LazyLock::new(|| AbsoluteColor::srgb_legacy(255, 238, 128, 1.0));
+
 /// The color to use for `outline: auto`.
 ///
 /// TODO: We should expose `AccentColor` somehow from stylo and use that instead.
@@ -1220,6 +1224,7 @@ impl Fragment {
             })
             .unwrap_or_default();
 
+        Self::build_display_list_for_find_highlights(fragment, builder, state, line_box_rect);
         Self::build_display_list_for_text_selection(fragment, builder, state, line_box_rect);
 
         let Some(shaped_text_slice) = shaped_text_slice else {
@@ -1506,6 +1511,98 @@ impl Fragment {
                 do_aa: true,
             }),
         );
+    }
+
+    /// Yellow rectangles behind the glyphs of every find-in-page match in this fragment.
+    fn build_display_list_for_find_highlights(
+        fragment: &TextFragment,
+        builder: &mut DisplayListBuilder<'_>,
+        state: &TraversalState,
+        line_box_rect: &PhysicalRect<Au>,
+    ) {
+        let highlights = fragment.run_data.find_highlights.borrow().clone();
+        let color = *FIND_HIGHLIGHT_COLOR;
+        for highlight in highlights {
+            let range = fragment
+                .run_data
+                .map_dom_range_to_transformed_range(highlight);
+            Self::push_character_range_background(
+                fragment,
+                builder,
+                state,
+                line_box_rect,
+                range.start,
+                range.end,
+                color,
+            );
+        }
+    }
+
+    /// Paint one character range under the glyphs. `start` and `end` are post-transform offsets
+    /// in this fragment's text run, the same space as `character_range_in_dom_node`.
+    fn push_character_range_background(
+        fragment: &TextFragment,
+        builder: &mut DisplayListBuilder<'_>,
+        state: &TraversalState,
+        line_box_rect: &PhysicalRect<Au>,
+        range_start: servo_base::text::Utf32CodeUnits,
+        range_end: servo_base::text::Utf32CodeUnits,
+        color: AbsoluteColor,
+    ) {
+        if range_start >= range_end {
+            return;
+        }
+        if fragment.character_range_in_dom_node.start > range_end ||
+            fragment.character_range_in_dom_node.end < range_start
+        {
+            return;
+        }
+
+        let mut current_character_index = fragment.character_range_in_dom_node.start;
+        let mut current_advance = Au::zero();
+        let mut start_advance = None;
+        let mut end_advance = None;
+        let Some(shaped_text_slice) = &fragment.shaped_text_slice else {
+            return;
+        };
+        for glyph in shaped_text_slice.glyphs() {
+            let glyph_start = current_character_index;
+            let glyph_end = glyph_start + glyph.character_count();
+            let overlaps = glyph_end > range_start && glyph_start < range_end;
+            // A ligature covers several characters with one advance. Include the
+            // whole glyph when the match starts or ends inside it.
+            if overlaps {
+                start_advance = start_advance.or(Some(current_advance));
+            }
+
+            current_character_index = glyph_end;
+            current_advance += glyph.advance();
+            if glyph.char_is_word_separator() {
+                current_advance += fragment.justification_adjustment;
+            }
+
+            if overlaps {
+                end_advance = Some(current_advance);
+            }
+        }
+
+        let start_x = start_advance.unwrap_or(current_advance);
+        let end_x = end_advance.unwrap_or(current_advance);
+        if end_x <= start_x {
+            return;
+        }
+
+        let fragment_rect = fragment.base.rect();
+        let fragment_origin =
+            (state.origin + fragment_rect.origin.to_vector()) + Vector2D::new(start_x, Au::zero());
+        let highlight_rect = Rect::new(
+            Point2D::new(fragment_origin.x, line_box_rect.min_y()),
+            Size2D::new(end_x - start_x, line_box_rect.height()),
+        )
+        .to_webrender();
+        let parent_style = fragment.style();
+        let common = builder.common_properties(state, highlight_rect, &parent_style);
+        builder.wr().push_rect(&common, highlight_rect, rgba(color));
     }
 
     // TODO: This caret/text selection implementation currently does not account for vertical text

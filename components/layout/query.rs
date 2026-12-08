@@ -21,7 +21,8 @@ use layout_api::{
 use paint_api::display_list::ScrollTree;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
-use servo_base::text::Utf32CodeUnits;
+use servo_base::id::ScrollTreeNodeId;
+use servo_base::text::{RangeAny, Utf32CodeUnits};
 use servo_geometry::{FastLayoutTransform, au_rect_to_f32_rect, f32_rect_to_au_rect};
 use servo_url::ServoUrl;
 use style::Zero;
@@ -110,11 +111,12 @@ pub(crate) fn process_box_area_request(
                         .retrieve_box_fragment()
                         .is_none_or(|fragment| !fragment.with_style().is_inline_box())
             })
-            .filter_map(|node| node.cumulative_box_area_rect(area, layout_thread.into()))
-            .peekable();
+            .filter_map(|node| node.cumulative_box_area_rect(area, layout_thread.into()));
 
-        rects.peek()?;
-        let rect_union = rects.fold(Rect::zero(), |unioned_rect, rect| rect.union(&unioned_rect));
+        // `Rect::zero()` is not the identity of `union`: folding from it pulls every box
+        // back to the origin, so a target past the first screen only scrolls partway.
+        let first = rects.next()?;
+        let rect_union = rects.fold(first, |unioned_rect, rect| rect.union(&unioned_rect));
 
         if !inclusion.contains(BoxAreaInclusion::Transforms) {
             return Some(rect_union);
@@ -818,28 +820,30 @@ fn containing_block_fragment(
     fragment: &BoxFragment,
 ) -> Option<Arc<BoxFragment>> {
     let containing_block_node = containing_block_for_node(node)?;
-    containing_block_node.with_layout_box_base(|layout_box_base| {
-        let fragments = layout_box_base.fragments();
+    containing_block_node
+        .with_layout_box_base(|layout_box_base| {
+            let fragments = layout_box_base.fragments();
 
-        // When there is more than a single fragment the containing block has been fragmented,
-        // so we need to search for the fragment that contains the one we are looking for.
-        if fragments.len() > 1 {
-            for potential_fragment in fragments.iter() {
-                if let Some(potential_box_fragment) = potential_fragment.retrieve_box_fragment() &&
-                    potential_box_fragment
-                        .children
-                        .iter()
-                        .any(|child_fragment| child_fragment.is_box_fragment(fragment))
-                {
-                    return Some(potential_box_fragment.clone());
+            // When there is more than a single fragment the containing block has been fragmented,
+            // so we need to search for the fragment that contains the one we are looking for.
+            if fragments.len() > 1 {
+                for potential_fragment in fragments.iter() {
+                    if let Some(potential_box_fragment) = potential_fragment.retrieve_box_fragment()
+                        && potential_box_fragment
+                            .children
+                            .iter()
+                            .any(|child_fragment| child_fragment.is_box_fragment(fragment))
+                    {
+                        return Some(potential_box_fragment.clone());
+                    }
                 }
             }
-        }
 
-        // Fall back to the first fragment which is necessary for the case of inline
-        // formatting contexts which establish containing blocks for their nested contents.
-        Some(fragments.first()?.retrieve_box_fragment()?.clone())
-    }).flatten()
+            // Fall back to the first fragment which is necessary for the case of inline
+            // formatting contexts which establish containing blocks for their nested contents.
+            Some(fragments.first()?.retrieve_box_fragment()?.clone())
+        })
+        .flatten()
 }
 
 /// An implementation of `scrollParent` that can also be used to for `scrollIntoView`:
@@ -1401,6 +1405,156 @@ fn rendered_text_collection_steps(
         },
     };
     items
+}
+
+/// Viewport rectangle of the caret at a DOM offset in `node`.
+///
+/// A marker element inserted after a match on a long unbreakable line wraps onto the
+/// next line, so scrolling to that marker leaves the match hidden past the right edge.
+/// The caret is the glyph position inside the text run that actually paints the match.
+pub fn process_text_offset_rect(
+    fragment_tree: &FragmentTree,
+    _stacking_context_tree: &StackingContextTree,
+    node: ServoLayoutNode<'_>,
+    offset: u32,
+) -> Option<Rect<Au, CSSPixel>> {
+    let mut best: Option<(Rect<Au, CSSPixel>, bool, Option<ScrollTreeNodeId>)> = None;
+    for fragment in &fragment_tree.root_fragments {
+        collect_text_offset_rect(
+            fragment,
+            fragment_tree.initial_containing_block.origin,
+            node.opaque(),
+            offset,
+            None,
+            &mut best,
+        );
+    }
+    let (rect, _, _) = best?;
+    // Document space. `scroll_to_rect` subtracts the live scroll offset before deciding
+    // whether the caret is inside the viewport.
+    Some(rect)
+}
+
+/// Border rectangles of the text fragments of `node` that overlap the DOM offsets
+/// `[start, end)`. Text nodes do not store box fragments, so `getClientRects()` on a
+/// `Range` inside one text node cannot use `border_boxes`.
+pub fn process_text_range_rects(
+    fragment_tree: &FragmentTree,
+    node: ServoLayoutNode<'_>,
+    start: u32,
+    end: u32,
+) -> CSSPixelRectVec {
+    if start >= end {
+        return vec![];
+    }
+    let mut rects = Vec::new();
+    for fragment in &fragment_tree.root_fragments {
+        collect_text_range_rects(
+            fragment,
+            fragment_tree.initial_containing_block.origin,
+            node.opaque(),
+            start,
+            end,
+            &mut rects,
+        );
+    }
+    rects
+}
+
+fn collect_text_range_rects(
+    fragment: &Fragment,
+    parent_origin: Point2D<Au, CSSPixel>,
+    node: OpaqueNode,
+    start: u32,
+    end: u32,
+    rects: &mut CSSPixelRectVec,
+) {
+    match fragment {
+        Fragment::LayoutRoot(layout_root) => {
+            collect_text_range_rects(&layout_root.inner(), parent_origin, node, start, end, rects);
+        },
+        Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
+            let origin = parent_origin + box_fragment.content_rect().origin.to_vector();
+            for child in &box_fragment.children {
+                collect_text_range_rects(child, origin, node, start, end, rects);
+            }
+        },
+        Fragment::Positioning(positioning) => {
+            let origin = parent_origin + positioning.base.rect().origin.to_vector();
+            for child in &positioning.children {
+                collect_text_range_rects(child, origin, node, start, end, rects);
+            }
+        },
+        Fragment::Text(text) => {
+            let Some(tag) = text.base.tag else {
+                return;
+            };
+            if tag.node != node || tag.pseudo_element_chain.primary.is_some() {
+                return;
+            }
+            let transformed = text
+                .run_data
+                .map_dom_range_to_transformed_range(RangeAny::new(
+                    Some(Utf32CodeUnits(start)),
+                    Some(Utf32CodeUnits(end)),
+                ));
+            let fragment_range = &text.character_range_in_dom_node;
+            if transformed.start >= fragment_range.end || transformed.end <= fragment_range.start {
+                return;
+            }
+            rects.push(text.base.rect().translate(parent_origin.to_vector()));
+        },
+        _ => {},
+    }
+}
+
+fn collect_text_offset_rect(
+    fragment: &Fragment,
+    parent_origin: Point2D<Au, CSSPixel>,
+    node: OpaqueNode,
+    offset: u32,
+    spatial: Option<ScrollTreeNodeId>,
+    best: &mut Option<(Rect<Au, CSSPixel>, bool, Option<ScrollTreeNodeId>)>,
+) {
+    let spatial = fragment.spatial_tree_node().or(spatial);
+    match fragment {
+        Fragment::LayoutRoot(layout_root) => {
+            let inner = layout_root.inner();
+            collect_text_offset_rect(&inner, parent_origin, node, offset, spatial, best);
+        },
+        Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
+            let origin = parent_origin + box_fragment.content_rect().origin.to_vector();
+            for child in &box_fragment.children {
+                collect_text_offset_rect(child, origin, node, offset, spatial, best);
+            }
+        },
+        Fragment::Positioning(positioning) => {
+            let origin = parent_origin + positioning.base.rect().origin.to_vector();
+            for child in &positioning.children {
+                collect_text_offset_rect(child, origin, node, offset, spatial, best);
+            }
+        },
+        Fragment::Text(text) => {
+            let Some(tag) = text.base.tag else {
+                return;
+            };
+            if tag.node != node || tag.pseudo_element_chain.primary.is_some() {
+                return;
+            }
+            let Some((local, preferred)) = text.caret_rect_for_dom_offset(offset) else {
+                return;
+            };
+            let rect = local.translate(parent_origin.to_vector());
+            let replace = match best {
+                None => true,
+                Some((_, previous_preferred, _)) => preferred && !*previous_preferred,
+            };
+            if replace {
+                *best = Some((rect, preferred, spatial));
+            }
+        },
+        _ => {},
+    }
 }
 
 pub fn find_character_offset_in_fragment_descendants(
