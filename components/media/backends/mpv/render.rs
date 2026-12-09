@@ -119,9 +119,30 @@ impl Buffer for FrameBuffer {
 /// Servo and WebRender each hold the frame shown: a third buffer is free for the next one.
 const POOLED_BUFFERS: usize = 3;
 
+/// libswscale writes up to 32 bytes past the last line when it converts without scaling a
+/// line that is not a multiple of 64 bytes (`sws-fast`, FFmpeg 9).
+const OVERRUN: usize = 64;
+
 /// Reuses the pixel buffers of frames once nothing holds them: a 1080p frame is 8 MB.
 #[derive(Default)]
 struct BufferPool(Vec<Arc<Vec<u8>>>);
+
+fn render_padded<E>(
+    pixels: &mut Vec<u8>,
+    len: usize,
+    render: impl FnOnce(&mut [u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    pixels.resize(len + OVERRUN, 0);
+    let rendered = render(pixels);
+    pixels.truncate(len);
+    rendered
+}
+
+fn new_buffer(len: usize) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity(len + OVERRUN);
+    pixels.resize(len, 0);
+    pixels
+}
 
 impl BufferPool {
     /// Renders a frame of `len` bytes into a free buffer, which may hold an older frame.
@@ -139,18 +160,19 @@ impl BufferPool {
         {
             Some(index) => index,
             None if self.0.len() < POOLED_BUFFERS => {
-                self.0.push(Arc::new(vec![0; len]));
+                self.0.push(Arc::new(new_buffer(len)));
                 self.0.len() - 1
             },
             // All of them are held: allocate one outside of the pool.
             None => {
-                let mut pixels = vec![0; len];
-                render(&mut pixels)?;
+                let mut pixels = new_buffer(len);
+                render_padded(&mut pixels, len, render)?;
                 return Ok(Arc::new(pixels));
             },
         };
         let buffer = &mut self.0[index];
-        render(Arc::get_mut(buffer).expect("Nothing else holds this buffer"))?;
+        let pixels = Arc::get_mut(buffer).expect("Nothing else holds this buffer");
+        render_padded(pixels, len, render)?;
         Ok(buffer.clone())
     }
 }
@@ -292,7 +314,14 @@ mod tests {
         name: &str,
         renderer: Arc<Mutex<dyn VideoFrameRenderer>>,
     ) -> (Arc<VideoSize>, mpsc::Receiver<PlayerEvent>, RenderThread) {
-        let handle = video_handle();
+        render_video_with(video_handle(), name, renderer)
+    }
+
+    fn render_video_with(
+        handle: Arc<MpvHandle>,
+        name: &str,
+        renderer: Arc<Mutex<dyn VideoFrameRenderer>>,
+    ) -> (Arc<VideoSize>, mpsc::Receiver<PlayerEvent>, RenderThread) {
         let size = Arc::new(VideoSize::default());
         let (sender, events) = event_sender();
         let thread = RenderThread::spawn(
@@ -468,6 +497,20 @@ mod tests {
     }
 
     #[test]
+    fn libmpv_can_write_32_bytes_past_a_frame() {
+        let mut pool = BufferPool::default();
+        for _ in 0..POOLED_BUFFERS + 1 {
+            let frame = pool
+                .render(16, |pixels| {
+                    pixels[16..48].fill(1);
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert_eq!(frame.len(), 16);
+        }
+    }
+
+    #[test]
     fn a_failed_render_leaves_its_buffer_free() {
         let mut pool = BufferPool::default();
         assert!(pool.render(16, |_| Err(())).is_err());
@@ -537,5 +580,39 @@ mod tests {
             buffers <= POOLED_BUFFERS,
             "30 frames took {buffers} buffers"
         );
+    }
+
+    #[test]
+    fn frames_of_a_width_libswscale_overruns_are_rendered() {
+        let mut options = vec![("ao", "null"), ("vo", "libmpv"), ("keep-open", "yes")];
+        options.extend(
+            crate::PLAYER_OPTIONS
+                .iter()
+                .filter(|(name, _)| name.starts_with("sws-")),
+        );
+        let handle = Arc::new(MpvHandle::new(&options).unwrap());
+        let last_frame = Arc::new(Mutex::new(LastFrame::default()));
+        let (size, events, _thread) = render_video_with(
+            handle,
+            "400x300-red-resize-200x150-green.webm",
+            last_frame.clone(),
+        );
+        // 200 pixels are 800 bytes, 32 more than a multiple of 64. The video is red, then green
+        // at 200x150: libswscale only overruns once it no longer scales.
+        size.set(200, 150);
+        let mut green_frames = 0;
+        while green_frames < 50 {
+            assert!(
+                frame_updated(&events, Duration::from_secs(5)),
+                "the video stopped"
+            );
+            let last_frame = last_frame.lock().unwrap();
+            let [_, green, red, _] = last_frame.frame.as_ref().unwrap().get_data()[..4] else {
+                unreachable!()
+            };
+            if green > red {
+                green_frames += 1;
+            }
+        }
     }
 }
