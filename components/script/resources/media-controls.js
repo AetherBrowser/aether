@@ -62,11 +62,9 @@
     `;
   }
 
-  // While the scrubber is dragged, the media seeks at most this often, to the nearest
-  // keyframe: an exact seek waits for every frame between the keyframe and the target.
+  // While the scrubber is dragged, the media seeks at most this often.
   const SCRUB_SEEK_INTERVAL_MS = 250;
-  // How far the arrow keys move the scrubber, in seconds.
-  const SCRUB_KEY_STEP = 5;
+  const SCRUB_KEY_STEP_SECONDS = 5;
 
   function camelCase(str) {
     const rdashes = /-(.)/g;
@@ -254,7 +252,7 @@
         { el: this.elements.scrubber, type: "keydown" },
         { el: this.elements.volumeLevel, type: "input" }
       ];
-      // Whether the user drags the scrubber: set by its first move, not when it is grabbed.
+      // Set by the first move of the scrubber, not when it is grabbed.
       this.scrubbing = false;
       this.lastScrubSeek = 0;
       if (!this.isAudioOnly) {
@@ -345,8 +343,7 @@
 
       // Buffered and Playing progress
       const duration = this.media.duration;
-      // The scrubber works in seconds: on a long media, a percent would be too coarse.
-      // An unknown or infinite duration, as for a live stream, cannot be scrubbed.
+      // In seconds: a percent is too coarse on a long media.
       const seekable = Number.isFinite(duration) && duration > 0;
       const scrubber = this.elements.scrubber;
       if (scrubber.disabled == seekable) {
@@ -356,8 +353,7 @@
       if (Number(scrubber.max) != scrubberMax) {
         scrubber.max = scrubberMax;
       }
-      // While the scrubber is dragged, it shows where the media goes, which timeupdate must
-      // not overwrite.
+      // While dragged, the scrubber must not be moved by timeupdate.
       const currentTime = this.scrubbing
         ? Number(scrubber.value)
         : this.media.currentTime;
@@ -444,12 +440,11 @@
               break;
           }
           break;
-        // Released where the value changed: the scrubber fires `change`.
         case "change":
           this.endScrub();
           break;
-        // Released where it was grabbed, or the drag was cancelled, which restores the
-        // value: no `change` comes. The scrubber handles the pointer after this listener.
+        // No `change` comes when the thumb is released unmoved or the drag is cancelled.
+        // The range handles the pointer after this listener, hence the timeout.
         case "pointerup":
         case "pointercancel":
           setTimeout(() => this.endScrub(), 0);
@@ -510,7 +505,6 @@
       this.media.currentTime = 0;
     }
 
-    // The user drags the scrubber: follow it, to the nearest keyframe and not on every move.
     scrub() {
       this.scrubbing = true;
       const now = performance.now();
@@ -521,7 +515,6 @@
       this.render();
     }
 
-    // The user let go of the scrubber: seek exactly where they left it.
     endScrub() {
       if (!this.scrubbing) {
         return;
@@ -540,11 +533,11 @@
       switch (event.key) {
         case "ArrowLeft":
         case "ArrowDown":
-          time = this.media.currentTime - SCRUB_KEY_STEP;
+          time = this.media.currentTime - SCRUB_KEY_STEP_SECONDS;
           break;
         case "ArrowRight":
         case "ArrowUp":
-          time = this.media.currentTime + SCRUB_KEY_STEP;
+          time = this.media.currentTime + SCRUB_KEY_STEP_SECONDS;
           break;
         case "Home":
           time = 0;

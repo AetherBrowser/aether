@@ -709,10 +709,8 @@ impl Event {
             } else if self.is::<PointerEvent>() &&
                 let Some(node) = original_target.downcast::<Node>()
             {
-                // Likewise, the default action of a pointer event, such as dragging the
-                // thumb of a range input, belongs to the element that was hit, even in a
-                // shadow tree such as the media controls. A part of a UA widget, such as
-                // that thumb, stands for the widget's element.
+                // Same for pointer events, e.g. dragging a range input in a shadow tree. A
+                // part of a UA widget, such as the thumb of a range, stands for the widget.
                 let node = match node.containing_shadow_root() {
                     Some(shadow_root) if node.is_in_ua_widget() => {
                         DomRoot::upcast::<Node>(shadow_root.Host())
