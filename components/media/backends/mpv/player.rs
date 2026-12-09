@@ -682,7 +682,6 @@ mod tests {
     }
 
     const LONG_VIDEO: &str = "media/movie_300.webm";
-    /// 50 ms of audio.
     const SHORT_AUDIO: &str = "media/sound_0.oga";
 
     #[test]
@@ -1290,8 +1289,7 @@ mod tests {
         });
     }
 
-    /// Servo loops a media by seeking back to the start once it ended, then plays it again,
-    /// as `keep-open=yes` paused it. A media this short reaches its end right after.
+    /// Loops a 50 ms media as Servo does: seek to the start, then play.
     #[test]
     fn a_very_short_media_loops() {
         let (player, events) = player_with_events();

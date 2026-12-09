@@ -25,12 +25,12 @@ promise_test(async (t) => {
   await media.play();
   await playsOn(media);
 
-  // What the stop button of the media controls does.
+  // As the stop button does.
   media.pause();
   media.currentTime = 0;
   await nextEvent(media, "seeked");
   assert_true(media.paused, "paused once stopped");
-  // The media engine may report the time of the first frame, a few milliseconds in.
+  // The first frame may be a few milliseconds in.
   assert_approx_equals(media.currentTime, 0, 0.1, "the position once stopped");
   await new Promise((resolve) => t.step_timeout(resolve, 1000));
   assert_approx_equals(media.currentTime, 0, 0.1, "the position a second after stopping");

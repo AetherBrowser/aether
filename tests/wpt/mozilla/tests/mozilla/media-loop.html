@@ -5,7 +5,6 @@
 <script src="/resources/testharnessreport.js"></script>
 <body>
 <script>
-// Short media, so that they loop several times within the test's timeout.
 for (const [tag, src] of [["audio", "/media/sound_0.oga"], ["video", "/media/2x2-green.webm"]]) {
   promise_test(async (t) => {
     const media = document.createElement(tag);

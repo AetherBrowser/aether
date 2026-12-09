@@ -2230,8 +2230,7 @@ impl HTMLMediaElement {
             self.change_ready_state(cx, ReadyState::HaveEnoughData);
         }
 
-        // Looping seeks back to the start without pausing the element, while the media engine
-        // may have paused itself at the end, as the MPV backend does: resume it.
+        // The MPV backend pauses at the end: resume it when looping.
         if self.is_potentially_playing() &&
             let Some(ref player) = *self.player.borrow()
         {
