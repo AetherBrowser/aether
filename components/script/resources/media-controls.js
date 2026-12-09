@@ -379,12 +379,10 @@
       let currentTimeText = formatTime(0);
       let durationText = formatTime(0);
       if (Number.isFinite(currentTime) && Number.isFinite(duration)) {
-        // Both show hours as soon as the media lasts an hour, so they keep the same width.
         const showHours = duration >= 3600;
         currentTimeText = formatTime(currentTime * 1000, showHours);
         durationText = formatTime(duration * 1000, showHours);
       } else if (Number.isFinite(currentTime) && duration == Infinity) {
-        // A live stream has no end to show: only its current time.
         currentTimeText = formatTime(currentTime * 1000);
         durationText = "";
       }

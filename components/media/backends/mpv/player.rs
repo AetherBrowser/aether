@@ -425,7 +425,25 @@ impl Player for MpvPlayer {
     }
 
     fn buffered(&self) -> Vec<Range<f64>> {
-        vec![]
+        let Some(Ok(state)) = self
+            .handle
+            .get()
+            .map(|handle| handle.get_node("demuxer-cache-state"))
+        else {
+            return vec![];
+        };
+        let Some(Node::Array(ranges)) = state.get("seekable-ranges") else {
+            return vec![];
+        };
+        ranges
+            .iter()
+            .filter_map(|range| match (range.get("start"), range.get("end")) {
+                (Some(Node::Double(start)), Some(Node::Double(end))) if start <= end => {
+                    Some(*start..*end)
+                },
+                _ => None,
+            })
+            .collect()
     }
 
     fn set_stream(&self, _stream: &MediaStreamId, _only_stream: bool) -> Result<(), PlayerError> {
@@ -749,7 +767,6 @@ mod tests {
         }
     }
 
-    /// A checksum of each frame it is given, to tell pictures apart.
     #[derive(Default, MallocSizeOf)]
     struct FrameSums(Vec<u64>);
 
@@ -768,13 +785,10 @@ mod tests {
         }
     }
 
-    /// A `<video>` player for `counting.mp4`, whose every frame shows a different number,
-    /// loaded through the path Servo uses and still paused. It has no sound.
     fn paused_counting_video() -> (MpvPlayer, FakeServo, Arc<Mutex<FrameSums>>) {
         paused_video("media/counting.mp4")
     }
 
-    /// A `<video>` player for a WPT file, loaded through the path Servo uses and still paused.
     fn paused_video(path: &str) -> (MpvPlayer, FakeServo, Arc<Mutex<FrameSums>>) {
         let frames = Arc::new(Mutex::new(FrameSums::default()));
         let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = frames.clone();
@@ -793,8 +807,6 @@ mod tests {
         (player, servo, frames)
     }
 
-    /// Plays a video, then checks that volume and mute reach libmpv while its frames keep
-    /// coming, and that none of it fails the media.
     fn volume_and_mute_leave_the_picture_playing(path: &str) {
         let (player, servo, frames) = paused_video(path);
         player.play().unwrap();
@@ -1664,6 +1676,30 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_buffered_before_libmpv_starts() {
+        assert_eq!(player().buffered(), vec![]);
+    }
+
+    #[test]
+    fn the_cache_of_libmpv_is_buffered() {
+        let (player, servo) = load_seekable(SeekAnswer::Fetch);
+        let buffered_from = |time: f64| {
+            player
+                .buffered()
+                .iter()
+                .any(|range| range.start <= time && time < range.end && range.end <= 300.0)
+        };
+        wait_until("the start to be buffered", || buffered_from(0.0));
+
+        player.seek(250.0).unwrap();
+        servo.expect(
+            "the end of the seek",
+            |event| matches!(event, PlayerEvent::SeekDone(position) if *position > 0.0),
+        );
+        wait_until("the new position to be buffered", || buffered_from(250.0));
+    }
+
+    #[test]
     fn an_unseekable_media_has_no_seekable_range() {
         let (player, events) = player_with_events();
         push_file(&player, &test_file());
@@ -1806,7 +1842,6 @@ mod tests {
             .collect()
     }
 
-    /// The size and opacity of each frame it is given. The frames themselves are not kept.
     #[derive(Default, MallocSizeOf)]
     struct FrameChecks(Vec<((i32, i32), bool)>);
 
@@ -2022,7 +2057,6 @@ mod tests {
             println!("Skipped: the linked FFmpeg cannot decode HEVC");
             return;
         }
-        // A video without audio.
         plays_to_its_end(
             &format!("{WPT}webcodecs/h265.mp4"),
             None,
