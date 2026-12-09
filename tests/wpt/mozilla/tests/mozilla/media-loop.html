@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Looping media</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const [tag, src] of [["audio", "/media/sound_0.oga"], ["video", "/media/2x2-green.webm"]]) {
+  promise_test(async (t) => {
+    const media = document.createElement(tag);
+    media.muted = true;
+    media.loop = true;
+    media.src = src;
+    media.addEventListener("error", t.unreached_func("the media failed to play"));
+    media.addEventListener("ended", t.unreached_func("a looping media ended"));
+    document.body.append(media);
+    t.add_cleanup(() => media.pause());
+    await media.play();
+    for (let lap = 0; lap < 3; lap++) {
+      await new Promise((resolve) => media.addEventListener("seeked", resolve, { once: true }));
+    }
+    assert_false(media.paused, "paused after looping");
+  }, `a looping ${tag} plays again and again`);
+}
+</script>

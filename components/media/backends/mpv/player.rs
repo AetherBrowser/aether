@@ -682,6 +682,7 @@ mod tests {
     }
 
     const LONG_VIDEO: &str = "media/movie_300.webm";
+    const SHORT_AUDIO: &str = "media/sound_0.oga";
 
     #[test]
     fn a_video_player_is_dropped_before_its_first_frame() {
@@ -1429,6 +1430,30 @@ mod tests {
         expect_event(&events, "the paused state", |event| {
             matches!(event, PlayerEvent::StateChanged(PlaybackState::Paused))
         });
+    }
+
+    /// Loops a 50 ms media as Servo does: seek to the start, then play.
+    #[test]
+    fn a_very_short_media_loops() {
+        let (player, events) = player_with_events();
+        let data = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(WPT)
+                .join(SHORT_AUDIO),
+        )
+        .unwrap();
+        let servo = FakeServo::load(&player, events, data, true);
+        player.play().unwrap();
+        for lap in 1..=5 {
+            servo.expect(&format!("the end of stream {lap}"), |event| {
+                matches!(event, PlayerEvent::EndOfStream)
+            });
+            player.seek(0.0).unwrap();
+            servo.expect(&format!("the seek {lap} to the start"), |event| {
+                matches!(event, PlayerEvent::SeekDone(_))
+            });
+            player.play().unwrap();
+        }
     }
 
     #[test]

@@ -2224,6 +2224,18 @@ impl HTMLMediaElement {
         {
             self.change_ready_state(cx, ReadyState::HaveEnoughData);
         }
+
+        // The MPV backend pauses at the end: resume it when looping.
+        if self.is_potentially_playing() &&
+            let Some(ref player) = *self.player.borrow()
+        {
+            let player = player.lock().unwrap();
+            if player.paused() &&
+                let Err(error) = player.play()
+            {
+                error!("Could not resume media after seeking: {error:?}");
+            }
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#poster-frame>
