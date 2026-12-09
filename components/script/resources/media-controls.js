@@ -166,7 +166,7 @@
       ];
       // Audio controls are narrower: only videos have a stop button.
       if (!this.isAudioOnly) {
-        elementNames.push("stop-button");
+        elementNames.push("stop-button", "fullscreen-switch");
       }
 
       // Import elements.
@@ -236,7 +236,8 @@
         "loadedmetadata",
         "durationchange",
         "error",
-        "suspend"
+        "suspend",
+        "fullscreenchange"
       ];
       this.mediaEvents.forEach(event => {
         this.media.addEventListener(event, this);
@@ -256,7 +257,10 @@
       this.scrubbing = false;
       this.lastScrubSeek = 0;
       if (!this.isAudioOnly) {
-        this.controlEvents.push({ el: this.elements.stopButton, type: "click" });
+        this.controlEvents.push(
+          { el: this.elements.stopButton, type: "click" },
+          { el: this.elements.fullscreenSwitch, type: "click" }
+        );
       }
 
       this.controlEvents.forEach(({ el, type }) => {
@@ -394,6 +398,13 @@
         this.elements.muteButton.removeAttribute("muted");
       }
 
+      if (!this.isAudioOnly) {
+        this.elements.fullscreenSwitch.toggleAttribute(
+          "fullscreen-active",
+          document.fullscreenElement === this.media
+        );
+      }
+
       // Volume slider.
       const volumeLevelValue = this.media.muted
         ? 0
@@ -481,6 +492,7 @@
         case "progress":
         case "playing":
         case "suspend":
+        case "fullscreenchange":
           this.render();
           break;
       }
@@ -560,20 +572,13 @@
       this.media.muted = !this.media.muted;
     }
 
+    // The icon follows `fullscreenchange`, which also comes when Escape or the page leaves
+    // fullscreen.
     toggleFullscreen() {
-      const { fullscreenEnabled, fullscreenElement } = document;
-
-      const isElementFullscreen = fullscreenElement && fullscreenElement === this.media;
-
-      if (fullscreenEnabled && isElementFullscreen) {
-        document.exitFullscreen().then(() => {
-          this.elements.fullscreenSwitch.removeAttribute("fullscreen-active");
-        });
-      } else {
-        this.media.requestFullscreen().then(() => {
-          this.elements.fullscreenSwitch.setAttribute("fullscreen-active","");
-        });
-      }
+      const request = document.fullscreenElement === this.media
+        ? document.exitFullscreen()
+        : this.media.requestFullscreen();
+      request.catch(error => console.warn(`Fullscreen failed: ${error.message}`));
     }
 
     changeVolume() {
