@@ -65,6 +65,7 @@ const BASE_OPTIONS: &[(&str, &str)] = &[
 ///   one, mpv gives up on video, and still plays the audio, instead of opening a window.
 /// - `sid=no` and `osd-level=0`: mpv would draw the subtitles it selects and its
 ///   on-screen display, such as the seek bar, into the video frames a page shows.
+/// - No `sws-fast=yes`: libswscale's fast path corrupts memory when a video changes size.
 /// - `keep-open=yes`: pause at the end of the file instead of unloading it, so it can be
 ///   played again: the stream bridge does not keep the bytes mpv already read.
 /// - `cache=yes`: keep what was read, so that seeking back, `stop()` included, does not
@@ -79,7 +80,6 @@ const PLAYER_OPTIONS: &[(&str, &str)] = &[
     ("sid", "no"),
     ("osd-level", "0"),
     ("sws-allow-zimg", "no"),
-    ("sws-fast", "yes"),
     ("sws-scaler", "bilinear"),
     ("vd-lavc-threads", "4"),
     ("keep-open", "yes"),

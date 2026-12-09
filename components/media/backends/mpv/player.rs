@@ -594,37 +594,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn video_frames_follow_the_size_of_the_video() {
-        let sizes = Arc::new(Mutex::new(FrameSizes::default()));
-        let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = sizes.clone();
-        let (sender, events) = GenericCallback::new_blocking().unwrap();
-        let player = MpvPlayer::new(
-            0,
-            ClientContextId::build(1, 1),
-            Weak::new(),
-            Arc::from(options()),
-            sender,
-            Some(Arc::downgrade(&renderer)),
-        );
-        let data = std::fs::read(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join(WPT)
-                .join("media/400x300-red-resize-200x150-green.webm"),
-        )
-        .unwrap();
-        // Through the path Servo uses: `push_data`, the bridge, then libmpv.
-        let servo = FakeServo::load(&player, events, data, true);
-        assert_eq!((servo.metadata.width, servo.metadata.height), (400, 300));
-
-        player.play().unwrap();
-        // The video goes from 400x300 to 200x150 after about a second.
-        wait_until("a frame at the new size", || {
-            sizes.lock().unwrap().0.contains(&(200, 150))
-        });
-        assert_eq!(sizes.lock().unwrap().0.first(), Some(&(400, 300)));
-    }
-
     /// A `<video>` player whose media is fetched by a [`FakeServo`], which answers seeks
     /// with `answer`. The returned frames are kept by its renderer.
     fn load_video(
@@ -890,6 +859,140 @@ mod tests {
             frames.lock().unwrap().last() != first
         });
         assert!(player.paused());
+    }
+
+    /// The size of a frame, its middle pixel in BGRA, and whether all its pixels are opaque.
+    #[derive(Clone, Copy, Debug, MallocSizeOf)]
+    struct FramePixel {
+        size: (i32, i32),
+        middle: [u8; 4],
+        opaque: bool,
+    }
+
+    impl FramePixel {
+        fn is_green(&self) -> bool {
+            let [blue, green, red, _] = self.middle;
+            green > 100 && blue < 60 && red < 60
+        }
+
+        fn is_red(&self) -> bool {
+            let [blue, green, red, _] = self.middle;
+            red > 100 && blue < 60 && green < 60
+        }
+    }
+
+    #[derive(Default, MallocSizeOf)]
+    struct FramePixels(Vec<FramePixel>);
+
+    impl VideoFrameRenderer for FramePixels {
+        fn render(&mut self, frame: servo_media_player::video::VideoFrame) {
+            let (width, height) = (frame.get_width(), frame.get_height());
+            let data = frame.get_data();
+            let middle = ((height / 2 * width + width / 2) * 4) as usize;
+            self.0.push(FramePixel {
+                size: (width, height),
+                middle: data[middle..middle + 4].try_into().unwrap(),
+                opaque: data.chunks(4).all(|pixel| pixel[3] == u8::MAX),
+            });
+        }
+    }
+
+    /// A `<video>` player for a WPT file, loaded through the path Servo uses and playing.
+    fn playing_reference_video(path: &str) -> (MpvPlayer, FakeServo, Arc<Mutex<FramePixels>>) {
+        let frames = Arc::new(Mutex::new(FramePixels::default()));
+        let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = frames.clone();
+        let (sender, events) = GenericCallback::new_blocking().unwrap();
+        let player = MpvPlayer::new(
+            0,
+            ClientContextId::build(1, 1),
+            Weak::new(),
+            Arc::from(options()),
+            sender,
+            Some(Arc::downgrade(&renderer)),
+        );
+        let data =
+            std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(WPT).join(path)).unwrap();
+        let servo = FakeServo::load(&player, events, data, true);
+        player.play().unwrap();
+        (player, servo, frames)
+    }
+
+    #[test]
+    fn the_green_video_renders_opaque_green_frames() {
+        let (_player, servo, frames) = playing_reference_video("media/2x2-green.webm");
+        servo.expect("the end", |event| matches!(event, PlayerEvent::EndOfStream));
+        let frames = &frames.lock().unwrap().0;
+        assert!(!frames.is_empty());
+        for frame in frames {
+            assert_eq!(frame.size, (2, 2));
+            assert!(frame.is_green() && frame.opaque, "{frame:?}");
+        }
+    }
+
+    #[test]
+    fn video_frames_follow_the_size_of_the_video() {
+        let (_player, servo, frames) =
+            playing_reference_video("media/400x300-red-resize-200x150-green.webm");
+        assert_eq!((servo.metadata.width, servo.metadata.height), (400, 300));
+        servo.expect("the end", |event| matches!(event, PlayerEvent::EndOfStream));
+        let frames = &frames.lock().unwrap().0;
+        assert!(frames.iter().all(|frame| frame.opaque));
+
+        let resized = frames
+            .iter()
+            .position(|frame| frame.size == (200, 150))
+            .expect("a frame at the new size");
+        assert!(resized > 0);
+        assert!(
+            frames[..resized]
+                .iter()
+                .all(|frame| frame.size == (400, 300) && frame.is_red())
+        );
+        assert!(
+            frames[resized..]
+                .iter()
+                .all(|frame| frame.size == (200, 150))
+        );
+        // The last red frame is rendered again at the new size, then libmpv shows a black
+        // frame while it reconfigures.
+        let green = frames[resized..]
+            .iter()
+            .position(FramePixel::is_green)
+            .expect("a green frame");
+        assert!(green <= 2, "{:?}", &frames[resized..resized + green]);
+        assert!(frames[resized + green..].iter().all(FramePixel::is_green));
+    }
+
+    #[test]
+    fn a_video_renders_about_one_frame_per_frame_of_the_media() {
+        let (_player, servo, frames) =
+            playing_reference_video("media/test-av-384k-44100Hz-1ch-320x240-30fps-10kfr.webm");
+        let expected = servo.metadata.duration.unwrap().as_secs_f64() * 30.0;
+        servo.expect("the end", |event| matches!(event, PlayerEvent::EndOfStream));
+        let rendered = frames.lock().unwrap().0.len() as f64;
+        assert!(
+            (0.8 * expected..=1.1 * expected).contains(&rendered),
+            "{rendered} frames for about {expected}"
+        );
+    }
+
+    #[test]
+    fn a_player_without_renderer_plays_a_video_without_rendering_it() {
+        let (player, events) = player_with_events();
+        let data = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(WPT)
+                .join("media/movie_5.webm"),
+        )
+        .unwrap();
+        let servo = FakeServo::load(&player, events, data, true);
+        player.play().unwrap();
+        servo.expect(
+            "the position to advance",
+            |event| matches!(event, PlayerEvent::PositionChanged(position) if *position > 0.0),
+        );
+        assert!(player.handle.get().unwrap()._render.is_none());
+        assert!(!has_render_context(&player));
     }
 
     /// A player whose events are received by the test.
