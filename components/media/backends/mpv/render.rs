@@ -116,27 +116,21 @@ impl Buffer for FrameBuffer {
     }
 }
 
-/// How many pixel buffers a render thread keeps. Servo holds the frame it shows until the
-/// next one replaces it, and so does WebRender in a single process, until it is done with
-/// the update: by the time a frame is rendered, the buffer of the one before the last is
-/// free again.
+/// Servo and WebRender each hold the frame shown: a third buffer is free for the next one.
 const POOLED_BUFFERS: usize = 3;
 
-/// The pixel buffers of the frames handed to the media element, reused once nothing holds
-/// them anymore. A 1080p frame is 8 MB, which the allocator would otherwise map, zero and
-/// unmap on every frame.
+/// Reuses the pixel buffers of frames once nothing holds them: a 1080p frame is 8 MB.
 #[derive(Default)]
 struct BufferPool(Vec<Arc<Vec<u8>>>);
 
 impl BufferPool {
-    /// Renders a frame of `len` bytes with `render`, into a buffer that nothing else holds
-    /// anymore, which may still hold an older frame.
+    /// Renders a frame of `len` bytes into a free buffer, which may hold an older frame.
     fn render<E>(
         &mut self,
         len: usize,
         render: impl FnOnce(&mut [u8]) -> Result<(), E>,
     ) -> Result<Arc<Vec<u8>>, E> {
-        // The buffers of another size are from before the video changed size.
+        // The video changed size.
         self.0.retain(|buffer| buffer.len() == len);
         let index = match self
             .0
@@ -148,7 +142,7 @@ impl BufferPool {
                 self.0.push(Arc::new(vec![0; len]));
                 self.0.len() - 1
             },
-            // Every buffer is still held: this frame gets one of its own.
+            // All of them are held: allocate one outside of the pool.
             None => {
                 let mut pixels = vec![0; len];
                 render(&mut pixels)?;
@@ -193,8 +187,7 @@ fn render_frames(
         };
         let rendered = buffers.render(len, |pixels| {
             // Blocks until the frame is due, which keeps the video in sync with the audio.
-            // libmpv overwrites every byte of `pixels`, which holds an older frame
-            // (render.h).
+            // libmpv overwrites the older frame entirely (render.h).
             context.render_bgr0(width, height, pixels)?;
             // libmpv leaves the fourth byte of each bgr0 pixel unspecified, while Servo
             // reads it as alpha.
@@ -294,8 +287,7 @@ mod tests {
         }
     }
 
-    /// Renders `name`, from WPT's `media` directory, into `renderer`, at a size that is not
-    /// known yet.
+    /// Renders `name` into `renderer`, at a size that is not known yet.
     fn render_video(
         name: &str,
         renderer: Arc<Mutex<dyn VideoFrameRenderer>>,
@@ -415,7 +407,6 @@ mod tests {
         );
     }
 
-    /// Renders a frame of `len` bytes, all of them `byte`.
     fn fill(pool: &mut BufferPool, len: usize, byte: u8) -> Arc<Vec<u8>> {
         pool.render(len, |pixels| {
             pixels.fill(byte);
@@ -441,7 +432,6 @@ mod tests {
         let held: Vec<_> = (0..POOLED_BUFFERS as u8)
             .map(|byte| fill(&mut pool, 16, byte))
             .collect();
-        // Every pooled buffer is held: the next frame gets one of its own, not pooled.
         let extra = fill(&mut pool, 16, 9);
         assert!(held.iter().all(|buffer| !Arc::ptr_eq(buffer, &extra)));
         assert_eq!(pool.0.len(), POOLED_BUFFERS);
@@ -453,7 +443,6 @@ mod tests {
             );
         }
 
-        // Once released, the pooled buffers are the ones frames get again.
         let mut pooled: Vec<_> = held.iter().map(Arc::as_ptr).collect();
         drop(held);
         drop(extra);
@@ -474,7 +463,7 @@ mod tests {
         let large = fill(&mut pool, 64, 2);
         assert_eq!(large.len(), 64);
         assert_eq!(pool.0.len(), 1);
-        // A frame of the old size that is still shown is left alone.
+        // A frame still shown keeps its buffer.
         assert_eq!(*small, vec![1; 16]);
     }
 
@@ -514,7 +503,7 @@ mod tests {
         }
     }
 
-    /// Keeps the last frame only, as Servo does, and the buffers frames came in.
+    /// Keeps only the last frame, as Servo does.
     #[derive(Default, MallocSizeOf)]
     struct LastFrame {
         frame: Option<VideoFrame>,
