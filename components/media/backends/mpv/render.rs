@@ -116,6 +116,45 @@ impl Buffer for FrameBuffer {
     }
 }
 
+/// Servo and WebRender each hold the frame shown: a third buffer is free for the next one.
+const POOLED_BUFFERS: usize = 3;
+
+/// Reuses the pixel buffers of frames once nothing holds them: a 1080p frame is 8 MB.
+#[derive(Default)]
+struct BufferPool(Vec<Arc<Vec<u8>>>);
+
+impl BufferPool {
+    /// Renders a frame of `len` bytes into a free buffer, which may hold an older frame.
+    fn render<E>(
+        &mut self,
+        len: usize,
+        render: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    ) -> Result<Arc<Vec<u8>>, E> {
+        // The video changed size.
+        self.0.retain(|buffer| buffer.len() == len);
+        let index = match self
+            .0
+            .iter_mut()
+            .position(|buffer| Arc::get_mut(buffer).is_some())
+        {
+            Some(index) => index,
+            None if self.0.len() < POOLED_BUFFERS => {
+                self.0.push(Arc::new(vec![0; len]));
+                self.0.len() - 1
+            },
+            // All of them are held: allocate one outside of the pool.
+            None => {
+                let mut pixels = vec![0; len];
+                render(&mut pixels)?;
+                return Ok(Arc::new(pixels));
+            },
+        };
+        let buffer = &mut self.0[index];
+        render(Arc::get_mut(buffer).expect("Nothing else holds this buffer"))?;
+        Ok(buffer.clone())
+    }
+}
+
 fn render_frames(
     mut context: RenderContext,
     woken: &Receiver<()>,
@@ -127,6 +166,7 @@ fn render_frames(
     // A frame mpv announced while the size was still unknown is rendered once it is.
     let mut frame_due = false;
     let mut rendered_size = None;
+    let mut buffers = BufferPool::default();
     // The thread keeps a sender, in its render context's update callback: `recv` only
     // returns once woken up.
     while woken.recv().is_ok() && !stopping.load(Ordering::Acquire) {
@@ -145,29 +185,34 @@ fn render_frames(
             warn!("MPV backend: cannot render video frames of {width}x{height}");
             continue;
         };
-        let mut pixels = vec![0; len];
-        // Blocks until the frame is due, which keeps the video in sync with the audio.
-        if let Err(error) = context.render_bgr0(width, height, &mut pixels) {
-            warn!("MPV backend: cannot render a video frame: {error}");
-            continue;
-        }
+        let rendered = buffers.render(len, |pixels| {
+            // Blocks until the frame is due, which keeps the video in sync with the audio.
+            // libmpv overwrites the older frame entirely (render.h).
+            context.render_bgr0(width, height, pixels)?;
+            // libmpv leaves the fourth byte of each bgr0 pixel unspecified, while Servo
+            // reads it as alpha.
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                pixel[3] = u8::MAX;
+            }
+            Ok::<_, MpvError>(())
+        });
+        let pixels = match rendered {
+            Ok(pixels) => pixels,
+            Err(error) => {
+                warn!("MPV backend: cannot render a video frame: {error}");
+                continue;
+            },
+        };
         frame_due = false;
         rendered_size = Some((width, height));
-        // libmpv leaves the fourth byte of each bgr0 pixel unspecified, while Servo reads
-        // it as alpha.
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            pixel[3] = u8::MAX;
-        }
 
         // The media element is gone, and with it the need for frames.
         let Some(renderer) = renderer.upgrade() else {
             return;
         };
-        let Some(frame) = VideoFrame::new(
-            width as i32,
-            height as i32,
-            Arc::new(FrameBuffer(Arc::new(pixels))),
-        ) else {
+        let Some(frame) =
+            VideoFrame::new(width as i32, height as i32, Arc::new(FrameBuffer(pixels)))
+        else {
             continue;
         };
         // Never held while calling into libmpv: render.h forbids the render thread to wait
@@ -232,12 +277,23 @@ mod tests {
 
     /// Renders the 2×2 green video, at a size that is not known yet.
     fn render_green_video() -> Rendering {
-        let handle = Arc::new(
-            MpvHandle::new(&[("ao", "null"), ("vo", "libmpv"), ("keep-open", "yes")]).unwrap(),
-        );
-        let size = Arc::new(VideoSize::default());
         let frames = Arc::new(Mutex::new(Frames::default()));
-        let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = frames.clone();
+        let (size, events, thread) = render_video("2x2-green.webm", frames.clone());
+        Rendering {
+            size,
+            frames,
+            events,
+            thread,
+        }
+    }
+
+    /// Renders `name` into `renderer`, at a size that is not known yet.
+    fn render_video(
+        name: &str,
+        renderer: Arc<Mutex<dyn VideoFrameRenderer>>,
+    ) -> (Arc<VideoSize>, mpsc::Receiver<PlayerEvent>, RenderThread) {
+        let handle = video_handle();
+        let size = Arc::new(VideoSize::default());
         let (sender, events) = event_sender();
         let thread = RenderThread::spawn(
             handle.clone(),
@@ -246,17 +302,21 @@ mod tests {
             sender,
         )
         .unwrap();
+        load_video(&handle, name);
+        (size, events, thread)
+    }
+
+    fn video_handle() -> Arc<MpvHandle> {
+        Arc::new(MpvHandle::new(&[("ao", "null"), ("vo", "libmpv"), ("keep-open", "yes")]).unwrap())
+    }
+
+    fn load_video(handle: &MpvHandle, name: &str) {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../tests/wpt/tests/media/2x2-green.webm");
+            .join("../../../../tests/wpt/tests/media")
+            .join(name);
         handle
             .command(&["loadfile", path.to_str().unwrap()])
             .unwrap();
-        Rendering {
-            size,
-            frames,
-            events,
-            thread,
-        }
     }
 
     /// Like Servo's, this callback never blocks the render thread, unlike the bounded
@@ -344,6 +404,138 @@ mod tests {
         assert!(
             done.recv_timeout(Duration::from_secs(5)).is_ok(),
             "the render thread did not stop"
+        );
+    }
+
+    fn fill(pool: &mut BufferPool, len: usize, byte: u8) -> Arc<Vec<u8>> {
+        pool.render(len, |pixels| {
+            pixels.fill(byte);
+            Ok::<_, ()>(())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn free_buffers_are_reused() {
+        let mut pool = BufferPool::default();
+        let first = fill(&mut pool, 16, 1);
+        let address = Arc::as_ptr(&first);
+        drop(first);
+        let second = fill(&mut pool, 16, 2);
+        assert_eq!(Arc::as_ptr(&second), address);
+        assert_eq!(*second, vec![2; 16]);
+    }
+
+    #[test]
+    fn held_buffers_are_not_reused() {
+        let mut pool = BufferPool::default();
+        let held: Vec<_> = (0..POOLED_BUFFERS as u8)
+            .map(|byte| fill(&mut pool, 16, byte))
+            .collect();
+        let extra = fill(&mut pool, 16, 9);
+        assert!(held.iter().all(|buffer| !Arc::ptr_eq(buffer, &extra)));
+        assert_eq!(pool.0.len(), POOLED_BUFFERS);
+        for (byte, buffer) in held.iter().enumerate() {
+            assert_eq!(
+                **buffer,
+                vec![byte as u8; 16],
+                "a held buffer was overwritten"
+            );
+        }
+
+        let mut pooled: Vec<_> = held.iter().map(Arc::as_ptr).collect();
+        drop(held);
+        drop(extra);
+        let refilled: Vec<_> = (0..POOLED_BUFFERS)
+            .map(|_| fill(&mut pool, 16, 0))
+            .collect();
+        let mut reused: Vec<_> = refilled.iter().map(Arc::as_ptr).collect();
+        pooled.sort();
+        reused.sort();
+        assert_eq!(reused, pooled);
+    }
+
+    #[test]
+    fn a_new_size_empties_the_pool() {
+        let mut pool = BufferPool::default();
+        let small = fill(&mut pool, 16, 1);
+        drop(fill(&mut pool, 16, 1));
+        let large = fill(&mut pool, 64, 2);
+        assert_eq!(large.len(), 64);
+        assert_eq!(pool.0.len(), 1);
+        // A frame still shown keeps its buffer.
+        assert_eq!(*small, vec![1; 16]);
+    }
+
+    #[test]
+    fn a_failed_render_leaves_its_buffer_free() {
+        let mut pool = BufferPool::default();
+        assert!(pool.render(16, |_| Err(())).is_err());
+        drop(fill(&mut pool, 16, 1));
+        assert_eq!(pool.0.len(), 1);
+    }
+
+    #[test]
+    fn a_reused_buffer_only_holds_the_new_frame() {
+        let handle = video_handle();
+        let mut context = RenderContext::new(handle.clone(), || {}).unwrap();
+        load_video(&handle, "2x2-green.webm");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !context.update() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for a video frame"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut pool = BufferPool::default();
+        drop(fill(&mut pool, 16, 0xff));
+        let frame = pool
+            .render(16, |pixels| context.render_bgr0(2, 2, pixels))
+            .unwrap();
+        for pixel in frame.as_chunks::<4>().0 {
+            let [blue, green, red, _] = *pixel;
+            assert!(
+                green > 100 && blue < 40 && red < 40,
+                "{pixel:?} is not green"
+            );
+        }
+    }
+
+    /// Keeps only the last frame, as Servo does.
+    #[derive(Default, MallocSizeOf)]
+    struct LastFrame {
+        frame: Option<VideoFrame>,
+        frames: usize,
+        buffers: Vec<usize>,
+    }
+
+    impl VideoFrameRenderer for LastFrame {
+        fn render(&mut self, frame: VideoFrame) {
+            let buffer = Arc::as_ptr(&frame.get_data()) as usize;
+            if !self.buffers.contains(&buffer) {
+                self.buffers.push(buffer);
+            }
+            self.frames += 1;
+            self.frame = Some(frame);
+        }
+    }
+
+    #[test]
+    fn a_playing_video_reuses_its_buffers() {
+        let last_frame = Arc::new(Mutex::new(LastFrame::default()));
+        let (size, events, _thread) = render_video("movie_300.webm", last_frame.clone());
+        size.set(64, 48);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while last_frame.lock().unwrap().frames < 30 {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            assert!(frame_updated(&events, timeout), "the video stopped");
+        }
+        let buffers = last_frame.lock().unwrap().buffers.len();
+        assert!(
+            buffers <= POOLED_BUFFERS,
+            "30 frames took {buffers} buffers"
         );
     }
 }
