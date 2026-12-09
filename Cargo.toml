@@ -296,7 +296,7 @@ wgpu-core-remote = "31"
 wgpu-core-remote-types = "31"
 wgpu-types = "31"
 winapi = "0.3"
-windows-sys = "0.61"
+windows-sys = "0.101"
 winit = "0.30.13"
 winresource = "0.1"
 wio = "0.2"
@@ -388,6 +388,7 @@ webdriver_server = { package = "servo-webdriver-server", version = "=0.9.0", pat
 webgl = { package = "servo-webgl", version = "=0.9.0", path = "components/webgl", default-features = false }
 webgpu = { package = "servo-webgpu", version = "=0.9.0", path = "components/webgpu" }
 webgpu_traits = { package = "servo-webgpu-traits", version = "=0.9.0", path = "components/shared/webgpu" }
+webrtc = { package = "servo-webrtc", version = "=0.9.0", path = "components/webrtc" }
 webxr = { package = "servo-webxr", version = "=0.9.0", path = "components/webxr" }
 webxr-api = { package = "servo-webxr-api", version = "=0.9.0", path = "components/shared/webxr" }
 xpath = { package = "servo-xpath", version = "=0.9.0", path = "components/xpath" }
