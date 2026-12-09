@@ -50,7 +50,7 @@
           <progress id="buffer-bar" class="bufferBar" value="0" max="100"></progress>
           <progress id="progress-bar" class="progressBar" value="0" max="100"></progress>
         </div>
-        <input type="range" id="scrubber" class="scrubber" value="0" min="0" max="100" step="1">
+        <input type="range" id="scrubber" class="scrubber" value="0" min="0" max="0" step="any" aria-label="Seek" disabled>
       </div>
       <span id="position-duration-box" class="positionDurationBox">
         <span id="position-text">#1</span>
@@ -61,6 +61,10 @@
       ${isAudioOnly ? "" : '<button id="fullscreen-switch" class="button fullscreenSwitch"></button>'}
     `;
   }
+
+  // While the scrubber is dragged, the media seeks at most this often.
+  const SCRUB_SEEK_INTERVAL_MS = 250;
+  const SCRUB_KEY_STEP_SECONDS = 5;
 
   function camelCase(str) {
     const rdashes = /-(.)/g;
@@ -230,6 +234,7 @@
         "seeked",
         "emptied",
         "loadedmetadata",
+        "durationchange",
         "error",
         "suspend"
       ];
@@ -241,8 +246,15 @@
         { el: this.elements.playPauseButton, type: "click" },
         { el: this.elements.muteButton, type: "click" },
         { el: this.elements.scrubber, type: "input" },
+        { el: this.elements.scrubber, type: "change" },
+        { el: this.elements.scrubber, type: "pointerup" },
+        { el: this.elements.scrubber, type: "pointercancel" },
+        { el: this.elements.scrubber, type: "keydown" },
         { el: this.elements.volumeLevel, type: "input" }
       ];
+      // Set by the first move of the scrubber, not when it is grabbed.
+      this.scrubbing = false;
+      this.lastScrubSeek = 0;
       if (!this.isAudioOnly) {
         this.controlEvents.push({ el: this.elements.stopButton, type: "click" });
       }
@@ -331,16 +343,25 @@
 
       // Buffered and Playing progress
       const duration = this.media.duration;
-      const currentTime = this.media.currentTime;
-      const positionPercent = duration
-        ? (currentTime / duration) * 100
-        : 0;
+      // In seconds: a percent is too coarse on a long media.
+      const seekable = Number.isFinite(duration) && duration > 0;
+      const scrubber = this.elements.scrubber;
+      if (scrubber.disabled == seekable) {
+        scrubber.disabled = !seekable;
+      }
+      const scrubberMax = seekable ? duration : 0;
+      if (Number(scrubber.max) != scrubberMax) {
+        scrubber.max = scrubberMax;
+      }
+      // While dragged, the scrubber must not be moved by timeupdate.
+      const currentTime = this.scrubbing
+        ? Number(scrubber.value)
+        : this.media.currentTime;
+      if (!this.scrubbing) {
+        scrubber.value = seekable ? currentTime : 0;
+      }
+      const positionPercent = seekable ? (currentTime / duration) * 100 : 0;
       this.elements.progressBar.value = Number.isFinite(positionPercent)
-        ? positionPercent
-        : 0;
-
-      // TODO: Don't update the scrubber if the user is dragging it.
-      this.elements.scrubber.value = Number.isFinite(positionPercent)
         ? positionPercent
         : 0;
 
@@ -417,10 +438,25 @@
           break;
         case "input":
           switch (event.currentTarget) {
+            case this.elements.scrubber:
+              this.scrub();
+              break;
             case this.elements.volumeLevel:
               this.changeVolume();
               break;
           }
+          break;
+        case "change":
+          this.endScrub();
+          break;
+        // No `change` comes when the thumb is released unmoved or the drag is cancelled.
+        // The range handles the pointer after this listener, hence the timeout.
+        case "pointerup":
+        case "pointercancel":
+          setTimeout(() => this.endScrub(), 0);
+          break;
+        case "keydown":
+          this.scrubWithKey(event);
           break;
         default:
           throw new Error(`Unknown event ${event.type}`);
@@ -443,6 +479,7 @@
         case "resize":
         case "loadeddata":
         case "loadedmetadata":
+        case "durationchange":
         case "progress":
         case "playing":
         case "suspend":
@@ -472,6 +509,53 @@
     stopPlayback() {
       this.media.pause();
       this.media.currentTime = 0;
+    }
+
+    scrub() {
+      this.scrubbing = true;
+      const now = performance.now();
+      if (now - this.lastScrubSeek >= SCRUB_SEEK_INTERVAL_MS) {
+        this.lastScrubSeek = now;
+        this.media.fastSeek(Number(this.elements.scrubber.value));
+      }
+      this.render();
+    }
+
+    endScrub() {
+      if (!this.scrubbing) {
+        return;
+      }
+      this.scrubbing = false;
+      this.media.currentTime = Number(this.elements.scrubber.value);
+    }
+
+    // The range input does not handle keys itself.
+    scrubWithKey(event) {
+      const duration = this.media.duration;
+      if (!Number.isFinite(duration) || duration <= 0) {
+        return;
+      }
+      let time;
+      switch (event.key) {
+        case "ArrowLeft":
+        case "ArrowDown":
+          time = this.media.currentTime - SCRUB_KEY_STEP_SECONDS;
+          break;
+        case "ArrowRight":
+        case "ArrowUp":
+          time = this.media.currentTime + SCRUB_KEY_STEP_SECONDS;
+          break;
+        case "Home":
+          time = 0;
+          break;
+        case "End":
+          time = duration;
+          break;
+        default:
+          return;
+      }
+      event.preventDefault();
+      this.media.currentTime = Math.min(Math.max(time, 0), duration);
     }
 
     toggleMuted() {
