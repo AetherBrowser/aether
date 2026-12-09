@@ -706,6 +706,20 @@ impl Event {
                     let vtable = vtable_for(node);
                     vtable.handle_event(cx, self);
                 }
+            } else if self.is::<PointerEvent>() &&
+                let Some(node) = original_target.downcast::<Node>()
+            {
+                // Likewise, the default action of a pointer event, such as dragging the
+                // thumb of a range input, belongs to the element that was hit, even in a
+                // shadow tree such as the media controls. A part of a UA widget, such as
+                // that thumb, stands for the widget's element.
+                let node = match node.containing_shadow_root() {
+                    Some(shadow_root) if node.is_in_ua_widget() => {
+                        DomRoot::upcast::<Node>(shadow_root.Host())
+                    },
+                    _ => DomRoot::from_ref(node),
+                };
+                vtable_for(&node).handle_event(cx, self);
             } else if let Some(target) = self.GetTarget() &&
                 let Some(node) = target.downcast::<Node>()
             {
