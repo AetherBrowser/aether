@@ -346,6 +346,29 @@ impl HeadedWindow {
     }
 
     /// Handle key events before sending them to Servo.
+    /// Check if a keyboard event is a DevTools toggle shortcut (F12 or Ctrl+Shift+I).
+    fn is_devtools_shortcut(key_event: &KeyboardEvent) -> bool {
+        if !key_event.event.state.is_down() {
+            return false;
+        }
+        let key = &key_event.event.key;
+        let mods = key_event.event.modifiers;
+        // Bare F12.
+        if *key == Key::Named(NamedKey::F12) && mods.is_empty() {
+            return true;
+        }
+        // Ctrl+Shift+F12.
+        if *key == Key::Named(NamedKey::F12) && mods == Modifiers::CONTROL | Modifiers::SHIFT {
+            return true;
+        }
+        // Ctrl+Shift+I.
+        let is_i = matches!(key, Key::Character(c) if c == "i" || c == "I");
+        if is_i && mods == Modifiers::CONTROL | Modifiers::SHIFT {
+            return true;
+        }
+        false
+    }
+
     fn handle_intercepted_key_bindings(
         &self,
         state: Rc<RunningAppState>,
@@ -570,6 +593,23 @@ impl HeadedWindow {
                 .is_none_or(|point| self.gui.borrow().is_in_egui_toolbar_rect(point))
         };
 
+        // Keep modifier state updated before checking global shortcuts.
+        if let WindowEvent::ModifiersChanged(modifiers) = &event {
+            self.modifiers_state.set(modifiers.state());
+        }
+
+        // Handle DevTools toggle shortcuts (F12 / Ctrl+Shift+I / Ctrl+Shift+F12)
+        // unconditionally before egui or WebView routing so they work regardless
+        // of whether a DevTools TextEdit, the page, or no WebView has focus.
+        if let WindowEvent::KeyboardInput { event: kev, .. } = &event {
+            let kb = keyboard_event_from_winit(kev, self.modifiers_state.get());
+            if Self::is_devtools_shortcut(&kb) {
+                self.gui.borrow_mut().toggle_devtools();
+                self.winit_window.request_redraw();
+                return;
+            }
+        }
+
         // Handle the event
         let mut consumed = false;
         match event {
@@ -649,6 +689,22 @@ impl HeadedWindow {
                     // TODO how do we handle the tab key? (see doc for consumed)
                     // Note that servo doesn’t yet support tabbing through links and inputs
                     consumed = response.consumed;
+                }
+
+                // When the pointer is over egui chrome (toolbar, DevTools),
+                // capture mouse and scroll events so they never leak to the WebView.
+                if should_forward_mouse_event_to_egui() {
+                    match event {
+                        WindowEvent::MouseInput { .. } |
+                        WindowEvent::MouseWheel { .. } |
+                        WindowEvent::CursorMoved { .. } => {
+                            consumed = true;
+                            if let WindowEvent::CursorMoved { .. } = event {
+                                self.clear_page_hover_under_menu(&window);
+                            }
+                        },
+                        _ => {},
+                    }
                 }
                 // Clicks, hover, and Escape while the menu is open must not reach the page.
                 // Cursor moves are still delivered to egui above so menu rows can highlight.

@@ -81,7 +81,6 @@ accesskit = { workspace = true }
 aether-history = { workspace = true }
 bpaf = { workspace = true, features = ["derive"] }
 cfg-if = { workspace = true }
-crossbeam-channel = { workspace = true }
 dpi = { workspace = true }
 euclid = { workspace = true }
 hitrace = { workspace = true, optional = true }
@@ -90,9 +89,11 @@ keyboard-types = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
 mime_guess = { workspace = true }
+serde = { workspace = true }
 raw-window-handle = { workspace = true }
 rustls = { workspace = true, features = ["aws-lc-rs"] }
 servo = { workspace = true, features = ["background_hang_monitor", "bluetooth", "testbinding"], default-features = false }
+servo-base = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true, optional = true }
 tracing-perfetto = { workspace = true, optional = true }
@@ -136,6 +137,8 @@ servo-base = { workspace = true }
 surfman = { workspace = true, features = ["sm-angle-default"] }
 
 [target.'cfg(not(any(target_os = "android", target_env = "ohos")))'.dependencies]
+crossbeam-channel = { workspace = true }
+devtools_traits = { workspace = true }
 dirs = { workspace = true }
 egui = { workspace = true }
 egui-file-dialog = { workspace = true }

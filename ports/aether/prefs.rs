@@ -102,6 +102,8 @@ pub(crate) struct ServoShellPreferences {
     /// Whether the CLI option to enable experimental prefs was present at startup.
     pub experimental_preferences_enabled: bool,
     /// Log filter given in the `log_filter` spec as a String, if any.
+    /// Whether remote TCP DevTools connections were explicitly requested (`--devtools`).
+    pub remote_devtools_enabled: bool,
     /// If a filter is passed, the logger should adjust accordingly.
     #[cfg(target_env = "ohos")]
     pub log_filter: Option<String>,
@@ -134,6 +136,7 @@ impl Default for ServoShellPreferences {
             #[cfg(target_env = "ohos")]
             log_to_file: false,
             experimental_preferences_enabled: false,
+            remote_devtools_enabled: false,
         }
     }
 }
@@ -692,6 +695,18 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
 
     update_preferences_from_command_line_arguments(&mut preferences, &cmd_args);
 
+    // Track whether the user explicitly opted into the remote TCP DevTools server.
+    let remote_devtools_enabled = preferences.devtools_server_enabled;
+
+    // On desktop, run the DevTools message loop purely in-process (`listen_address = "none"`)
+    // when remote `--devtools` was not requested, so the native panel receives telemetry
+    // without opening any TCP listening socket.
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+    if !preferences.devtools_server_enabled {
+        preferences.devtools_server_enabled = true;
+        preferences.devtools_server_listen_address = "none".into();
+    }
+
     // FIXME: enable JIT compilation on 32-bit Android after the startup crash issue (#31134) is fixed.
     if cfg!(target_os = "android") && cfg!(target_pointer_width = "32") {
         preferences.js_baseline_interpreter_enabled = false;
@@ -731,6 +746,7 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         userscripts_directory: cmd_args.userscripts,
         user_stylesheets: cmd_args.user_stylesheet,
         experimental_preferences_enabled: cmd_args.enable_experimental_web_platform_features,
+        remote_devtools_enabled,
         #[cfg(target_env = "ohos")]
         log_filter: cmd_args.log_filter.or_else(|| {
             (!preferences.log_filter.is_empty()).then(|| preferences.log_filter.clone())

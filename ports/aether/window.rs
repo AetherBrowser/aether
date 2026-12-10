@@ -283,6 +283,8 @@ impl ServoShellWindow {
             return;
         }
         self.active_entries.borrow_mut().remove(&webview_id);
+        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+        crate::devtools::unregister_webview(webview_id);
         self.platform_window
             .dismiss_embedder_controls_for_webview(webview_id);
 

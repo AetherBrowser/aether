@@ -172,6 +172,10 @@ struct DevtoolsInstance {
     #[conditional_malloc_size_of]
     connections: Arc<Mutex<FxHashMap<StreamId, DevtoolsConnection>>>,
     next_resource_id: u64,
+    /// When `true` (`devtools_server_listen_address == "none"`), no remote TCP
+    /// listener is bound and messages are forwarded only to the in-process
+    /// embedder event hook without allocating remote-protocol actor state.
+    in_process_only: bool,
 }
 
 impl DevtoolsInstance {
@@ -180,43 +184,57 @@ impl DevtoolsInstance {
         receiver: Receiver<DevtoolsControlMsg>,
         embedder: EmbedderProxy,
     ) -> Option<Self> {
-        let address = if pref!(devtools_server_listen_address).is_empty() {
-            SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), 7000)
-        } else if let Ok(addr) = SocketAddr::from_str(&pref!(devtools_server_listen_address)) {
-            addr
-        } else if let Ok(port) = pref!(devtools_server_listen_address).parse() {
-            SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), port)
+        // Allow embedders to run the DevTools message loop purely in-process
+        // (without opening a TCP listener) by setting `devtools_server_listen_address = "none"`.
+        let listen_address_pref = pref!(devtools_server_listen_address);
+        let in_process_only = listen_address_pref == "none";
+        let listener = if in_process_only {
+            None
         } else {
-            SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), 7000)
-        };
-        println!("Binding devtools to {address}");
+            let address = if listen_address_pref.is_empty() {
+                SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), 7000)
+            } else if let Ok(addr) = SocketAddr::from_str(&listen_address_pref) {
+                addr
+            } else if let Ok(port) = listen_address_pref.parse() {
+                SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), port)
+            } else {
+                SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), 7000)
+            };
+            println!("Binding devtools to {address}");
 
-        let bound = TcpListener::bind(address).ok().and_then(|l| {
-            l.local_addr()
-                .map(|addr| addr.port())
+            let bound = TcpListener::bind(address)
+                .or_else(|_| {
+                    TcpListener::bind(SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), 0))
+                })
                 .ok()
-                .map(|port| (l, port))
-        });
+                .and_then(|l| {
+                    l.local_addr()
+                        .map(|addr| addr.port())
+                        .ok()
+                        .map(|port| (l, port))
+                });
 
-        // A token shared with the embedder to bypass permission prompt.
-        let port = if bound.is_some() {
-            Ok(address.port())
-        } else {
-            Err(())
+            // A token shared with the embedder to bypass permission prompt.
+            let port = match &bound {
+                Some((_, port)) => Ok(*port),
+                None => Err(()),
+            };
+            let token = format!("{:X}", rng().next_u32());
+            embedder.send(EmbedderMsg::OnDevtoolsStarted(port, token.clone()));
+
+            match bound {
+                Some((l, _)) => Some((l, token)),
+                None => {
+                    return None;
+                },
+            }
         };
-        let token = format!("{:X}", rng().next_u32());
-        embedder.send(EmbedderMsg::OnDevtoolsStarted(port, token.clone()));
 
-        let listener = match bound {
-            Some((l, _)) => l,
-            None => {
-                return None;
-            },
-        };
-
-        // Create basic actors
+        // Create basic actors only when remote TCP clients can connect.
         let mut registry = ActorRegistry::default();
-        RootActor::register(&mut registry);
+        if !in_process_only {
+            RootActor::register(&mut registry);
+        }
 
         let instance = Self {
             registry: Arc::new(registry),
@@ -229,26 +247,29 @@ impl DevtoolsInstance {
             actor_workers: FxHashMap::default(),
             connections: Default::default(),
             next_resource_id: 1,
+            in_process_only,
         };
 
-        thread::Builder::new()
-            .name("DevtoolsCliAcceptor".to_owned())
-            .spawn(move || {
-                // accept connections and process them, spawning a new thread for each one
-                for stream in listener.incoming() {
-                    let mut stream = stream.expect("Can't retrieve stream");
-                    if !allow_devtools_client(&mut stream, &embedder, &token) {
-                        continue;
-                    };
-                    // connection succeeded and accepted
-                    sender
-                        .send(DevtoolsControlMsg::FromChrome(
-                            ChromeToDevtoolsControlMsg::AddClient(stream),
-                        ))
-                        .unwrap();
-                }
-            })
-            .expect("Thread spawning failed");
+        if let Some((listener, token)) = listener {
+            thread::Builder::new()
+                .name("DevtoolsCliAcceptor".to_owned())
+                .spawn(move || {
+                    // accept connections and process them, spawning a new thread for each one
+                    for stream in listener.incoming() {
+                        let mut stream = stream.expect("Can't retrieve stream");
+                        if !allow_devtools_client(&mut stream, &embedder, &token) {
+                            continue;
+                        };
+                        // connection succeeded and accepted
+                        sender
+                            .send(DevtoolsControlMsg::FromChrome(
+                                ChromeToDevtoolsControlMsg::AddClient(stream),
+                            ))
+                            .unwrap();
+                    }
+                })
+                .expect("Thread spawning failed");
+        }
 
         Some(instance)
     }
@@ -257,6 +278,29 @@ impl DevtoolsInstance {
         let mut next_id = StreamId(0);
         while let Ok(msg) = self.receiver.recv() {
             trace!("{:?}", msg);
+            // Forward to the native DevTools panel hook (if registered).
+            devtools_traits::notify_event(&msg);
+            if self.in_process_only {
+                match msg {
+                    DevtoolsControlMsg::FromChrome(ChromeToDevtoolsControlMsg::ServerExitMsg) => {
+                        break;
+                    },
+                    DevtoolsControlMsg::FromChrome(
+                        ChromeToDevtoolsControlMsg::CollectMemoryReport(chan),
+                    ) => {
+                        perform_memory_report(|ops| {
+                            let reports = vec![Report {
+                                path: path!["devtools"],
+                                kind: ReportKind::ExplicitSystemHeapSize,
+                                size: self.size_of(ops),
+                            }];
+                            chan.send(ProcessReports::new(reports));
+                        });
+                    },
+                    _ => {},
+                }
+                continue;
+            }
             match msg {
                 DevtoolsControlMsg::FromChrome(ChromeToDevtoolsControlMsg::AddClient(stream)) => {
                     let id = next_id;
@@ -419,7 +463,9 @@ impl DevtoolsInstance {
                     });
                 },
                 DevtoolsControlMsg::ClientExited => {
-                    if self.connections.lock().unwrap().is_empty() {
+                    if self.connections.lock().unwrap().is_empty() &&
+                        !devtools_traits::has_event_hook()
+                    {
                         // Tell every browsing context to stop sending us updates, because we have nowhere to
                         // send them to.
                         for browsing_context_name in self.browsing_contexts.values() {

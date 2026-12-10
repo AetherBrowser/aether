@@ -269,7 +269,9 @@ impl RunningAppState {
         ))]
         gamepad_delegate: Option<Rc<ServoshellGamepadDelegate>>,
     ) -> Self {
-        servo.set_delegate(Rc::new(ServoShellServoDelegate));
+        servo.set_delegate(Rc::new(ServoShellServoDelegate {
+            allow_remote_devtools: servoshell_preferences.remote_devtools_enabled,
+        }));
 
         let webdriver_receiver = servoshell_preferences.webdriver_port.get().map(|port| {
             let (embedder_sender, embedder_receiver) = unbounded();
@@ -994,14 +996,21 @@ impl WebViewDelegate for RunningAppState {
     }
 }
 
-struct ServoShellServoDelegate;
+struct ServoShellServoDelegate {
+    allow_remote_devtools: bool,
+}
+
 impl ServoDelegate for ServoShellServoDelegate {
     fn notify_devtools_server_started(&self, port: u16, _token: String) {
         info!("Devtools Server running on port {port}");
     }
 
     fn request_devtools_connection(&self, request: AllowOrDenyRequest) {
-        request.allow();
+        if self.allow_remote_devtools {
+            request.allow();
+        } else {
+            request.deny();
+        }
     }
 
     fn notify_error(&self, error: ServoError) {

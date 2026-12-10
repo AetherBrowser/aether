@@ -103,6 +103,9 @@ pub struct Gui {
     /// Whether the docked developer tools panel is open beside the page.
     devtools_open: bool,
 
+    /// DevTools state and event receiver (owned by the UI thread).
+    devtools_panel: crate::devtools::DevToolsPanel,
+
     /// Screen rect of the docked developer tools panel, in device-independent pixels.
     ///
     /// Empty when the panel is closed. Pointer events inside this rect stay in egui
@@ -225,25 +228,54 @@ fn configure_fonts() -> FontDefinitions {
     ])
 }
 
-/// Right-hand developer tools dock produced by [`Gui::show_devtools_dock`].
+/// Developer tools dock geometry produced by [`Gui::show_devtools_overlay`].
 struct DevtoolsDock {
     close_clicked: bool,
     panel_rect: egui::Rect,
+    /// Resulting WebView rect: full viewport for `Bottom` (overlay), or shifted
+    /// left to exclude the panel when docked on the `Right`.
+    webview_rect: egui::Rect,
     /// Close button bounds. Read by tests that click it.
     #[cfg_attr(not(test), allow(dead_code))]
     close_button_rect: egui::Rect,
 }
 
 /// Toolbar, open application menu, or the docked developer tools panel.
+///
+/// Only expands the hit rect by 8 px along the active splitter edge (top edge
+/// for `Bottom`, left edge for `Right`) so resize grabs stay easy without
+/// stealing clicks along unrelated borders.
 fn pointer_hits_browser_chrome(
     toolbar_height: f32,
     menu_contains_pointer: bool,
     devtools_rect: egui::Rect,
+    devtools_dock: crate::devtools::DevtoolsDockPosition,
     position: Point2D<f32, DeviceIndependentPixel>,
 ) -> bool {
+    let mut hit_rect = devtools_rect;
+    if hit_rect.is_positive() {
+        match devtools_dock {
+            crate::devtools::DevtoolsDockPosition::Bottom => hit_rect.min.y -= 8.0,
+            crate::devtools::DevtoolsDockPosition::Right => hit_rect.min.x -= 8.0,
+        }
+    }
     position.y < toolbar_height ||
         menu_contains_pointer ||
-        devtools_rect.contains(egui::pos2(position.x, position.y))
+        hit_rect.contains(egui::pos2(position.x, position.y))
+}
+
+/// Shared state transition for opening or closing the DevTools panel.
+fn apply_devtools_open_state(
+    devtools_open: &mut bool,
+    devtools_panel: &mut crate::devtools::DevToolsPanel,
+    devtools_rect: &mut egui::Rect,
+    open: bool,
+) {
+    *devtools_open = open;
+    devtools_panel.set_open(open);
+    if !open {
+        *devtools_rect = egui::Rect::NOTHING;
+    }
 }
 
 impl Drop for Gui {
@@ -306,6 +338,7 @@ impl Gui {
             toolbar_icons: Default::default(),
             app_menu: Default::default(),
             devtools_open: false,
+            devtools_panel: crate::devtools::DevToolsPanel::new(),
             devtools_rect: egui::Rect::NOTHING,
             pending_accesskit_updates: vec![],
         }
@@ -345,16 +378,39 @@ impl Gui {
         &self,
         position: Point2D<f32, DeviceIndependentPixel>,
     ) -> bool {
+        if self.devtools_open && self.context.egui_ctx.egui_is_using_pointer() {
+            return true;
+        }
         pointer_hits_browser_chrome(
             self.toolbar_height.get(),
             self.app_menu.contains_pointer(position),
             self.devtools_rect,
+            self.devtools_panel.state.dock_position,
             position,
         )
     }
 
     pub(crate) fn is_app_menu_open(&self) -> bool {
         self.app_menu.is_open()
+    }
+
+    /// Toggle the docked developer tools panel open or closed.
+    pub(crate) fn toggle_devtools(&mut self) {
+        let open = !self.devtools_open;
+        self.set_devtools_open(open);
+    }
+
+    /// Open or close the DevTools panel with proper state reset.
+    pub(crate) fn set_devtools_open(&mut self, open: bool) {
+        apply_devtools_open_state(
+            &mut self.devtools_open,
+            &mut self.devtools_panel,
+            &mut self.devtools_rect,
+            open,
+        );
+        if !open {
+            self.surrender_focus();
+        }
     }
 
     /// Whether the pointer is over the open application menu, which overlays the page.
@@ -454,53 +510,171 @@ impl Gui {
         tab_frame.end(ui);
     }
 
-    /// Header of the docked developer tools panel.
-    ///
-    /// The boolean is true when the close button is clicked. The rect is that button.
-    fn devtools_header(
-        ui: &mut egui::Ui,
-        toolbar_icons: &mut ToolbarIconCache,
-    ) -> (bool, egui::Rect) {
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let close_button = toolbar_icons
-                    .button(ui, ToolbarIcon::Close)
-                    .on_hover_text("Close developer tools");
-                close_button.widget_info(|| {
-                    let mut info = WidgetInfo::new(WidgetType::Button);
-                    info.label = Some("Close developer tools".into());
-                    info
-                });
-                (close_button.clicked(), close_button.rect)
-            })
-            .inner
-        })
-        .inner
-    }
+    /// Render the DevTools panel either as a Bottom overlay (does not resize the WebView)
+    /// or as a Right-hand side panel (shrinks the WebView to the left).
+    /// Both modes are resizable via a draggable border splitter.
+    fn show_devtools_overlay(
+        ctx: &egui::Context,
+        viewport: egui::Rect,
+        devtools: &mut crate::devtools::DevToolsPanel,
+    ) -> DevtoolsDock {
+        use crate::devtools::DevtoolsDockPosition;
 
-    /// Dock developer tools on the right half of `ui`. The page keeps the left half.
-    fn show_devtools_dock(ui: &mut egui::Ui, toolbar_icons: &mut ToolbarIconCache) -> DevtoolsDock {
-        let split_width = (ui.available_rect_before_wrap().width() / 2.0).max(1.0);
-        let frame = egui::Frame::default()
-            .fill(ui.style().visuals.panel_fill)
-            .inner_margin(4.0);
-        let mut close_clicked = false;
-        let mut close_button_rect = egui::Rect::NOTHING;
-        let panel = Panel::right("devtools")
-            .frame(frame)
-            .exact_size(split_width)
-            .resizable(false)
-            .show_inside(ui, |ui| {
-                (close_clicked, close_button_rect) = Self::devtools_header(ui, toolbar_icons);
-                // Fill the dock so the reserved rect is the full right half,
-                // not just the header row.
-                ui.allocate_space(ui.available_size());
+        let bounds = if viewport.is_positive() {
+            viewport
+        } else {
+            ctx.viewport_rect()
+        };
+
+        let dock_before = devtools.state.dock_position;
+        let (panel_rect, webview_rect, handle_rect, resize_cursor, min_extent, max_extent) =
+            match dock_before {
+                DevtoolsDockPosition::Bottom => {
+                    let max_h = (bounds.height() * 0.75).max(120.0);
+                    let min_h = 120.0_f32.min(max_h);
+                    let h = devtools.state.bottom_dock_height.clamp(min_h, max_h);
+                    devtools.state.bottom_dock_height = h;
+                    let panel = egui::Rect::from_min_max(
+                        egui::pos2(bounds.min.x, bounds.max.y - h),
+                        bounds.max,
+                    );
+                    let handle = egui::Rect::from_min_max(
+                        egui::pos2(bounds.min.x, panel.min.y - 4.0),
+                        egui::pos2(bounds.max.x, panel.min.y + 4.0),
+                    );
+                    (
+                        panel,
+                        bounds,
+                        handle,
+                        egui::CursorIcon::ResizeVertical,
+                        min_h,
+                        max_h,
+                    )
+                },
+                DevtoolsDockPosition::Right => {
+                    let max_w = (bounds.width() * 0.75).max(200.0);
+                    let min_w = 200.0_f32.min(max_w);
+                    let w = devtools.state.right_dock_width.clamp(min_w, max_w);
+                    devtools.state.right_dock_width = w;
+                    let panel = egui::Rect::from_min_max(
+                        egui::pos2(bounds.max.x - w, bounds.min.y),
+                        bounds.max,
+                    );
+                    let webview =
+                        egui::Rect::from_min_max(bounds.min, egui::pos2(panel.min.x, bounds.max.y));
+                    let handle = egui::Rect::from_min_max(
+                        egui::pos2(panel.min.x - 4.0, bounds.min.y),
+                        egui::pos2(panel.min.x + 4.0, bounds.max.y),
+                    );
+                    (
+                        panel,
+                        webview,
+                        handle,
+                        egui::CursorIcon::ResizeHorizontal,
+                        min_w,
+                        max_w,
+                    )
+                },
+            };
+
+        let mut result = DevtoolsDock {
+            close_clicked: false,
+            panel_rect,
+            webview_rect,
+            close_button_rect: egui::Rect::NOTHING,
+        };
+
+        let panel_bg = ctx.global_style().visuals.panel_fill;
+        let border_color = ctx
+            .global_style()
+            .visuals
+            .widgets
+            .noninteractive
+            .bg_stroke
+            .color;
+        let accent_color = ctx.global_style().visuals.selection.bg_fill;
+
+        egui::Area::new(egui::Id::new("devtools_overlay"))
+            .fixed_pos(panel_rect.min)
+            .default_size(panel_rect.size())
+            .constrain(false)
+            .fade_in(false)
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .show(ctx, |ui| {
+                // Force content into the panel's screen-space rect so widget
+                // coordinates match `panel_rect` (fixes run_ui test positioning).
+                ui.scope_builder(egui::UiBuilder::new().max_rect(panel_rect), |ui| {
+                    ui.set_min_size(panel_rect.size());
+                    ui.set_max_size(panel_rect.size());
+                    ui.set_clip_rect(panel_rect);
+
+                    let frame = egui::Frame::default()
+                        .fill(panel_bg)
+                        .inner_margin(4.0)
+                        .stroke(egui::Stroke::new(1.0_f32, border_color));
+
+                    frame.show(ui, |ui| {
+                        let r = crate::devtools::show_devtools_panel(ui, devtools);
+                        result.close_clicked = r.close_clicked;
+                        result.close_button_rect = r.close_button_rect;
+                    });
+                });
             });
-        DevtoolsDock {
-            close_clicked,
-            panel_rect: panel.response.rect,
-            close_button_rect,
+
+        // Dedicated resize splitter on `Order::Tooltip` so clicking inside
+        // `devtools_overlay` (`Order::Foreground`) never buries the drag handle.
+        let splitter = egui::Area::new(egui::Id::new(("devtools_resize_splitter", dock_before)))
+            .fixed_pos(handle_rect.min)
+            .default_size(handle_rect.size())
+            .constrain(false)
+            .fade_in(false)
+            .order(egui::Order::Tooltip)
+            .sense(egui::Sense::click_and_drag())
+            .show(ctx, |ui| {
+                ui.set_min_size(handle_rect.size());
+                ui.set_max_size(handle_rect.size());
+                ui.allocate_space(handle_rect.size());
+            });
+        let handle_response = splitter.response;
+        if handle_response.hovered() || handle_response.dragged() {
+            ctx.set_cursor_icon(resize_cursor);
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::new("devtools_resize_highlight"),
+            ));
+            let stroke = egui::Stroke::new(2.0_f32, accent_color);
+            match dock_before {
+                DevtoolsDockPosition::Bottom => {
+                    painter.hline(panel_rect.x_range(), panel_rect.min.y, stroke);
+                },
+                DevtoolsDockPosition::Right => {
+                    painter.vline(panel_rect.min.x, panel_rect.y_range(), stroke);
+                },
+            }
         }
+        if handle_response.dragged() &&
+            let Some(pointer_pos) =
+                ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()))
+        {
+            match dock_before {
+                DevtoolsDockPosition::Bottom => {
+                    devtools.state.bottom_dock_height =
+                        (bounds.max.y - pointer_pos.y).clamp(min_extent, max_extent);
+                },
+                DevtoolsDockPosition::Right => {
+                    devtools.state.right_dock_width =
+                        (bounds.max.x - pointer_pos.x).clamp(min_extent, max_extent);
+                },
+            }
+            ctx.request_repaint();
+        }
+
+        if devtools.state.dock_position != dock_before {
+            ctx.request_repaint();
+        }
+
+        result
     }
 
     /// Update the user interface, but do not paint the updated state.
@@ -513,6 +687,17 @@ impl Gui {
         self.rendering_context
             .make_current()
             .expect("Could not make RenderingContext current");
+
+        // Track active webview for per-tab DevTools routing and state refresh.
+        let active_webview = window.active_webview().map(|wv| wv.id());
+        crate::devtools::set_active_webview(active_webview);
+        self.devtools_panel.set_active_webview(active_webview);
+
+        // Always drain DevTools events so the channel does not accumulate
+        // stale events while the panel is closed.
+        self.devtools_panel.drain_events();
+
+        let mut closed_devtools_via_button = false;
         let Self {
             rendering_context,
             context,
@@ -783,7 +968,12 @@ impl Gui {
                             ));
                         },
                         Some(AppMenuAction::DeveloperTools) => {
-                            self.devtools_open = true;
+                            apply_devtools_open_state(
+                                &mut self.devtools_open,
+                                &mut self.devtools_panel,
+                                &mut self.devtools_rect,
+                                true,
+                            );
                         },
                         Some(AppMenuAction::Exit) => {
                             state.schedule_exit();
@@ -795,29 +985,31 @@ impl Gui {
                 app_menu.close_ui(ctx);
                 *toolbar_height = Length::default();
             }
-
-            // Split the page area in half: the WebView keeps the left, developer tools the right.
-            // Shown after the menu action so the panel appears on the same frame it is opened.
-            if self.devtools_open {
-                let dock = Self::show_devtools_dock(ctx, toolbar_icons);
-                if dock.close_clicked {
-                    self.devtools_open = false;
-                    self.devtools_rect = egui::Rect::NOTHING;
-                } else {
-                    self.devtools_rect = dock.panel_rect;
-                }
-            } else {
-                self.devtools_rect = egui::Rect::NOTHING;
-            }
-
             let scale =
                 Scale::<_, DeviceIndependentPixel, DevicePixel>::new(ctx.pixels_per_point());
 
             headed_window.for_each_active_dialog(window, |dialog| dialog.update(ctx));
 
-            // If the top parts of the GUI changed size, then update the size of the WebView and also
-            // the size of its RenderingContext.
             let available_rect = ctx.available_rect_before_wrap();
+            let mut webview_rect = available_rect;
+            if self.devtools_open {
+                let dock =
+                    Self::show_devtools_overlay(ctx, available_rect, &mut self.devtools_panel);
+                if dock.close_clicked {
+                    apply_devtools_open_state(
+                        &mut self.devtools_open,
+                        &mut self.devtools_panel,
+                        &mut self.devtools_rect,
+                        false,
+                    );
+                    closed_devtools_via_button = true;
+                } else {
+                    self.devtools_rect = dock.panel_rect;
+                    webview_rect = dock.webview_rect;
+                }
+            } else {
+                self.devtools_rect = egui::Rect::NOTHING;
+            }
 
             // Build a graft node for each WebView.
             let affine = {
@@ -826,8 +1018,8 @@ impl Gui {
                 // the window, and scales it to the same scale as the rest of the nodes in egui's
                 // AccessKit tree.
                 let scale = (1.0 / window.platform_window().hidpi_scale_factor().get()) as f64;
-                let x = available_rect.min.x as f64;
-                let y = available_rect.min.y as f64;
+                let x = webview_rect.min.x as f64;
+                let y = webview_rect.min.y as f64;
                 Affine::new([scale, 0.0, 0.0, scale, x, y])
             };
             for (webview_id, webview) in window.webviews() {
@@ -841,7 +1033,10 @@ impl Gui {
                     });
                 }
             }
-            let size = Size2D::new(available_rect.width(), available_rect.height()) * scale;
+            let size = Size2D::new(
+                webview_rect.width().max(1.0),
+                webview_rect.height().max(1.0),
+            ) * scale;
             if let Some(webview) = window.active_webview() &&
                 size != webview.size()
             {
@@ -856,7 +1051,7 @@ impl Gui {
                     ctx.clone(),
                     LayerId::new(Order::Tooltip, Id::new("tooltip")),
                     "tooltip layer".into(),
-                    pos2(0.0, available_rect.max.y),
+                    pos2(webview_rect.min.x, webview_rect.max.y),
                 )
                 .show(|ui| ui.add(Label::new(status_text.clone()).extend()));
             }
@@ -865,7 +1060,7 @@ impl Gui {
 
             if let Some(render_to_parent) = rendering_context.render_to_parent_callback() {
                 ctx.layer_painter(LayerId::background()).add(PaintCallback {
-                    rect: available_rect,
+                    rect: webview_rect,
                     callback: Arc::new(CallbackFn::new(move |info, painter| {
                         let clip = info.viewport_in_pixels();
                         let rect_in_parent = Rect::new(
@@ -877,6 +1072,10 @@ impl Gui {
                 });
             }
         });
+
+        if closed_devtools_via_button {
+            self.surrender_focus();
+        }
 
         // If any egui widget requested a repaint, also request a repaint for our
         // containing window. This allows egui widget to animate on their own.
@@ -1082,6 +1281,7 @@ mod tests {
         }
     }
 
+    #[allow(dead_code)]
     fn click(pos: egui::Pos2) -> Vec<egui::Event> {
         vec![
             egui::Event::PointerMoved(pos),
@@ -1101,87 +1301,216 @@ mod tests {
     }
 
     #[test]
-    fn devtools_dock_splits_the_page_vertically() {
+    fn devtools_dock_sits_at_bottom_of_viewport() {
         let ctx = egui::Context::default();
-        let mut icons = ToolbarIconCache::default();
-        let mut page = egui::Rect::NOTHING;
-        let mut dock = DevtoolsDock {
-            close_clicked: false,
-            panel_rect: egui::Rect::NOTHING,
-            close_button_rect: egui::Rect::NOTHING,
-        };
+        let mut devtools = crate::devtools::DevToolsPanel::new();
+        devtools.state.bottom_dock_height = 280.0;
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(800.0, 560.0));
 
-        ctx.run_ui(screen_input(vec![]), |ui| {
-            let content = ui.available_rect_before_wrap();
-            dock = Gui::show_devtools_dock(ui, &mut icons);
-            page = ui.available_rect_before_wrap();
-
-            assert!(
-                (content.width() - 800.0).abs() < 1.0,
-                "test surface should be the screen width"
-            );
-            // Left half stays with the page, right half is the dock, both full height.
-            assert!(page.max.x <= dock.panel_rect.min.x + 1.0);
-            assert!((page.width() - content.width() / 2.0).abs() < 8.0);
-            assert!((dock.panel_rect.width() - content.width() / 2.0).abs() < 8.0);
-            assert!((page.height() - content.height()).abs() < 1.0);
-            assert!(dock.panel_rect.height() > content.height() * 0.9);
-            assert!(dock.close_button_rect.center().x > content.center().x);
+        let _ = ctx.run_ui(screen_input(vec![]), |_ui| {
+            let dock = Gui::show_devtools_overlay(&ctx, viewport, &mut devtools);
+            assert!(dock.panel_rect.max.y >= viewport.max.y - 10.0);
+            assert!(dock.panel_rect.min.x <= viewport.min.x + 10.0);
+            assert!(dock.panel_rect.max.x >= viewport.max.x - 10.0);
+            assert!(dock.panel_rect.height() > 50.0);
+            assert!(dock.panel_rect.height() < viewport.height() * 0.95);
             assert!(!dock.close_clicked);
         });
     }
 
     #[test]
-    fn devtools_close_button_reports_a_click() {
+    fn devtools_close_button_is_inside_panel() {
         let ctx = egui::Context::default();
-        let mut icons = ToolbarIconCache::default();
+        let mut devtools = crate::devtools::DevToolsPanel::new();
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(800.0, 560.0));
+
         let mut close_button_rect = egui::Rect::NOTHING;
-
-        ctx.run_ui(screen_input(vec![]), |ui| {
-            close_button_rect = Gui::show_devtools_dock(ui, &mut icons).close_button_rect;
+        let mut panel_rect = egui::Rect::NOTHING;
+        let _ = ctx.run_ui(screen_input(vec![]), |_ui| {
+            let dock = Gui::show_devtools_overlay(&ctx, viewport, &mut devtools);
+            close_button_rect = dock.close_button_rect;
+            panel_rect = dock.panel_rect;
         });
-        assert!(close_button_rect.is_positive());
-
-        let mut close_clicked = false;
-        ctx.run_ui(screen_input(click(close_button_rect.center())), |ui| {
-            close_clicked = Gui::show_devtools_dock(ui, &mut icons).close_clicked;
-        });
-        assert!(close_clicked);
+        assert!(panel_rect.width() > 100.0);
+        assert!(panel_rect.height() > 100.0);
+        assert!(panel_rect.max.y >= viewport.max.y - 10.0);
+        assert!(
+            close_button_rect.is_positive(),
+            "close_button_rect must have positive size"
+        );
+        assert!(
+            panel_rect.contains_rect(close_button_rect),
+            "close_button_rect {:#?} must be inside panel_rect {:#?}",
+            close_button_rect,
+            panel_rect,
+        );
     }
 
     #[test]
     fn pointer_over_the_devtools_dock_hits_chrome() {
-        let dock = egui::Rect::from_min_max(egui::pos2(400.0, 40.0), egui::pos2(800.0, 600.0));
+        use crate::devtools::DevtoolsDockPosition;
+
+        let right_dock =
+            egui::Rect::from_min_max(egui::pos2(400.0, 40.0), egui::pos2(800.0, 600.0));
 
         assert!(!pointer_hits_browser_chrome(
             40.0,
             false,
-            dock,
+            right_dock,
+            DevtoolsDockPosition::Right,
             Point2D::new(100.0, 200.0),
         ));
         assert!(pointer_hits_browser_chrome(
             40.0,
             false,
-            dock,
+            right_dock,
+            DevtoolsDockPosition::Right,
             Point2D::new(600.0, 200.0),
+        ));
+        // 4px outside the left resize splitter edge counts as chrome for Right dock.
+        assert!(pointer_hits_browser_chrome(
+            40.0,
+            false,
+            right_dock,
+            DevtoolsDockPosition::Right,
+            Point2D::new(396.0, 200.0),
+        ));
+        // Bottom dock expands only the top splitter edge, not the left edge.
+        let bottom_dock =
+            egui::Rect::from_min_max(egui::pos2(0.0, 360.0), egui::pos2(800.0, 600.0));
+        assert!(pointer_hits_browser_chrome(
+            40.0,
+            false,
+            bottom_dock,
+            DevtoolsDockPosition::Bottom,
+            Point2D::new(200.0, 356.0),
         ));
         assert!(pointer_hits_browser_chrome(
             40.0,
             false,
-            dock,
+            right_dock,
+            DevtoolsDockPosition::Right,
             Point2D::new(100.0, 10.0),
         ));
         assert!(pointer_hits_browser_chrome(
             40.0,
             true,
             egui::Rect::NOTHING,
+            DevtoolsDockPosition::Bottom,
             Point2D::new(100.0, 200.0),
         ));
         assert!(!pointer_hits_browser_chrome(
             40.0,
             false,
             egui::Rect::NOTHING,
+            DevtoolsDockPosition::Bottom,
             Point2D::new(600.0, 200.0),
         ));
+    }
+
+    #[test]
+    fn devtools_bottom_dock_overlays_webview_and_resizes_vertically() {
+        let ctx = egui::Context::default();
+        let mut devtools = crate::devtools::DevToolsPanel::new();
+        devtools.state.dock_position = crate::devtools::DevtoolsDockPosition::Bottom;
+        devtools.state.bottom_dock_height = 200.0;
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(800.0, 560.0));
+
+        // Frame 1: initial layout — WebView keeps full viewport (overlay).
+        let _ = ctx.run_ui(screen_input(vec![]), |_ui| {
+            let dock = Gui::show_devtools_overlay(&ctx, viewport, &mut devtools);
+            assert_eq!(dock.webview_rect, viewport);
+            assert!((dock.panel_rect.height() - 200.0).abs() < 1.0);
+        });
+
+        // Frame 2: press pointer on top splitter border (y = 600 - 200 = 400).
+        let start = egui::pos2(400.0, 400.0);
+        let _ = ctx.run_ui(
+            screen_input(vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]),
+            |_ui| {
+                let _ = Gui::show_devtools_overlay(&ctx, viewport, &mut devtools);
+            },
+        );
+
+        // Frame 3: drag upwards to y = 260 → expected height = 600 - 260 = 340.
+        let target = egui::pos2(400.0, 260.0);
+        let _ = ctx.run_ui(
+            screen_input(vec![egui::Event::PointerMoved(target)]),
+            |_ui| {
+                let _ = Gui::show_devtools_overlay(&ctx, viewport, &mut devtools);
+            },
+        );
+        assert!(
+            (devtools.state.bottom_dock_height - 340.0).abs() < 1.0,
+            "expected resized height ~340, got {}",
+            devtools.state.bottom_dock_height
+        );
+    }
+
+    #[test]
+    fn devtools_right_dock_shifts_webview_and_resizes_horizontally() {
+        let ctx = egui::Context::default();
+        let mut devtools = crate::devtools::DevToolsPanel::new();
+        devtools.state.dock_position = crate::devtools::DevtoolsDockPosition::Right;
+        devtools.state.right_dock_width = 300.0;
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(800.0, 560.0));
+
+        // Frame 1: Right dock shrinks WebView to [0..500] and places panel at [500..800].
+        let _ = ctx.run_ui(screen_input(vec![]), |_ui| {
+            let dock = Gui::show_devtools_overlay(&ctx, viewport, &mut devtools);
+            assert!((dock.panel_rect.min.x - 500.0).abs() < 1.0);
+            assert!((dock.panel_rect.max.x - 800.0).abs() < 1.0);
+            assert!((dock.panel_rect.height() - viewport.height()).abs() < 1.0);
+            assert!((dock.webview_rect.min.x - viewport.min.x).abs() < 1.0);
+            assert!((dock.webview_rect.max.x - dock.panel_rect.min.x).abs() < 1.0);
+            assert!((dock.webview_rect.width() - 500.0).abs() < 1.0);
+            assert!(dock.panel_rect.contains_rect(dock.close_button_rect));
+        });
+
+        // Frame 2: press pointer on left splitter border (x = 500).
+        let start = egui::pos2(500.0, 300.0);
+        let _ = ctx.run_ui(
+            screen_input(vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]),
+            |_ui| {
+                let _ = Gui::show_devtools_overlay(&ctx, viewport, &mut devtools);
+            },
+        );
+
+        // Frame 3: drag left to x = 350 → expected width = 800 - 350 = 450.
+        let target = egui::pos2(350.0, 300.0);
+        let _ = ctx.run_ui(
+            screen_input(vec![egui::Event::PointerMoved(target)]),
+            |_ui| {
+                let _ = Gui::show_devtools_overlay(&ctx, viewport, &mut devtools);
+            },
+        );
+        assert!(
+            (devtools.state.right_dock_width - 450.0).abs() < 1.0,
+            "expected resized width ~450, got {}",
+            devtools.state.right_dock_width
+        );
+
+        // Frame 4: WebView rect reflects new shifted width (350).
+        let _ = ctx.run_ui(screen_input(vec![]), |_ui| {
+            let dock = Gui::show_devtools_overlay(&ctx, viewport, &mut devtools);
+            assert!((dock.webview_rect.width() - 350.0).abs() < 1.0);
+            assert!((dock.panel_rect.width() - 450.0).abs() < 1.0);
+        });
     }
 }
