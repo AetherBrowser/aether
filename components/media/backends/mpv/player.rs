@@ -727,6 +727,88 @@ mod tests {
         drop_completely(player, servo.events, &sizes);
     }
 
+    /// Seeks as fast as dragging the progress bar does.
+    #[test]
+    fn a_burst_of_seeks_ends_at_the_last_position() {
+        const LAST: f64 = 123.0;
+        let (player, servo, sizes) = load_video(LONG_VIDEO, SeekAnswer::Fetch);
+        wait_until("a first frame", || !sizes.lock().unwrap().0.is_empty());
+
+        // 50 seeks in 2 s, back and forth.
+        for i in 0..49 {
+            let target = if i % 2 == 0 {
+                290.0 - 5.0 * f64::from(i)
+            } else {
+                5.0 * f64::from(i)
+            };
+            player.seek(target).unwrap();
+            thread::sleep(Duration::from_millis(40));
+        }
+        player.seek(LAST).unwrap();
+
+        let mut seeks = 0;
+        // Servo only fetches the data of a seek once asked to, after the ack.
+        let mut waiting_for_need_data = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            match servo.events.recv_timeout(timeout) {
+                Ok(PlayerEvent::SeekData(..)) => {
+                    assert!(!waiting_for_need_data, "seek {seeks} got no NeedData");
+                    waiting_for_need_data = true;
+                    seeks += 1;
+                },
+                Ok(PlayerEvent::NeedData) => waiting_for_need_data = false,
+                Ok(PlayerEvent::SeekDone(position)) if (position - LAST).abs() < 0.5 => break,
+                Ok(_) => {},
+                Err(_) => panic!("no seek to the last position"),
+            }
+        }
+        assert!(seeks > 0, "no seek fetched the media again");
+
+        // Nothing of an earlier seek comes after the last one.
+        thread::sleep(Duration::from_millis(500));
+        for event in servo.events.try_iter() {
+            if let PlayerEvent::SeekDone(position) = event {
+                assert!((position - LAST).abs() < 0.5, "a later seek to {position}");
+            }
+        }
+        let position = player.handle.get().unwrap().get_node("time-pos");
+        assert!(
+            matches!(position, Ok(Node::Double(position)) if (position - LAST).abs() < 0.5),
+            "{position:?}"
+        );
+        // Only the last fetch, if not done yet, and the thread that answers seeks are left.
+        assert!(servo.threads() <= 2, "{} threads", servo.threads());
+
+        let (data, events) = (servo.data, servo.events);
+        drop_completely(player, events, &sizes);
+        wait_until("the fetches to stop", || Arc::strong_count(&data) == 1);
+    }
+
+    /// A player whose seek is never answered can still be dropped.
+    #[test]
+    fn a_burst_of_seeks_that_servo_stops_answering_does_not_block() {
+        let (player, servo, sizes) = load_video(LONG_VIDEO, SeekAnswer::Fetch);
+        wait_until("a first frame", || !sizes.lock().unwrap().0.is_empty());
+        for i in 0..25 {
+            player.seek(5.0 + 10.0 * f64::from(i)).unwrap();
+            thread::sleep(Duration::from_millis(40));
+        }
+
+        servo.answer_with(SeekAnswer::Never);
+        for i in 0..25 {
+            player.seek(290.0 - 10.0 * f64::from(i)).unwrap();
+            thread::sleep(Duration::from_millis(40));
+        }
+        // libmpv's demuxer now waits for an answer that never comes.
+        servo.expect_seek();
+
+        let (data, events) = (servo.data, servo.events);
+        drop_completely(player, events, &sizes);
+        wait_until("the fetches to stop", || Arc::strong_count(&data) == 1);
+    }
+
     #[test]
     fn video_players_are_created_and_dropped_repeatedly() {
         for _ in 0..100 {
@@ -1134,6 +1216,8 @@ mod tests {
         events: std::sync::mpsc::Receiver<PlayerEvent>,
         answer: Arc<Mutex<SeekAnswer>>,
         metadata: Metadata,
+        /// Also held by each running fetch, and by the thread that answers seeks.
+        data: Arc<Vec<u8>>,
     }
 
     /// How long a slow network takes to bring each 16 kB chunk.
@@ -1198,6 +1282,7 @@ mod tests {
             );
 
             let current_answer = answer.clone();
+            let media = data.clone();
             thread::spawn(move || {
                 let mut kept_locks = vec![];
                 while let Ok(event) = events.recv() {
@@ -1234,7 +1319,13 @@ mod tests {
                 events: forwarded,
                 answer,
                 metadata,
+                data: media,
             }
+        }
+
+        /// The running fetches, plus the thread that answers seeks while the player lives.
+        fn threads(&self) -> usize {
+            Arc::strong_count(&self.data) - 1
         }
 
         fn answer_with(&self, answer: SeekAnswer) {
