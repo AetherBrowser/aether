@@ -164,10 +164,6 @@ impl InspectorState {
         self.style_edit_dirty = false;
     }
 
-    pub fn node_count(&self) -> usize {
-        count_dom_nodes(&self.dom_tree)
-    }
-
     pub(crate) fn apply_event(
         &mut self,
         event: InspectorEvent,
@@ -653,10 +649,6 @@ pub(crate) fn find_node_by_path<'a>(nodes: &'a [DomNode], path: &[usize]) -> Opt
     } else {
         find_node_by_path(&node.children, rest)
     }
-}
-
-fn count_dom_nodes(nodes: &[DomNode]) -> usize {
-    nodes.iter().map(|n| 1 + count_dom_nodes(&n.children)).sum()
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ use super::channel::sender;
 use super::pipeline::{register_pipeline_webview, register_script_channel, set_active_pipeline};
 use super::{any_panel_open, epoch_ms_to_hms};
 use crate::devtools::console::{ConsoleEvent, LogEntry, LogLevel};
+use crate::devtools::inspector::InspectorEvent;
 use crate::devtools::panel::DevToolsEvent;
 
 /// Install the global hook that intercepts `DevtoolsControlMsg` from the
@@ -104,6 +105,24 @@ pub fn install_engine_hook() {
                 s.send(DevToolsEvent::Console(ConsoleEvent::Clear {
                     pipeline_id: Some(*pipeline_id),
                 }));
+            },
+            DevtoolsControlMsg::FromScript(ScriptToDevtoolsControlMsg::DomMutation(
+                pipeline_id,
+                mutation,
+            )) => {
+                let devtools_traits::DomMutation::AttributeModified {
+                    node,
+                    attribute_name,
+                    new_value,
+                } = mutation;
+                s.send(DevToolsEvent::Inspector(
+                    InspectorEvent::DomAttributeModified {
+                        pipeline_id: *pipeline_id,
+                        node_id: node.clone(),
+                        attribute_name: attribute_name.clone(),
+                        new_value: new_value.clone(),
+                    },
+                ));
             },
             DevtoolsControlMsg::FromScript(ScriptToDevtoolsControlMsg::ReportPageError(
                 pipeline_id,

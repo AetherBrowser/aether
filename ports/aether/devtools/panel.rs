@@ -5,12 +5,14 @@
 //! DevTools panel coordinator — aggregates per-feature state, dispatches events,
 //! and tracks per-window open state and active `WebViewId` routing.
 
+use devtools_traits::AttrModification;
 use servo_base::id::PipelineId;
 
 use super::console::{ConsoleEvent, ConsoleState};
 use super::core::channel::EventSubscription;
 use super::core::pipeline::pipeline_belongs_to_webview;
 use super::core::{DevtoolsDockPosition, DevtoolsTab, notify_panel_open_changed};
+use super::inspector::{InspectorEvent, InspectorState};
 
 /// Events routed over the DevTools broadcast bus to open panels.
 #[derive(Clone)]
@@ -20,6 +22,7 @@ pub enum DevToolsEvent {
         title: String,
     },
     Console(ConsoleEvent),
+    Inspector(InspectorEvent),
 }
 
 /// Complete per-window DevTools panel state, partitioned by feature tab.
@@ -33,6 +36,7 @@ pub struct DevToolsState {
     pub page_title: String,
 
     pub console: ConsoleState,
+    pub inspector: InspectorState,
 }
 
 impl Default for DevToolsState {
@@ -44,6 +48,7 @@ impl Default for DevToolsState {
             right_dock_width: 420.0,
             page_title: String::new(),
             console: ConsoleState::default(),
+            inspector: InspectorState::default(),
         }
     }
 }
@@ -69,6 +74,7 @@ impl Default for DevToolsPanel {
 impl Drop for DevToolsPanel {
     fn drop(&mut self) {
         if self.is_open {
+            self.clear_highlight();
             self.is_open = false;
             notify_panel_open_changed(false);
         }
@@ -97,13 +103,31 @@ impl DevToolsPanel {
         notify_panel_open_changed(open);
     }
 
-    /// Track the window's active `WebViewId`, clearing per-tab state on switch.
+    /// Track the window's active `WebViewId`, clearing stale per-tab state on switch.
     pub fn set_active_webview(&mut self, webview_id: Option<servo::WebViewId>) {
         if self.active_webview == webview_id {
             return;
         }
+        self.clear_highlight();
         self.active_webview = webview_id;
         self.state.page_title.clear();
+        self.state.inspector.clear();
+
+        if self.is_open && webview_id.is_some() {
+            self.refresh_active_tab();
+        }
+    }
+
+    /// Lazily fetch data needed by the currently active tab.
+    pub fn refresh_active_tab(&self) {
+        match self.state.active_tab {
+            DevtoolsTab::Inspector => self.request_dom_tree(),
+            DevtoolsTab::Console => {},
+        }
+    }
+
+    pub fn active_webview(&self) -> Option<servo::WebViewId> {
+        self.active_webview
     }
 
     /// Drain all pending events from this panel's subscription without blocking.
@@ -123,10 +147,43 @@ impl DevToolsPanel {
                 }
             },
             DevToolsEvent::Console(ev) => self.state.console.apply_event(ev, active_wv),
+            DevToolsEvent::Inspector(ev) => self.state.inspector.apply_event(ev, active_wv),
         }
     }
 
     // ── Convenience delegations to feature modules ──────────────────────────
+
+    pub fn request_dom_tree(&self) {
+        self.state.inspector.request_dom_tree(self.active_webview);
+    }
+
+    pub fn request_dom_layout(&self, node_unique_id: &str) {
+        self.state
+            .inspector
+            .request_dom_layout(self.active_webview, node_unique_id);
+    }
+
+    pub fn request_node_styles(&self, node_unique_id: &str) {
+        self.state
+            .inspector
+            .request_node_styles(self.active_webview, node_unique_id);
+    }
+
+    pub fn modify_attribute(&self, node_unique_id: &str, modifications: Vec<AttrModification>) {
+        self.state
+            .inspector
+            .modify_attribute(self.active_webview, node_unique_id, modifications);
+    }
+
+    pub fn highlight_dom_node(&mut self, node_unique_id: &str) {
+        self.state
+            .inspector
+            .highlight_dom_node(self.active_webview, node_unique_id);
+    }
+
+    pub fn clear_highlight(&mut self) {
+        self.state.inspector.clear_highlight(self.active_webview);
+    }
 
     pub fn evaluate_js(&mut self, code: &str) {
         self.state.console.evaluate_js(self.active_webview, code);

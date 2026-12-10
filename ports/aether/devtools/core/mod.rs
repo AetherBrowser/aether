@@ -29,6 +29,7 @@ pub enum DevtoolsDockPosition {
 pub enum DevtoolsTab {
     #[default]
     Console,
+    Inspector,
 }
 
 /// Number of currently open DevTools panels across all browser windows.

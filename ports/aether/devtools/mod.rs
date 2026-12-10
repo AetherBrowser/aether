@@ -9,11 +9,13 @@
 //!   per-`WebViewId` pipeline registry, bounded timeout worker, engine hook,
 //!   and optional tracing subscriber layer).
 //! - [`console`] — Console feature slice (log capture, filtering, and JS REPL).
+//! - [`inspector`] — Inspector feature slice (DOM tree, box model, CSS rules & computed styles).
 //! - [`panel`] — thin per-window coordinator routing events and lifecycle.
 //! - [`ui`] — panel chrome, header/tab bar, and shared formatting utilities.
 
 pub(crate) mod console;
 pub(crate) mod core;
+pub(crate) mod inspector;
 pub(crate) mod panel;
 pub(crate) mod ui;
 
@@ -33,6 +35,8 @@ pub use core::{DevtoolsDockPosition, DevtoolsTab};
 
 #[allow(unused_imports)]
 pub use console::{ConsoleState, LogEntry, LogLevel};
+#[allow(unused_imports)]
+pub use inspector::{CssPropEntry, CssRuleEntry, DomNode, InspectorState, NodeStyleData};
 #[allow(unused_imports)]
 pub use panel::{DevToolsEvent, DevToolsPanel, DevToolsState};
 #[allow(unused_imports)]
