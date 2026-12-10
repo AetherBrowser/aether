@@ -56,6 +56,18 @@ const BASE_OPTIONS: &[(&str, &str)] = &[
     ("clipboard-backends", ""),
 ];
 
+/// Options of `BASE_OPTIONS` that only turn off features of recent libmpv versions, which
+/// older ones do not know: mpv 0.40 added `load-commands` and `clipboard-backends`.
+const OPTIONAL_OPTIONS: &[&str] = &[
+    "load-stats-overlay",
+    "load-console",
+    "load-select",
+    "load-positioning",
+    "load-context-menu",
+    "load-commands",
+    "clipboard-backends",
+];
+
 /// Options of the libmpv instance of each player, on top of `BASE_OPTIONS`.
 /// - `pause=yes`: a media element is paused until the page calls `play()`, while mpv
 ///   starts playing as soon as a file is loaded.

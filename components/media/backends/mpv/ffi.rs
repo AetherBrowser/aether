@@ -33,6 +33,7 @@ pub const MPV_FORMAT_NODE_MAP: mpv_format = 8;
 
 /// `mpv_error`. Negative values are errors.
 pub const MPV_ERROR_SUCCESS: c_int = 0;
+pub const MPV_ERROR_OPTION_NOT_FOUND: c_int = -5;
 pub const MPV_ERROR_LOADING_FAILED: c_int = -13;
 pub const MPV_ERROR_UNSUPPORTED: c_int = -18;
 pub const MPV_ERROR_GENERIC: c_int = -20;

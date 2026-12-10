@@ -170,10 +170,13 @@ fn video_track_display_size(tracks: &[Node]) -> Option<(u32, u32)> {
 /// Applies a pixel aspect ratio as mpv does for `video-params/dw` and `dh`: wide pixels
 /// make the video wider, tall ones make it taller.
 fn correct_aspect(width: u32, height: u32, pixel_aspect: f64) -> (u32, u32) {
+    // mpv divides integers, which truncates. `pixel_aspect` is that ratio as a double, so
+    // an exact result can come out a hair below: 55 × 12/11 is 59.999….
+    let truncate = |side: f64| (side + 1e-6).floor().clamp(1.0, f64::from(i32::MAX)) as u32;
     if pixel_aspect > 1.0 {
-        ((f64::from(width) * pixel_aspect).round() as u32, height)
+        (truncate(f64::from(width) * pixel_aspect), height)
     } else {
-        (width, (f64::from(height) / pixel_aspect).round() as u32)
+        (width, truncate(f64::from(height) / pixel_aspect))
     }
 }
 
@@ -547,6 +550,9 @@ mod tests {
         assert_eq!(correct_aspect(720, 576, 16.0 / 11.0), (1047, 576));
         // Tall pixels make the video taller instead of narrower.
         assert_eq!(correct_aspect(400, 300, 0.5), (400, 600));
+        // 426.67 is truncated, as mpv does, not rounded.
+        assert_eq!(correct_aspect(320, 240, 4.0 / 3.0), (426, 240));
+        assert_eq!(correct_aspect(55, 100, 12.0 / 11.0), (60, 100));
     }
 
     #[test]
