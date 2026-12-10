@@ -758,14 +758,14 @@ mod tests {
         drop_completely(player, servo.events, &sizes);
     }
 
-    /// Seeks as often as dragging the progress bar does, across a video still being fetched.
+    /// Seeks as fast as dragging the progress bar does.
     #[test]
     fn a_burst_of_seeks_ends_at_the_last_position() {
         const LAST: f64 = 123.0;
         let (player, servo, sizes) = load_video(LONG_VIDEO, SeekAnswer::Fetch);
         wait_until("a first frame", || !sizes.lock().unwrap().0.is_empty());
 
-        // 50 seeks in 2 s, back and forth across the 5 minutes of the video.
+        // 50 seeks in 2 s, back and forth.
         for i in 0..49 {
             let target = if i % 2 == 0 {
                 290.0 - 5.0 * f64::from(i)
@@ -809,8 +809,7 @@ mod tests {
             matches!(position, Ok(Node::Double(position)) if (position - LAST).abs() < 0.5),
             "{position:?}"
         );
-        // Each seek replaced the fetch before it: only the last one, if it is not done yet,
-        // and the thread that answers seeks are left.
+        // Only the last fetch, if not done yet, and the thread that answers seeks are left.
         assert!(servo.threads() <= 2, "{} threads", servo.threads());
 
         let (data, events) = (servo.data, servo.events);
@@ -818,8 +817,7 @@ mod tests {
         wait_until("the fetches to stop", || Arc::strong_count(&data) == 1);
     }
 
-    /// The bridge waits for Servo's answer to a seek in slices, so that a player whose seek
-    /// is never answered can still go away.
+    /// A player whose seek is never answered can still be dropped.
     #[test]
     fn a_burst_of_seeks_that_servo_stops_answering_does_not_block() {
         let (player, servo, sizes) = load_video(LONG_VIDEO, SeekAnswer::Fetch);
@@ -1222,8 +1220,7 @@ mod tests {
             }
         }
 
-        /// The threads still running for this player: the fetches, and the one that answers
-        /// seeks until the player is gone.
+        /// The running fetches, plus the thread that answers seeks while the player lives.
         fn threads(&self) -> usize {
             Arc::strong_count(&self.data) - 1
         }
