@@ -327,6 +327,7 @@
     cleanupCompleteControls() {
       this.mutationObserver.disconnect();
       this.mutationObserver = null;
+      this.scrubbing = false;
       this.media = null;
       this.controls = null;
     }
@@ -408,7 +409,7 @@
       if (!this.isAudioOnly) {
         this.elements.fullscreenSwitch.toggleAttribute(
           "fullscreen-active",
-          document.fullscreenElement === this.media
+          this.isFullscreen()
         );
       }
 
@@ -534,6 +535,7 @@
         case "suspend":
         case "fullscreenchange":
         case "ratechange":
+        case "seeked":
           this.render();
           break;
       }
@@ -558,6 +560,7 @@
 
     // Not named stop(): every state transition becomes a method of the same name.
     stopPlayback() {
+      this.scrubbing = false;
       this.media.pause();
       this.media.currentTime = 0;
     }
@@ -615,8 +618,13 @@
 
     // The icon follows `fullscreenchange`, which also comes when Escape or the page leaves
     // fullscreen.
+    // In a shadow tree, `document.fullscreenElement` is the shadow host, not the media.
+    isFullscreen() {
+      return this.media.getRootNode().fullscreenElement === this.media;
+    }
+
     toggleFullscreen() {
-      const request = document.fullscreenElement === this.media
+      const request = this.isFullscreen()
         ? document.exitFullscreen()
         : this.media.requestFullscreen();
       request.catch(error => console.warn(`Fullscreen failed: ${error.message}`));

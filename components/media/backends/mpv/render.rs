@@ -116,6 +116,10 @@ impl Buffer for FrameBuffer {
     }
 }
 
+/// The largest side of a frame: libmpv's display size can grow up to `INT_MAX` with the
+/// pixel aspect ratio, while WebRender caps its textures at 16384.
+const MAX_FRAME_SIDE: u32 = 16384;
+
 /// Servo and WebRender each hold the frame shown: a third buffer is free for the next one.
 const POOLED_BUFFERS: usize = 3;
 
@@ -200,13 +204,11 @@ fn render_frames(
         if !frame_due && rendered_size.is_none_or(|rendered| rendered == (width, height)) {
             continue;
         }
-        let Some(len) = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|pixels| pixels.checked_mul(4))
-        else {
+        if width > MAX_FRAME_SIDE || height > MAX_FRAME_SIDE {
             warn!("MPV backend: cannot render video frames of {width}x{height}");
             continue;
-        };
+        }
+        let len = width as usize * height as usize * 4;
         let rendered = buffers.render(len, |pixels| {
             // Blocks until the frame is due, which keeps the video in sync with the audio.
             // libmpv overwrites the older frame entirely (render.h).
@@ -369,6 +371,21 @@ mod tests {
     }
 
     #[test]
+    fn frames_too_large_for_webrender_are_not_rendered() {
+        let rendering = render_green_video();
+        rendering.size.set(MAX_FRAME_SIDE + 1, 2);
+        rendering.thread.waker()();
+        assert!(!frame_updated(
+            &rendering.events,
+            Duration::from_millis(500)
+        ));
+
+        rendering.size.set(MAX_FRAME_SIDE, 2);
+        rendering.thread.waker()();
+        assert!(frame_updated(&rendering.events, Duration::from_secs(5)));
+    }
+
+    #[test]
     fn frames_are_rendered_once_the_size_is_known() {
         let rendering = render_green_video();
         // The video gets decoded, but nothing is rendered without a size.
@@ -499,15 +516,18 @@ mod tests {
     #[test]
     fn libmpv_can_write_32_bytes_past_a_frame() {
         let mut pool = BufferPool::default();
-        for _ in 0..POOLED_BUFFERS + 1 {
-            let frame = pool
-                .render(16, |pixels| {
+        // Held, so that the last frame does not fit in the pool.
+        let frames: Vec<_> = (0..POOLED_BUFFERS + 1)
+            .map(|_| {
+                pool.render(16, |pixels| {
                     pixels[16..48].fill(1);
                     Ok::<_, ()>(())
                 })
-                .unwrap();
-            assert_eq!(frame.len(), 16);
-        }
+                .unwrap()
+            })
+            .collect();
+        assert_eq!(pool.0.len(), POOLED_BUFFERS);
+        assert!(frames.iter().all(|frame| frame.len() == 16));
     }
 
     #[test]
