@@ -777,24 +777,25 @@ mod tests {
         }
         player.seek(LAST).unwrap();
 
-        let (mut seeks, mut needs) = (0, 0);
+        let mut seeks = 0;
+        // Servo only fetches the data of a seek once asked to, after the ack.
+        let mut waiting_for_need_data = false;
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let timeout = deadline.saturating_duration_since(Instant::now());
             match servo.events.recv_timeout(timeout) {
-                Ok(PlayerEvent::SeekData(..)) => seeks += 1,
-                Ok(PlayerEvent::NeedData) => needs += 1,
+                Ok(PlayerEvent::SeekData(..)) => {
+                    assert!(!waiting_for_need_data, "seek {seeks} got no NeedData");
+                    waiting_for_need_data = true;
+                    seeks += 1;
+                },
+                Ok(PlayerEvent::NeedData) => waiting_for_need_data = false,
                 Ok(PlayerEvent::SeekDone(position)) if (position - LAST).abs() < 0.5 => break,
                 Ok(_) => {},
                 Err(_) => panic!("no seek to the last position"),
             }
         }
         assert!(seeks > 0, "no seek fetched the media again");
-        // Servo only fetches the data of a seek once asked to.
-        assert!(
-            needs >= seeks,
-            "{seeks} seeks but {needs} requests for data"
-        );
 
         // Nothing of an earlier seek comes after the last one.
         thread::sleep(Duration::from_millis(500));
@@ -811,6 +812,30 @@ mod tests {
         // Each seek replaced the fetch before it: only the last one, if it is not done yet,
         // and the thread that answers seeks are left.
         assert!(servo.threads() <= 2, "{} threads", servo.threads());
+
+        let (data, events) = (servo.data, servo.events);
+        drop_completely(player, events, &sizes);
+        wait_until("the fetches to stop", || Arc::strong_count(&data) == 1);
+    }
+
+    /// The bridge waits for Servo's answer to a seek in slices, so that a player whose seek
+    /// is never answered can still go away.
+    #[test]
+    fn a_burst_of_seeks_that_servo_stops_answering_does_not_block() {
+        let (player, servo, sizes) = load_video(LONG_VIDEO, SeekAnswer::Fetch);
+        wait_until("a first frame", || !sizes.lock().unwrap().0.is_empty());
+        for i in 0..25 {
+            player.seek(5.0 + 10.0 * f64::from(i)).unwrap();
+            thread::sleep(Duration::from_millis(40));
+        }
+
+        servo.answer_with(SeekAnswer::Never);
+        for i in 0..25 {
+            player.seek(290.0 - 10.0 * f64::from(i)).unwrap();
+            thread::sleep(Duration::from_millis(40));
+        }
+        // libmpv's demuxer now waits for an answer that never comes.
+        servo.expect_seek();
 
         let (data, events) = (servo.data, servo.events);
         drop_completely(player, events, &sizes);
