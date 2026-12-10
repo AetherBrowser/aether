@@ -273,7 +273,9 @@ fn apply_devtools_open_state(
 ) {
     *devtools_open = open;
     devtools_panel.set_open(open);
-    if !open {
+    if open {
+        devtools_panel.refresh_active_tab();
+    } else {
         *devtools_rect = egui::Rect::NOTHING;
     }
 }
@@ -1138,6 +1140,11 @@ impl Gui {
         // being reflected in the location bar.
         if status_changed {
             self.location_dirty = false;
+        }
+
+        // Auto-refresh active DevTools tab only while DevTools is open.
+        if status_changed && self.load_status == LoadStatus::Complete && self.devtools_open {
+            self.devtools_panel.refresh_active_tab();
         }
 
         status_changed

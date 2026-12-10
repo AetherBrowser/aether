@@ -11,6 +11,7 @@ use super::console::{ConsoleEvent, ConsoleState};
 use super::core::channel::EventSubscription;
 use super::core::pipeline::pipeline_belongs_to_webview;
 use super::core::{DevtoolsDockPosition, DevtoolsTab, notify_panel_open_changed};
+use super::storage::{StorageEvent, StorageState};
 
 /// Events routed over the DevTools broadcast bus to open panels.
 #[derive(Clone)]
@@ -20,6 +21,7 @@ pub enum DevToolsEvent {
         title: String,
     },
     Console(ConsoleEvent),
+    Storage(StorageEvent),
 }
 
 /// Complete per-window DevTools panel state, partitioned by feature tab.
@@ -33,6 +35,7 @@ pub struct DevToolsState {
     pub page_title: String,
 
     pub console: ConsoleState,
+    pub storage: StorageState,
 }
 
 impl Default for DevToolsState {
@@ -44,6 +47,7 @@ impl Default for DevToolsState {
             right_dock_width: 420.0,
             page_title: String::new(),
             console: ConsoleState::default(),
+            storage: StorageState::default(),
         }
     }
 }
@@ -97,13 +101,26 @@ impl DevToolsPanel {
         notify_panel_open_changed(open);
     }
 
-    /// Track the window's active `WebViewId`, clearing per-tab state on switch.
+    /// Track the window's active `WebViewId`, clearing stale per-tab state on switch.
     pub fn set_active_webview(&mut self, webview_id: Option<servo::WebViewId>) {
         if self.active_webview == webview_id {
             return;
         }
         self.active_webview = webview_id;
         self.state.page_title.clear();
+        self.state.storage.clear();
+
+        if self.is_open && webview_id.is_some() {
+            self.refresh_active_tab();
+        }
+    }
+
+    /// Lazily fetch data needed by the currently active tab.
+    pub fn refresh_active_tab(&self) {
+        match self.state.active_tab {
+            DevtoolsTab::Storage => self.refresh_storage(),
+            DevtoolsTab::Console => {},
+        }
     }
 
     /// Drain all pending events from this panel's subscription without blocking.
@@ -123,6 +140,7 @@ impl DevToolsPanel {
                 }
             },
             DevToolsEvent::Console(ev) => self.state.console.apply_event(ev, active_wv),
+            DevToolsEvent::Storage(ev) => self.state.storage.apply_event(ev, active_wv),
         }
     }
 
@@ -130,5 +148,9 @@ impl DevToolsPanel {
 
     pub fn evaluate_js(&mut self, code: &str) {
         self.state.console.evaluate_js(self.active_webview, code);
+    }
+
+    pub fn refresh_storage(&self) {
+        self.state.storage.refresh_storage(self.active_webview);
     }
 }

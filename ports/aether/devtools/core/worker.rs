@@ -17,6 +17,7 @@ use servo_base::id::PipelineId;
 use super::channel::sender;
 use crate::devtools::console::ConsoleEvent;
 use crate::devtools::panel::DevToolsEvent;
+use crate::devtools::storage::parse_storage_eval_reply;
 
 /// Maximum time budget for a single script-thread query.
 pub(crate) const WORKER_RECV_TIMEOUT: Duration = Duration::from_secs(3);
@@ -26,6 +27,10 @@ const MAX_WORKER_TASKS: usize = 256;
 
 pub(crate) enum WorkerTask {
     Eval {
+        pipeline_id: PipelineId,
+        rx: GenericReceiver<EvaluateJSReply>,
+    },
+    StorageEval {
         pipeline_id: PipelineId,
         rx: GenericReceiver<EvaluateJSReply>,
     },
@@ -50,6 +55,13 @@ pub(crate) fn send_worker_task(task: WorkerTask) -> bool {
                                     pipeline_id,
                                     reply: Arc::new(reply),
                                 }));
+                            }
+                        },
+                        WorkerTask::StorageEval { pipeline_id, rx } => {
+                            if let Ok(reply) = rx.try_recv_timeout(WORKER_RECV_TIMEOUT) &&
+                                let Some(ev) = parse_storage_eval_reply(pipeline_id, &reply)
+                            {
+                                s.send(DevToolsEvent::Storage(ev));
                             }
                         },
                     }

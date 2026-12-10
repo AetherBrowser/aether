@@ -8,9 +8,9 @@ pub(crate) mod utils;
 
 use egui::{self, RichText};
 
-use super::console;
 use super::core::{DevtoolsDockPosition, DevtoolsTab};
 use super::panel::DevToolsPanel;
+use super::{console, storage};
 
 /// What the user did in the DevTools panel this frame.
 #[derive(Clone, Copy)]
@@ -23,6 +23,7 @@ pub struct DevtoolsPanelResult {
 pub fn show_devtools_panel(ui: &mut egui::Ui, panel: &mut DevToolsPanel) -> DevtoolsPanelResult {
     let mut close_clicked = false;
     let mut close_button_rect = egui::Rect::NOTHING;
+    let old_tab = panel.state.active_tab;
     let mut tab = panel.state.active_tab;
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
     ui.horizontal(|ui| {
@@ -63,6 +64,7 @@ pub fn show_devtools_panel(ui: &mut egui::Ui, panel: &mut DevToolsPanel) -> Devt
                             ui.label(RichText::new("DevTools").strong());
                             ui.separator();
                             ui.selectable_value(&mut tab, DevtoolsTab::Console, "Console");
+                            ui.selectable_value(&mut tab, DevtoolsTab::Storage, "Storage");
                             if !panel.state.page_title.is_empty() {
                                 ui.separator();
                                 let short_title =
@@ -80,11 +82,17 @@ pub fn show_devtools_panel(ui: &mut egui::Ui, panel: &mut DevToolsPanel) -> Devt
     });
     panel.state.active_tab = tab;
 
+    // Auto-fetch storage when switching to the Storage tab.
+    if tab != old_tab && tab == DevtoolsTab::Storage {
+        panel.refresh_storage();
+    }
+
     ui.separator();
     // Each tab manages its own scroll regions.
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
     match tab {
         DevtoolsTab::Console => console::ui::show(ui, panel),
+        DevtoolsTab::Storage => storage::ui::show(ui, panel),
     }
 
     DevtoolsPanelResult {
