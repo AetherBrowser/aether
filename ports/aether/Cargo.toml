@@ -137,6 +137,7 @@ servo-base = { workspace = true }
 surfman = { workspace = true, features = ["sm-angle-default"] }
 
 [target.'cfg(not(any(target_os = "android", target_env = "ohos")))'.dependencies]
+base64 = { workspace = true }
 crossbeam-channel = { workspace = true }
 devtools_traits = { workspace = true }
 dirs = { workspace = true }
@@ -147,6 +148,7 @@ egui_glow = { workspace = true, features = ["winit"] }
 gilrs = { workspace = true }
 glow = { workspace = true }
 headers = { workspace = true }
+http = { workspace = true }
 resvg = { workspace = true }
 serde_json = { workspace = true }
 # For optional feature servo-allocator/use-jemalloc and servo-allocator/allocation-tracking

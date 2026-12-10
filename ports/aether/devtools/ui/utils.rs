@@ -6,6 +6,19 @@
 
 use devtools_traits::{DebuggerValue, ObjectPreview, PropertyDescriptor};
 
+/// Format a byte count into a human-readable string.
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
 /// Truncate a string to `max_chars` characters, appending `…` if truncated.
 /// UTF-8 safe: uses `char_indices` not byte slicing.
 pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {

@@ -9,11 +9,13 @@
 //!   per-`WebViewId` pipeline registry, bounded timeout worker, engine hook,
 //!   and optional tracing subscriber layer).
 //! - [`console`] — Console feature slice (log capture, filtering, and JS REPL).
+//! - [`network`] — Network feature slice (HTTP capture, headers, cookies, body preview, waterfall).
 //! - [`panel`] — thin per-window coordinator routing events and lifecycle.
 //! - [`ui`] — panel chrome, header/tab bar, and shared formatting utilities.
 
 pub(crate) mod console;
 pub(crate) mod core;
+pub(crate) mod network;
 pub(crate) mod panel;
 pub(crate) mod ui;
 
@@ -29,10 +31,12 @@ pub use core::pipeline::{
 #[cfg(feature = "tracing")]
 pub use core::tracing_layer::DevToolsLogLayer;
 #[allow(unused_imports)]
-pub use core::{DevtoolsDockPosition, DevtoolsTab};
+pub use core::{CookieEntry, DevtoolsDockPosition, DevtoolsTab};
 
 #[allow(unused_imports)]
 pub use console::{ConsoleState, LogEntry, LogLevel};
+#[allow(unused_imports)]
+pub use network::{NetworkEntry, NetworkState, NetworkTimings};
 #[allow(unused_imports)]
 pub use panel::{DevToolsEvent, DevToolsPanel, DevToolsState};
 #[allow(unused_imports)]

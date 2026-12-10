@@ -4,12 +4,15 @@
 
 //! Engine hook dispatching [`devtools_traits::DevtoolsControlMsg`] to DevTools feature modules.
 
-use devtools_traits::{DevtoolsControlMsg, NavigationState, ScriptToDevtoolsControlMsg};
+use devtools_traits::{
+    ChromeToDevtoolsControlMsg, DevtoolsControlMsg, NavigationState, ScriptToDevtoolsControlMsg,
+};
 
 use super::channel::sender;
 use super::pipeline::{register_pipeline_webview, register_script_channel, set_active_pipeline};
 use super::{any_panel_open, epoch_ms_to_hms};
 use crate::devtools::console::{ConsoleEvent, LogEntry, LogLevel};
+use crate::devtools::network::capture::handle_network_event;
 use crate::devtools::panel::DevToolsEvent;
 
 /// Install the global hook that intercepts `DevtoolsControlMsg` from the
@@ -57,6 +60,14 @@ pub fn install_engine_hook() {
             },
             // Only capture telemetry when at least one DevTools panel is open.
             _ if !any_panel_open() => {},
+            DevtoolsControlMsg::FromChrome(ChromeToDevtoolsControlMsg::NetworkEvent(
+                request_id,
+                event,
+            )) => {
+                if let Some(net_ev) = handle_network_event(request_id, event) {
+                    s.send(DevToolsEvent::Network(net_ev));
+                }
+            },
             DevtoolsControlMsg::FromScript(ScriptToDevtoolsControlMsg::ConsoleAPI(
                 pipeline_id,
                 console_msg,

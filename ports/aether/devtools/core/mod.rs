@@ -29,6 +29,20 @@ pub enum DevtoolsDockPosition {
 pub enum DevtoolsTab {
     #[default]
     Console,
+    Network,
+}
+
+/// A parsed HTTP cookie (`Cookie` / `Set-Cookie` headers).
+#[derive(Clone, Debug)]
+pub struct CookieEntry {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub http_only: bool,
+    pub secure: bool,
+    pub same_site: String,
+    pub expires: Option<String>,
 }
 
 /// Number of currently open DevTools panels across all browser windows.
@@ -72,4 +86,27 @@ pub(crate) fn epoch_ms_to_hms(epoch_ms: u64) -> String {
     let m = (secs % 3600) / 60;
     let s = secs % 60;
     format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+/// Parse semicolon-delimited `name=value` cookie pairs.
+pub(crate) fn parse_cookie_pairs(raw: &str) -> Vec<CookieEntry> {
+    raw.split(';')
+        .filter_map(|pair| {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                return None;
+            }
+            let (name, value) = pair.split_once('=')?;
+            Some(CookieEntry {
+                name: name.trim().to_string(),
+                value: value.trim().to_string(),
+                domain: String::new(),
+                path: "/".into(),
+                http_only: false,
+                secure: false,
+                same_site: String::new(),
+                expires: None,
+            })
+        })
+        .collect()
 }

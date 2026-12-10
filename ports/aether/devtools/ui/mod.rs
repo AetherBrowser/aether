@@ -8,9 +8,9 @@ pub(crate) mod utils;
 
 use egui::{self, RichText};
 
-use super::console;
 use super::core::{DevtoolsDockPosition, DevtoolsTab};
 use super::panel::DevToolsPanel;
+use super::{console, network};
 
 /// What the user did in the DevTools panel this frame.
 #[derive(Clone, Copy)]
@@ -63,6 +63,7 @@ pub fn show_devtools_panel(ui: &mut egui::Ui, panel: &mut DevToolsPanel) -> Devt
                             ui.label(RichText::new("DevTools").strong());
                             ui.separator();
                             ui.selectable_value(&mut tab, DevtoolsTab::Console, "Console");
+                            ui.selectable_value(&mut tab, DevtoolsTab::Network, "Network");
                             if !panel.state.page_title.is_empty() {
                                 ui.separator();
                                 let short_title =
@@ -85,6 +86,7 @@ pub fn show_devtools_panel(ui: &mut egui::Ui, panel: &mut DevToolsPanel) -> Devt
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
     match tab {
         DevtoolsTab::Console => console::ui::show(ui, panel),
+        DevtoolsTab::Network => network::ui::show(ui, panel),
     }
 
     DevtoolsPanelResult {

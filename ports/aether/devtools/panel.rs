@@ -11,6 +11,7 @@ use super::console::{ConsoleEvent, ConsoleState};
 use super::core::channel::EventSubscription;
 use super::core::pipeline::pipeline_belongs_to_webview;
 use super::core::{DevtoolsDockPosition, DevtoolsTab, notify_panel_open_changed};
+use super::network::{NetworkState, NetworkTabEvent};
 
 /// Events routed over the DevTools broadcast bus to open panels.
 #[derive(Clone)]
@@ -20,6 +21,7 @@ pub enum DevToolsEvent {
         title: String,
     },
     Console(ConsoleEvent),
+    Network(NetworkTabEvent),
 }
 
 /// Complete per-window DevTools panel state, partitioned by feature tab.
@@ -33,6 +35,7 @@ pub struct DevToolsState {
     pub page_title: String,
 
     pub console: ConsoleState,
+    pub network: NetworkState,
 }
 
 impl Default for DevToolsState {
@@ -44,6 +47,7 @@ impl Default for DevToolsState {
             right_dock_width: 420.0,
             page_title: String::new(),
             console: ConsoleState::default(),
+            network: NetworkState::default(),
         }
     }
 }
@@ -123,6 +127,7 @@ impl DevToolsPanel {
                 }
             },
             DevToolsEvent::Console(ev) => self.state.console.apply_event(ev, active_wv),
+            DevToolsEvent::Network(ev) => self.state.network.apply_event(ev, active_wv),
         }
     }
 
