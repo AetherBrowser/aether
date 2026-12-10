@@ -44,12 +44,16 @@ pub(crate) struct EventThread {
 }
 
 impl EventThread {
+    /// `paused_for_zero_rate` tells whether the player paused libmpv for a playback rate
+    /// of 0: that pause is not reported.
+    ///
     /// The display size of the video is published in `video_size`, for the render thread,
     /// which may not read mpv's properties itself. `wake_renderer` is called after each
     /// change, so that the next frame is rendered at the new size. It must not block.
     pub(crate) fn spawn(
         handle: &Arc<MpvHandle>,
         sender: GenericCallback<PlayerEvent>,
+        paused_for_zero_rate: Arc<AtomicBool>,
         video_size: Arc<VideoSize>,
         wake_renderer: impl Fn() + Send + 'static,
     ) -> Result<EventThread, MpvError> {
@@ -64,7 +68,16 @@ impl EventThread {
             .name("MpvEvents".to_owned())
             .spawn({
                 let stopping = stopping.clone();
-                move || forward_events(queue, sender, &stopping, &video_size, &wake_renderer)
+                move || {
+                    forward_events(
+                        queue,
+                        sender,
+                        &stopping,
+                        paused_for_zero_rate,
+                        &video_size,
+                        &wake_renderer,
+                    )
+                }
             })
             .expect("Thread spawning failed");
         Ok(EventThread {
@@ -91,10 +104,14 @@ fn forward_events(
     mut queue: EventQueue,
     sender: GenericCallback<PlayerEvent>,
     stopping: &AtomicBool,
+    paused_for_zero_rate: Arc<AtomicBool>,
     video_size: &VideoSize,
     wake_renderer: &dyn Fn(),
 ) {
-    let mut translator = EventTranslator::default();
+    let mut translator = EventTranslator {
+        paused_for_zero_rate,
+        ..Default::default()
+    };
     loop {
         let event = queue.wait(-1.0);
         if stopping.load(Ordering::Acquire) || event == Event::Shutdown {
@@ -180,6 +197,9 @@ struct EventTranslator {
     last_position_update: Option<Instant>,
     /// Whether `EndOfStream` was sent since playback last reached the end.
     ended: bool,
+    /// Set by the player while libmpv is paused for a playback rate of 0: the media
+    /// element still plays, so the pause is not a state change.
+    paused_for_zero_rate: Arc<AtomicBool>,
 }
 
 impl EventTranslator {
@@ -272,6 +292,7 @@ impl EventTranslator {
             return None;
         }
         match (name, value) {
+            ("pause", _) if self.paused_for_zero_rate.load(Ordering::Acquire) => None,
             ("pause", Node::Flag(paused)) => {
                 Some(PlayerEvent::StateChanged(playback_state(paused)))
             },
@@ -384,6 +405,16 @@ mod tests {
             change(&mut translator, "pause", Node::Flag(false)),
             Some(PlayerEvent::StateChanged(PlaybackState::Playing))
         ));
+    }
+
+    #[test]
+    fn pauses_for_a_zero_playback_rate_are_not_reported() {
+        let mut translator = loaded();
+        translator
+            .paused_for_zero_rate
+            .store(true, Ordering::Release);
+        assert!(change(&mut translator, "pause", Node::Flag(true)).is_none());
+        assert!(change(&mut translator, "pause", Node::Flag(false)).is_none());
     }
 
     #[test]
@@ -583,7 +614,8 @@ mod tests {
             }
         })
         .unwrap();
-        let _events = EventThread::spawn(&handle, sender, Arc::default(), || {}).unwrap();
+        let _events =
+            EventThread::spawn(&handle, sender, Arc::default(), Arc::default(), || {}).unwrap();
         handle
             .command(&["loadfile", &wpt_media("A4.webm")])
             .unwrap();
@@ -634,7 +666,7 @@ mod tests {
         // Records each size the render thread is woken up for.
         let (woken, wake_ups) = mpsc::channel();
         let wake_count = Arc::new(AtomicUsize::new(0));
-        let _events = EventThread::spawn(&handle, ignore(), size.clone(), {
+        let _events = EventThread::spawn(&handle, ignore(), Arc::default(), size.clone(), {
             let (size, wake_count, waker) = (size.clone(), wake_count.clone(), render.waker());
             move || {
                 wake_count.fetch_add(1, Ordering::SeqCst);

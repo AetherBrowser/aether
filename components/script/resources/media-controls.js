@@ -58,6 +58,9 @@
       </span>
       <button id="mute-button" class="button muteButton"></button>
       <input type="range" id="volume-level" class="volumeLevel" value="100" min="0" max="100" step="1">
+      <select id="playback-rate" class="playbackRate" aria-label="Playback speed" title="Playback speed">
+        ${PLAYBACK_RATES.map(rate => `<option value="${rate}">${rate}×</option>`).join("")}
+      </select>
       ${isAudioOnly ? "" : '<button id="fullscreen-switch" class="button fullscreenSwitch"></button>'}
     `;
   }
@@ -65,6 +68,7 @@
   // While the scrubber is dragged, the media seeks at most this often.
   const SCRUB_SEEK_INTERVAL_MS = 250;
   const SCRUB_KEY_STEP_SECONDS = 5;
+  const PLAYBACK_RATES = [0.5, 1, 1.25, 1.5, 2];
 
   function camelCase(str) {
     const rdashes = /-(.)/g;
@@ -162,7 +166,8 @@
         "position-text",
         "duration",
         "mute-button",
-        "volume-level"
+        "volume-level",
+        "playback-rate"
       ];
       // Audio controls are narrower: only videos have a stop button.
       if (!this.isAudioOnly) {
@@ -237,7 +242,8 @@
         "durationchange",
         "error",
         "suspend",
-        "fullscreenchange"
+        "fullscreenchange",
+        "ratechange"
       ];
       this.mediaEvents.forEach(event => {
         this.media.addEventListener(event, this);
@@ -251,7 +257,8 @@
         { el: this.elements.scrubber, type: "pointerup" },
         { el: this.elements.scrubber, type: "pointercancel" },
         { el: this.elements.scrubber, type: "keydown" },
-        { el: this.elements.volumeLevel, type: "input" }
+        { el: this.elements.volumeLevel, type: "input" },
+        { el: this.elements.playbackRate, type: "change" }
       ];
       // Set by the first move of the scrubber, not when it is grabbed.
       this.scrubbing = false;
@@ -412,6 +419,32 @@
       if (this.elements.volumeLevel.value != volumeLevelValue) {
         this.elements.volumeLevel.value = volumeLevelValue;
       }
+
+      this.renderPlaybackRate();
+    }
+
+    // A rate set by a script that is not one of the offered ones gets its own option,
+    // removed once it is not used.
+    renderPlaybackRate() {
+      const select = this.elements.playbackRate;
+      const rate = String(this.media.playbackRate);
+      let custom = select.querySelector("option.custom");
+      if (PLAYBACK_RATES.map(String).includes(rate)) {
+        if (custom) {
+          custom.remove();
+        }
+      } else {
+        if (!custom) {
+          custom = document.createElement("option");
+          custom.className = "custom";
+          select.appendChild(custom);
+        }
+        custom.value = rate;
+        custom.textContent = `${rate}×`;
+      }
+      if (select.value != rate) {
+        select.value = rate;
+      }
     }
 
     handleEvent(event) {
@@ -456,7 +489,14 @@
           }
           break;
         case "change":
-          this.endScrub();
+          switch (event.currentTarget) {
+            case this.elements.scrubber:
+              this.endScrub();
+              break;
+            case this.elements.playbackRate:
+              this.changePlaybackRate();
+              break;
+          }
           break;
         // No `change` comes when the thumb is released unmoved or the drag is cancelled.
         // The range handles the pointer after this listener, hence the timeout.
@@ -493,6 +533,7 @@
         case "playing":
         case "suspend":
         case "fullscreenchange":
+        case "ratechange":
           this.render();
           break;
       }
@@ -579,6 +620,13 @@
         ? document.exitFullscreen()
         : this.media.requestFullscreen();
       request.catch(error => console.warn(`Fullscreen failed: ${error.message}`));
+    }
+
+    changePlaybackRate() {
+      const rate = parseFloat(this.elements.playbackRate.value);
+      if (!isNaN(rate)) {
+        this.media.playbackRate = rate;
+      }
     }
 
     changeVolume() {

@@ -203,6 +203,31 @@
   color: #2d89e6;
 }
 
+/* ── Playback speed ── */
+.playbackRate {
+  flex: none;
+  height: 24px;
+  margin-inline: 4px;
+  padding: 0 2px;
+  border: 1px solid rgba(255, 255, 255, 0.4);
+  border-radius: 3px;
+  background-color: transparent;
+  color: #ffffff;
+  font: 12px sans-serif;
+}
+
+.playbackRate option {
+  background-color: #1a1a1a;
+  color: #ffffff;
+}
+
+/* Keyboard users need to see which control has the focus. */
+.playbackRate:focus-visible,
+.button:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 1px;
+}
+
 /* ── Volume slider ── */
 .volumeLevel {
   width: 48px;
