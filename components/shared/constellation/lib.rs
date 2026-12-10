@@ -9,6 +9,7 @@
 //! on other parts of Servo.
 
 mod from_script_message;
+mod sharedworker;
 mod structured_data;
 
 use std::collections::VecDeque;
@@ -35,8 +36,10 @@ use servo_base::generic_channel::GenericCallback;
 use servo_base::id::{
     ContainerTimingID, LCPCandidateID, MessagePortId, PipelineId, ScriptEventLoopId, WebViewId,
 };
+use servo_canvas_traits::webgl::GenericSender;
 use servo_config::prefs::PrefValue;
 use servo_url::{ImmutableOrigin, ServoUrl};
+pub use sharedworker::*;
 pub use structured_data::*;
 use strum::IntoStaticStr;
 use webrender_api::units::LayoutVector2D;
@@ -126,6 +129,8 @@ pub enum EmbedderToConstellationMessage {
     /// Inform the `Constellation` that the embedder has changed the network
     /// online state.
     SetNetworkOnlineState(bool),
+    /// Stores the http cache to disk and sends a message back when it is done.
+    StoreCacheToDisk(GenericSender<()>),
 }
 
 pub enum UserContentManagerAction {

@@ -2,9 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::LazyLock;
+
 use app_units::Au;
+use fonts::FontMetricsType;
 use layout_api::{AxesOverflow, LayoutElementType, LayoutNode, LayoutNodeType};
 use malloc_size_of_derive::MallocSizeOf;
+use servo_config::pref;
 use style::Zero;
 use style::color::AbsoluteColor;
 use style::computed_values::direction::T as Direction;
@@ -18,14 +22,13 @@ use style::properties::ComputedValues;
 use style::properties::longhands::backface_visibility::computed_value::T as BackfaceVisiblity;
 use style::properties::longhands::box_sizing::computed_value::T as BoxSizing;
 use style::properties::longhands::column_span::computed_value::T as ColumnSpan;
-use style::properties::style_structs::Border;
 use style::servo::selector_parser::PseudoElement;
 use style::values::CSSFloat;
 use style::values::computed::basic_shape::ClipPath;
 use style::values::computed::image::Image as ComputedImageLayer;
 use style::values::computed::{
-    BorderSideWidth, BorderStyle, Color, Inset, ItemPlacement, LengthPercentage, Margin,
-    SelfAlignment, TextWrapMode, WhiteSpaceCollapse,
+    BorderSideWidth, BorderStyle, Inset, ItemPlacement, LengthPercentage, Margin, SelfAlignment,
+    TextWrapMode, TopLayer, WhiteSpaceCollapse,
 };
 use style::values::generics::box_::Perspective;
 use style::values::generics::position::{GenericAspectRatio, PreferredRatio};
@@ -36,6 +39,7 @@ use unicode_bidi::Level;
 use webrender_api as wr;
 use webrender_api::units::LayoutTransform;
 
+use crate::containing_block::{ContainingBlock, IndefiniteContainingBlock};
 use crate::dom_traversal::{Contents, NodeAndStyleInfo};
 use crate::fragment_tree::FragmentFlags;
 use crate::geom::{
@@ -44,7 +48,6 @@ use crate::geom::{
 };
 use crate::sizing::{Size, Sizes};
 use crate::table::TableLayoutStyle;
-use crate::{ContainingBlock, IndefiniteContainingBlock};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Display {
@@ -77,32 +80,37 @@ impl DisplayGeneratingBox {
         contents: &Contents,
         info: &NodeAndStyleInfo,
     ) -> Self {
-        // From <https://www.w3.org/TR/css-display-3/#layout-specific-display>:
-        // > When the display property of a replaced element computes to one of
-        // > the layout-internal values, it is handled as having a used value of
-        // > inline.
-        if matches!(self, Self::LayoutInternal(_)) && contents.is_replaced() {
-            Self::OutsideInside {
+        if matches!(contents, Contents::NonReplaced(_)) {
+            return *self;
+        }
+        // The spec quotes below only mention replaced elements, but browsers agree
+        // that they also apply to widgets.
+        match self {
+            // From <https://www.w3.org/TR/css-display-3/#layout-specific-display>:
+            // > When the `display` property of a replaced element computes to one of
+            // > the layout-internal values, it is handled as having a used value of
+            // > `inline`.
+            // Note that `inline` actually behaves as `inline-block` (see below).
+            Self::LayoutInternal(_) => Self::OutsideInside {
                 outside: DisplayOutside::Inline,
-                inside: DisplayInside::Flow {
+                inside: DisplayInside::FlowRoot {
                     is_list_item: false,
                 },
-            }
-        } else if matches!(contents, Contents::Widget(_)) {
-            // <https://html.spec.whatwg.org/multipage/#form-controls>
-            // Widgets should establish an independent formatting context. Therefore,
-            // replace a `flow` inner display type with `flow-root`, or just use
-            // `flow-root` unconditionally, depending on the element.
+            },
+            // From <https://www.w3.org/TR/css-display-3/#replaced-element>:
+            // > Replaced elements always establish an independent formatting context.
+            // Therefore, replace a `flow` inner display type with `flow-root`,
+            // or just use `flow-root` unconditionally, depending on the element.
             // Also, prevent it from being a list item, like Blink and WebKit, but
-            // unlike Gecko. See https://github.com/w3c/csswg-drafts/issues/14187
-            if let DisplayGeneratingBox::OutsideInside { outside, inside } = self &&
-                (matches!(
+            // unlike Gecko. See <https://github.com/w3c/csswg-drafts/issues/14187>
+            Self::OutsideInside { outside, inside }
+                if matches!(
                     inside,
                     DisplayInside::Flow { .. } | DisplayInside::FlowRoot { .. }
                 ) || info.node.type_id() !=
                     Some(LayoutNodeType::Element(
                         LayoutElementType::HTMLButtonElement,
-                    )))
+                    )) =>
             {
                 DisplayGeneratingBox::OutsideInside {
                     outside: *outside,
@@ -110,11 +118,8 @@ impl DisplayGeneratingBox {
                         is_list_item: false,
                     },
                 }
-            } else {
-                *self
-            }
-        } else {
-            *self
+            },
+            _ => *self,
         }
     }
 }
@@ -263,22 +268,25 @@ impl BorderStyleColor {
         Self { style, color }
     }
 
-    pub(crate) fn from_border(
-        border: &Border,
-        current_color: &AbsoluteColor,
-    ) -> PhysicalSides<Self> {
-        let resolve = |color: &Color| color.resolve_to_absolute(current_color);
+    pub(crate) fn from_style(style: &ComputedValues) -> PhysicalSides<Self> {
+        let border = style.get_border();
         PhysicalSides::<Self>::new(
-            Self::new(border.border_top_style, resolve(&border.border_top_color)),
+            Self::new(
+                border.border_top_style,
+                style.resolve_color(&border.border_top_color),
+            ),
             Self::new(
                 border.border_right_style,
-                resolve(&border.border_right_color),
+                style.resolve_color(&border.border_right_color),
             ),
             Self::new(
                 border.border_bottom_style,
-                resolve(&border.border_bottom_color),
+                style.resolve_color(&border.border_bottom_color),
             ),
-            Self::new(border.border_left_style, resolve(&border.border_left_color)),
+            Self::new(
+                border.border_left_style,
+                style.resolve_color(&border.border_left_color),
+            ),
         )
     }
 
@@ -363,9 +371,14 @@ pub(crate) trait ComputedValuesExt {
         &self,
         fragment_flags: FragmentFlags,
     ) -> bool;
+    fn in_top_layer(&self) -> bool;
     fn preferred_aspect_ratio(
         &self,
         natural_aspect_ratio: Option<CSSFloat>,
+        padding_border_sums: &LogicalVec2<Au>,
+    ) -> Option<AspectRatio>;
+    fn preferred_aspect_ratio_for_non_replaced(
+        &self,
         padding_border_sums: &LogicalVec2<Au>,
     ) -> Option<AspectRatio>;
     fn background_is_transparent(&self) -> bool;
@@ -387,6 +400,8 @@ pub(crate) trait ComputedValuesExt {
     /// Whether or not this style causes conditional hanging in inline layout
     /// i.e. if it is `white-space-collapse: preserve` and `text-wrap-mode: wrap`.
     fn white_space_may_hang_conditionally(&self) -> bool;
+    /// Get the [`FontMetricsType`] for these [`ComputedValues`] based on the writing mode.
+    fn font_metrics_type(&self) -> FontMetricsType;
 }
 
 impl ComputedValuesExt for ComputedValues {
@@ -395,11 +410,18 @@ impl ComputedValuesExt for ComputedValues {
             match inset {
                 Inset::LengthPercentage(v) => LengthPercentageOrAuto::LengthPercentage(v),
                 Inset::Auto => LengthPercentageOrAuto::Auto,
-                Inset::AnchorFunction(_) => unreachable!("anchor() should be disabled"),
-                Inset::AnchorSizeFunction(_) => unreachable!("anchor-size() should be disabled"),
-                Inset::AnchorContainingCalcFunction(_) => {
-                    unreachable!("anchor() and anchor-size() should be disabled")
-                },
+                // TODO(#50272): Resolve anchors and use anchor position
+                Inset::AnchorFunction(function) => function
+                    .fallback
+                    .as_ref()
+                    .map_or(LengthPercentageOrAuto::Auto, convert),
+                // TODO(#50272): Resolve anchors and use anchor size
+                Inset::AnchorSizeFunction(function) => function
+                    .fallback
+                    .as_ref()
+                    .map_or(LengthPercentageOrAuto::Auto, convert),
+                // TODO(#50272): Resolve anchors and use anchor size in calculation
+                Inset::AnchorContainingCalcFunction(_) => LengthPercentageOrAuto::Auto,
             }
         }
         let position = self.get_position();
@@ -505,20 +527,26 @@ impl ComputedValuesExt for ComputedValues {
         &self,
         containing_block_writing_mode: WritingMode,
     ) -> LogicalSides<BorderStyleColor> {
-        let current_color = self.get_color();
         LogicalSides::from_physical(
-            &BorderStyleColor::from_border(self.get_border(), current_color),
+            &BorderStyleColor::from_style(self),
             containing_block_writing_mode,
         )
     }
 
     fn physical_margin(&self) -> PhysicalSides<LengthPercentageOrAuto<'_>> {
         fn convert(inset: &Margin) -> LengthPercentageOrAuto<'_> {
+            static ZERO: LazyLock<LengthPercentage> = LazyLock::new(LengthPercentage::zero);
             match inset {
                 Margin::LengthPercentage(v) => LengthPercentageOrAuto::LengthPercentage(v),
                 Margin::Auto => LengthPercentageOrAuto::Auto,
-                Margin::AnchorSizeFunction(_) | Margin::AnchorContainingCalcFunction(_) => {
-                    unreachable!("anchor-size() should be disabled")
+                // TODO(#50272): Resolve anchors and use anchor size
+                Margin::AnchorSizeFunction(function) => function
+                    .fallback
+                    .as_ref()
+                    .map_or_else(|| LengthPercentageOrAuto::LengthPercentage(&ZERO), convert),
+                // TODO(#50272): Resolve anchors and use anchor size in calculation
+                Margin::AnchorContainingCalcFunction(_) => {
+                    LengthPercentageOrAuto::LengthPercentage(&ZERO)
                 },
             }
         }
@@ -889,6 +917,14 @@ impl ComputedValuesExt for ComputedValues {
             return true;
         }
 
+        // From <https://drafts.csswg.org/css-position-4/#top-styling>
+        // > Every element rendered in the top layer, as well as its corresponding ::backdrop
+        // > pseudo-element, are rendered with the following qualities:
+        // > - It generates a new stacking context.
+        if self.in_top_layer() {
+            return true;
+        }
+
         // TODO: We need to handle CSS Contain here.
         false
     }
@@ -979,8 +1015,33 @@ impl ComputedValuesExt for ComputedValues {
             return true;
         }
 
+        // This ensures that widget descendants elements cannot escape a replaced ancestors. Widget
+        // contents are outside of the CSS formatting model and should never be positioned with
+        // ancestors as their containing blocks.
+        if fragment_flags.contains(FragmentFlags::IS_REPLACED) {
+            return true;
+        }
+
         // TODO: We need to handle CSS Contain here.
         false
+    }
+
+    /// Return true if this style indicates that a box should be in the top layer.
+    fn in_top_layer(&self) -> bool {
+        *self.get__servo_top_layer() == TopLayer::Auto
+    }
+
+    /// Resolve the preferred aspect ratio for a box that doesn't have a natural
+    /// aspect ratio.
+    fn preferred_aspect_ratio_for_non_replaced(
+        &self,
+        padding_border_sums: &LogicalVec2<Au>,
+    ) -> Option<AspectRatio> {
+        if pref!(layout_css_aspect_ratio_enabled) {
+            self.preferred_aspect_ratio(None, padding_border_sums)
+        } else {
+            None
+        }
     }
 
     /// Resolve the preferred aspect ratio according to the given natural aspect
@@ -1160,6 +1221,14 @@ impl ComputedValuesExt for ComputedValues {
         *self.get_white_space_collapse() == WhiteSpaceCollapse::Preserve &&
             *self.get_text_wrap_mode() == TextWrapMode::Wrap
     }
+
+    fn font_metrics_type(&self) -> FontMetricsType {
+        if self.writing_mode.is_horizontal() || self.writing_mode.is_sideways() {
+            FontMetricsType::Horizontal
+        } else {
+            FontMetricsType::Vertical
+        }
+    }
 }
 
 pub(crate) enum LayoutStyle<'a> {
@@ -1185,18 +1254,7 @@ impl LayoutStyle<'_> {
         &self,
         containing_block: &IndefiniteContainingBlock,
     ) -> ContentBoxSizesAndPBM {
-        // <https://drafts.csswg.org/css-sizing-3/#cyclic-percentage-contribution>
-        // If max size properties or preferred size properties are set to a value containing
-        // indefinite percentages, we treat the entire value as the initial value of the property.
-        // However, for min size properties, as well as for margins and paddings,
-        // we instead resolve indefinite percentages against zero.
-        let containing_block_size_or_zero =
-            containing_block.size.map(|value| value.unwrap_or_default());
         let writing_mode = containing_block.style.writing_mode;
-        let pbm = self.padding_border_margin_with_writing_mode_and_containing_block_inline_size(
-            writing_mode,
-            containing_block_size_or_zero.inline,
-        );
         let style = self.style();
         let box_size = style.box_size(writing_mode);
         let min_size = style.min_box_size(writing_mode);
@@ -1222,13 +1280,44 @@ impl LayoutStyle<'_> {
             depends_on_block_constraints(&max_size.block) ||
             style.depends_on_block_constraints_due_to_relative_positioning(writing_mode);
 
-        let box_size = box_size.map_with(&containing_block.size, |size, basis| {
+        // <https://quirks.spec.whatwg.org/#the-percentage-height-calculation-quirk>
+        // In quirks mode, in order to resolve percentages, if the actual containing block had an
+        // indefinite block size, we can instead resolve against some further ancestor.
+        // However, the spec says to only apply the quirk if `height` is set to a `<percentage>`.
+        // TODO: What to do in a vertical writing mode? Blink and WebKit still apply the quirk
+        // to the block axis. Gecko doesn't. See <https://github.com/whatwg/quirks/issues/62>.
+        // TODO: Blink and WebKit only require a percentage on the preferred sizing property
+        // for replaced elements. Non-replaced elements always have the quirk.
+        // TODO: Blink and WebKit consider that a `calc()` that contains a percentage fulfills
+        // the percentage requirement. See <https://github.com/whatwg/quirks/issues/48>.
+        let containing_block_size = LogicalVec2 {
+            inline: containing_block.size.inline_size,
+            block: if box_size.block.to_percentage().is_some() {
+                containing_block.maybe_quirky_block_size()
+            } else {
+                containing_block.block_size()
+            },
+        };
+
+        // <https://drafts.csswg.org/css-sizing-3/#cyclic-percentage-contribution>
+        // If max size properties or preferred size properties are set to a value containing
+        // indefinite percentages, we treat the entire value as the initial value of the property.
+        // However, for min size properties, as well as for margins and paddings,
+        // we instead resolve indefinite percentages against zero.
+        let containing_block_size_or_zero =
+            containing_block_size.map(|value| value.unwrap_or_default());
+        let pbm = self.padding_border_margin_with_writing_mode_and_containing_block_inline_size(
+            writing_mode,
+            containing_block_size_or_zero.inline,
+        );
+
+        let box_size = box_size.map_with(&containing_block_size, |size, basis| {
             size.resolve_percentages_for_preferred(*basis)
         });
         let content_box_size = style.content_box_size_for_box_size(box_size, &pbm);
         let min_size = min_size.percentages_relative_to_basis(&containing_block_size_or_zero);
         let content_min_box_size = style.content_min_box_size_for_min_size(min_size, &pbm);
-        let max_size = max_size.map_with(&containing_block.size, |size, basis| {
+        let max_size = max_size.map_with(&containing_block_size, |size, basis| {
             size.resolve_percentages_for_max(*basis)
         });
         let content_max_box_size = style.content_max_box_size_for_max_size(max_size, &pbm);
@@ -1257,7 +1346,7 @@ impl LayoutStyle<'_> {
     ) -> PaddingBorderMargin {
         self.padding_border_margin_with_writing_mode_and_containing_block_inline_size(
             containing_block.style.writing_mode,
-            containing_block.size.inline,
+            containing_block.inline_size(),
         )
     }
 
@@ -1370,6 +1459,7 @@ impl From<stylo::Display> for Display {
                 };
                 return Display::GeneratingBox(DisplayGeneratingBox::LayoutInternal(internal));
             },
+            stylo::DisplayOutside::InternalRuby => unreachable!("Should be disabled behind a pref"),
             // This should not be a value of DisplayInside, but oh well
             // special-case display: contents because we still want it to work despite the early return
             stylo::DisplayOutside::None if inside == stylo::DisplayInside::Contents => {
@@ -1387,7 +1477,6 @@ impl From<stylo::Display> for Display {
             },
             stylo::DisplayInside::Flex => DisplayInside::Flex,
             stylo::DisplayInside::Grid => DisplayInside::Grid,
-            stylo::DisplayInside::GridLanes => unreachable!("Should be disabled behind a pref"),
             stylo::DisplayInside::Table => DisplayInside::Table,
 
             // These should not be values of DisplayInside, but oh well
@@ -1401,6 +1490,16 @@ impl From<stylo::Display> for Display {
             stylo::DisplayInside::TableFooterGroup |
             stylo::DisplayInside::TableRow |
             stylo::DisplayInside::TableCell => unreachable!("Internal DisplayInside found"),
+
+            stylo::DisplayInside::GridLanes |
+            stylo::DisplayInside::Ruby |
+            stylo::DisplayInside::RubyBase |
+            stylo::DisplayInside::RubyBaseContainer |
+            stylo::DisplayInside::RubyText |
+            stylo::DisplayInside::RubyTextContainer |
+            stylo::DisplayInside::WebkitBox => {
+                unreachable!("Should be disabled behind a pref")
+            },
         };
         Display::GeneratingBox(DisplayGeneratingBox::OutsideInside { outside, inside })
     }

@@ -2,9 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::HashMap;
 use std::rc::Rc;
+#[cfg(target_os = "android")]
 use std::sync::atomic::AtomicU64;
 use std::time::SystemTime;
 
@@ -33,11 +34,25 @@ pub(crate) fn new_window_url() -> Url {
     crate::home::new_window_url()
 }
 
+/// The bookmarks page opened from the application menu.
+pub(crate) const BOOKMARKS_URL: &str = "about:bookmarks";
+
+pub(crate) fn bookmarks_url() -> Url {
+    Url::parse(BOOKMARKS_URL).expect("Should always be able to parse 'about:bookmarks' as URL")
+}
+
 /// The history page opened from the application menu.
 pub(crate) const HISTORY_URL: &str = "about:history";
 
 pub(crate) fn history_url() -> Url {
     Url::parse(HISTORY_URL).expect("Should always be able to parse 'about:history' as URL")
+}
+
+/// The downloads page opened from the application menu.
+pub(crate) const DOWNLOADS_URL: &str = "about:downloads";
+
+pub(crate) fn downloads_url() -> Url {
+    Url::parse(DOWNLOADS_URL).expect("Should always be able to parse 'about:downloads' as URL")
 }
 
 /// The settings page opened from the application menu.
@@ -103,6 +118,7 @@ pub(crate) const MIN_WINDOW_INNER_SIZE: DeviceIntSize = DeviceIntSize::new(100, 
 /// How many closed tabs a window remembers for Reopen Closed Tab.
 const MAX_CLOSED_WEBVIEWS: usize = 25;
 
+#[cfg(target_os = "android")]
 static SERVOSHELL_WINDOW_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, PartialOrd, Ord)]
@@ -121,7 +137,7 @@ impl From<u32> for ServoShellWindowId {
 }
 
 impl ServoShellWindowId {
-    #[cfg_attr(not(any(target_os = "android", target_env = "ohos")), expect(unused))]
+    #[cfg(target_os = "android")]
     pub(crate) fn next() -> ServoShellWindowId {
         ServoShellWindowId(SERVOSHELL_WINDOW_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
     }
@@ -135,7 +151,7 @@ impl ServoShellWindowId {
 
 pub(crate) struct ServoShellWindow {
     /// The [`WebView`]s that have been added to this window.
-    pub(crate) webview_collection: RefCell<WebViewCollection>,
+    webview_collection: RefCell<WebViewCollection>,
     /// A handle to the [`PlatformWindow`] that servoshell is rendering in.
     platform_window: Rc<dyn PlatformWindow>,
     /// Whether or not this window should be closed at the end of the spin of the next event loop.
@@ -253,9 +269,18 @@ impl ServoShellWindow {
         self.platform_window().rendering_context().present();
     }
 
-    /// Whether or not this [`ServoShellWindow`] has any [`WebView`]s.
+    /// Used on Android and OpenHarmony, where an empty webview is restored
+    /// unless a close was requested. Desktop goes through [`Self::should_close`].
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    pub(crate) fn is_close_scheduled(&self) -> bool {
+        self.close_scheduled.get()
+    }
+
+    /// The window should go away when its last webview closed, or when a close
+    /// was requested explicitly. Desktop uses this so `window.close()` exits.
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
     pub(crate) fn should_close(&self) -> bool {
-        self.webview_collection.borrow().is_empty() || self.close_scheduled.get()
+        self.webviews().is_empty() || self.close_scheduled.get()
     }
 
     pub(crate) fn webview_by_id(&self, id: WebViewId) -> Option<WebView> {
@@ -292,11 +317,18 @@ impl ServoShellWindow {
 
     /// Returns all [`WebView`]s in creation order.
     pub(crate) fn webviews(&self) -> Vec<(WebViewId, WebView)> {
-        self.webview_collection
-            .borrow()
+        self.webview_collection()
             .all_in_creation_order()
             .map(|(id, webview)| (id, webview.clone()))
             .collect()
+    }
+
+    pub(crate) fn webview_collection(&self) -> Ref<'_, WebViewCollection> {
+        self.webview_collection.borrow()
+    }
+
+    pub(crate) fn webview_collection_mut(&self) -> RefMut<'_, WebViewCollection> {
+        self.webview_collection.borrow_mut()
     }
 
     pub(crate) fn activate_webview(&self, webview_id: WebViewId) {
@@ -443,6 +475,15 @@ impl ServoShellWindow {
     }
 
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
+    pub(crate) fn set_accessibility_active(self: &Rc<Self>, active: bool) {
+        for (_, webview) in self.webviews() {
+            // Activate accessibility in the WebView.
+            // There are two sites like this; this is the a11y activation site.
+            webview.set_accessibility_active(active);
+        }
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
     pub(crate) fn hidpi_scale_factor_changed(&self) {
         let new_scale_factor = self.platform_window.hidpi_scale_factor();
         for webview in self.webview_collection.borrow().values() {
@@ -515,6 +556,11 @@ impl ServoShellWindow {
                     };
                     if let Some(active_webview) = self.active_webview() {
                         active_webview.load(url.into_url());
+                    } else {
+                        self.create_and_activate_toplevel_webview(
+                            state.clone(),
+                            TopLevelWebViewCreationRequest::WithUrl(url.into_url()),
+                        );
                     }
                 },
                 UserInterfaceCommand::GoInNewTab(location) => {

@@ -25,7 +25,9 @@ use crate::dom_traversal::{
 };
 use crate::flow::float::FloatBox;
 use crate::flow::same_formatting_context_block::SameFormattingContextBlock;
-use crate::flow::{BlockContainer, BlockFormattingContext, BlockLevelBox};
+use crate::flow::{
+    BlockContainer, BlockFormattingContext, BlockFormattingContextKind, BlockLevelBox,
+};
 use crate::formatting_contexts::{
     IndependentFormattingContext, IndependentFormattingContextContents,
 };
@@ -42,21 +44,23 @@ impl BlockFormattingContext {
         contents: NonReplacedContents,
         propagated_data: PropagatedBoxTreeData,
         is_list_item: bool,
+        kind: BlockFormattingContextKind,
     ) -> Self {
-        Self::from_block_container(BlockContainer::construct(
-            context,
-            info,
-            contents,
-            propagated_data,
-            is_list_item,
-        ))
+        Self::from_block_container(
+            BlockContainer::construct(context, info, contents, propagated_data, is_list_item),
+            kind,
+        )
     }
 
-    pub(crate) fn from_block_container(contents: BlockContainer) -> Self {
+    pub(crate) fn from_block_container(
+        contents: BlockContainer,
+        kind: BlockFormattingContextKind,
+    ) -> Self {
         let contains_floats = contents.contains_floats();
         Self {
             contents,
             contains_floats,
+            kind,
         }
     }
 }
@@ -816,6 +820,7 @@ impl BlockLevelJob<'_> {
                 let block_formatting_context = BlockFormattingContext {
                     contents: block_container,
                     contains_floats: false,
+                    kind: BlockFormattingContextKind::new(info),
                 };
                 ArcRefCell::new(BlockLevelBox::OutsideMarker(OutsideMarker {
                     context: IndependentFormattingContext::new(

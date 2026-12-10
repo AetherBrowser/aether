@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::default::Default;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name};
@@ -10,6 +11,7 @@ use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use pixels::RasterImage;
 use script_bindings::cell::DomRefCell;
+use script_bindings::dom::UnrootedDom;
 use servo_arc::Arc;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 
@@ -58,9 +60,9 @@ impl HTMLObjectElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLObjectElement> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLObjectElement::new_inherited(
+            Rc::new(HTMLObjectElement::new_inherited(
                 local_name, prefix, document,
             )),
             document,
@@ -168,6 +170,13 @@ impl Validatable for HTMLObjectElement {
             .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
     }
 
+    fn satisfies_constraints(&self) -> bool {
+        let Some(validity_state) = self.validity_state.get() else {
+            return true;
+        };
+        validity_state.invalid_flags().is_empty()
+    }
+
     fn is_instance_validatable(&self, _no_gc: &NoGC) -> bool {
         // https://html.spec.whatwg.org/multipage/#the-object-element%3Abarred-from-constraint-validation
         false
@@ -231,6 +240,10 @@ impl VirtualMethods for HTMLObjectElement {
 impl FormControl for HTMLObjectElement {
     fn form_owner(&self) -> Option<DomRoot<HTMLFormElement>> {
         self.form_owner.get()
+    }
+
+    fn form_owner_unrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, HTMLFormElement>> {
+        self.form_owner.get_unrooted(no_gc)
     }
 
     fn set_form_owner(&self, _cx: &mut JSContext, form: Option<&HTMLFormElement>) {

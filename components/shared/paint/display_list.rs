@@ -220,6 +220,18 @@ pub struct ReferenceFrameNodeInfo {
     pub kind: ReferenceFrameKind,
 }
 
+/// Returns the minimum and maximum allowed scroll offsets for a scroll container,
+/// given its scrolling area and scrollport rectangles.
+pub fn scroll_range_for_scrolling_area_and_scrollport(
+    scrolling_area: &LayoutRect,
+    scrollport: &LayoutRect,
+) -> (LayoutVector2D, LayoutVector2D) {
+    (
+        (scrolling_area.min - scrollport.min).min(LayoutVector2D::zero()),
+        (scrolling_area.max - scrollport.max).max(LayoutVector2D::zero()),
+    )
+}
+
 /// Data stored for nodes in the [ScrollTree] that actually scroll,
 /// as opposed to reference frames and sticky nodes which do not.
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -228,10 +240,14 @@ pub struct ScrollableNodeInfo {
     /// it between successive re-layouts.
     pub external_id: ExternalScrollId,
 
-    /// The content rectangle for this scroll node;
+    /// The content rectangle for this scroll node. Also called "scrolling area"
+    /// or "scrollable overflow rectangle".
+    /// <https://www.w3.org/TR/cssom-view-1/#scrolling-area>
+    /// <https://www.w3.org/TR/css-overflow-3/#scrollable-overflow-rectangle>
     pub content_rect: LayoutRect,
 
-    /// The clip rectange for this scroll node.
+    /// The clip rectange (scrollport) for this scroll node.
+    /// <https://www.w3.org/TR/css-overflow-3/#scrollport>
     pub clip_rect: LayoutRect,
 
     /// Whether this `ScrollableNode` is sensitive to input events.
@@ -252,6 +268,10 @@ pub struct ScrollableNodeInfo {
 }
 
 impl ScrollableNodeInfo {
+    fn scroll_range(&self) -> (LayoutVector2D, LayoutVector2D) {
+        scroll_range_for_scrolling_area_and_scrollport(&self.content_rect, &self.clip_rect)
+    }
+
     fn scroll_to_offset(
         &mut self,
         new_offset: LayoutVector2D,
@@ -263,15 +283,14 @@ impl ScrollableNodeInfo {
             return None;
         }
 
-        let scrollable_size = self.scrollable_size();
         let original_layer_scroll_offset = self.offset;
-
-        if scrollable_size.width > 0. && self.scroll_sensitivity.x.contains(context) {
-            self.offset.x = new_offset.x.clamp(0.0, scrollable_size.width);
+        let (min_scroll_range, max_scroll_range) = self.scroll_range();
+        if min_scroll_range.x != max_scroll_range.x && self.scroll_sensitivity.x.contains(context) {
+            self.offset.x = new_offset.x.clamp(min_scroll_range.x, max_scroll_range.x);
         }
 
-        if scrollable_size.height > 0. && self.scroll_sensitivity.y.contains(context) {
-            self.offset.y = new_offset.y.clamp(0.0, scrollable_size.height);
+        if min_scroll_range.y != max_scroll_range.y && self.scroll_sensitivity.y.contains(context) {
+            self.offset.y = new_offset.y.clamp(min_scroll_range.y, max_scroll_range.y);
         }
 
         if self.offset != original_layer_scroll_offset {
@@ -293,38 +312,34 @@ impl ScrollableNodeInfo {
             return None;
         }
 
+        let (min_scroll_range, max_scroll_range) = self.scroll_range();
         let delta = match scroll_location {
             ScrollLocation::Delta(delta) => delta,
             ScrollLocation::Start => {
-                if self.offset.y.round() <= 0.0 {
+                let start = min_scroll_range.y;
+                if self.offset.y.round() <= start {
                     // Nothing to do on this layer.
                     return None;
                 }
 
-                self.offset.y = 0.0;
+                self.offset.y = start;
                 self.offset_changed.set(true);
                 return Some(self.offset);
             },
             ScrollLocation::End => {
-                let end_pos = self.scrollable_size().height;
-                if self.offset.y.round() >= end_pos {
+                let end = max_scroll_range.y;
+                if self.offset.y.round() >= end {
                     // Nothing to do on this layer.
                     return None;
                 }
 
-                self.offset.y = end_pos;
+                self.offset.y = end;
                 self.offset_changed.set(true);
                 return Some(self.offset);
             },
         };
 
         self.scroll_to_offset(self.offset + delta, context)
-    }
-}
-
-impl ScrollableNodeInfo {
-    fn scrollable_size(&self) -> LayoutSize {
-        self.content_rect.size() - self.clip_rect.size()
     }
 }
 
@@ -574,14 +589,14 @@ impl ScrollTree {
         external_id: ExternalScrollId,
     ) -> Option<(TouchAction, bool, bool)> {
         let node_id = self.node_with_external_scroll_node_id(external_id)?;
-        let SpatialTreeNodeInfo::Scroll(info) = &self.get_node(node_id).info else {
+        let SpatialTreeNodeInfo::Scroll(scroll_node_info) = &self.get_node(node_id).info else {
             return None;
         };
-        let scrollable_size = info.scrollable_size();
+        let (min_scroll_range, max_scroll_range) = scroll_node_info.scroll_range();
         Some((
-            info.touch_action,
-            scrollable_size.width > 0.,
-            scrollable_size.height > 0.,
+            scroll_node_info.touch_action,
+            min_scroll_range.x != max_scroll_range.x,
+            min_scroll_range.y != max_scroll_range.y,
         ))
     }
 
@@ -1016,6 +1031,11 @@ pub struct PaintDisplayListInfo {
     /// The WebRender [PipelineId] of this display list.
     pub pipeline_id: PipelineId,
 
+    /// A map of `<iframe>` [`PipelineId`]s to their rectangle and containing [`ScrollTreeNodeId`].
+    /// This can be used to translate from coordinates within an `<iframe>` to root WebView
+    /// coordinates.
+    pub iframes: FxHashMap<PipelineId, (ScrollTreeNodeId, LayoutRect)>,
+
     /// The [`ViewportDetails`] that describe the viewport in the script/layout thread at
     /// the time this display list was created.
     pub viewport_details: ViewportDetails,
@@ -1068,7 +1088,7 @@ impl PaintDisplayListInfo {
     /// and scroll frame already added to the scroll tree.
     pub fn new(
         viewport_details: ViewportDetails,
-        content_size: LayoutSize,
+        content_rect: LayoutRect,
         pipeline_id: PipelineId,
         epoch: Epoch,
         viewport_scroll_sensitivity: AxesScrollSensitivity,
@@ -1089,7 +1109,7 @@ impl PaintDisplayListInfo {
             Some(root_reference_frame_id),
             SpatialTreeNodeInfo::Scroll(ScrollableNodeInfo {
                 external_id: ExternalScrollId(0, pipeline_id),
-                content_rect: LayoutRect::from_origin_and_size(LayoutPoint::zero(), content_size),
+                content_rect,
                 clip_rect: LayoutRect::from_origin_and_size(
                     LayoutPoint::zero(),
                     viewport_details.layout_size(),
@@ -1103,8 +1123,9 @@ impl PaintDisplayListInfo {
 
         PaintDisplayListInfo {
             pipeline_id,
+            iframes: Default::default(),
             viewport_details,
-            content_size,
+            content_size: content_rect.size(),
             epoch,
             scroll_tree,
             root_reference_frame_id,

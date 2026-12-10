@@ -6,7 +6,6 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use arrayvec::ArrayVec;
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use pixels::Snapshot;
@@ -15,30 +14,25 @@ use script_bindings::codegen::GenericBindings::WebGPUBinding::{
     GPUDeviceMethods, GPUTextureFormat, GPUTextureUsageConstants,
 };
 use script_bindings::reflector::{Reflector, reflect_weak_referenceable_dom_object};
+use script_bindings::trace::RootedTraceableBox;
 use script_webgpu::gpuconvert::convert_texture_descriptor;
 use servo_base::{Epoch, generic_channel};
-use webgpu_traits::{
-    ContextConfiguration, PRESENTATION_BUFFER_COUNT, PendingTexture, WebGPU, WebGPUContextId,
-    WebGPURequest, id,
-};
+use webgpu_traits::{ContextConfiguration, PendingTexture, WebGPU, WebGPUContextId, WebGPURequest};
 use webrender_api::{ImageFormat, ImageKey};
 
 use super::gputexture::GPUTexture;
 use crate::canvas_context::{CanvasContext, CanvasHelpers, HTMLCanvasElementOrOffscreenCanvas};
-use crate::dom::bindings::codegen::Bindings::GPUCanvasContextBinding::GPUCanvasContextMethods;
 use crate::dom::bindings::codegen::Bindings::WebGPUBinding::GPUTexture_Binding::GPUTextureMethods;
 use crate::dom::bindings::codegen::Bindings::WebGPUBinding::{
-    GPUCanvasAlphaMode, GPUCanvasConfiguration as RootedGPUCanvasConfiguration, GPUExtent3D,
+    GPUCanvasAlphaMode, GPUCanvasConfiguration, GPUCanvasContextMethods, GPUExtent3D,
     GPUExtent3DDict, GPUObjectDescriptorBase, GPUTextureDescriptor, GPUTextureDimension,
 };
 use crate::dom::bindings::codegen::UnionTypes::HTMLCanvasElementOrOffscreenCanvas as RootedHTMLCanvasElementOrOffscreenCanvas;
 use crate::dom::bindings::error::{Error, Fallible};
-use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::USVString;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::htmlcanvaselement::HTMLCanvasElement;
-use crate::dom::webgpu::gpudevice::GPUDevice;
 
 /// <https://gpuweb.github.io/gpuweb/#supported-context-formats>
 fn supported_context_format(format: GPUTextureFormat) -> bool {
@@ -70,40 +64,6 @@ impl Drop for DroppableGPUCanvasContext {
     }
 }
 
-#[derive(JSTraceable, MallocSizeOf)]
-#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
-struct GPUCanvasConfiguration {
-    alpha_mode: GPUCanvasAlphaMode,
-    device: Dom<GPUDevice>,
-    format: GPUTextureFormat,
-    usage: u32,
-    view_formats: Vec<GPUTextureFormat>,
-}
-
-impl From<&RootedGPUCanvasConfiguration> for GPUCanvasConfiguration {
-    fn from(value: &RootedGPUCanvasConfiguration) -> GPUCanvasConfiguration {
-        GPUCanvasConfiguration {
-            alpha_mode: value.alphaMode,
-            device: value.device.as_traced(),
-            format: value.format,
-            usage: value.usage,
-            view_formats: value.viewFormats.clone(),
-        }
-    }
-}
-
-impl GPUCanvasConfiguration {
-    fn root(&self) -> RootedGPUCanvasConfiguration {
-        RootedGPUCanvasConfiguration {
-            alphaMode: self.alpha_mode,
-            device: self.device.as_rooted(),
-            format: self.format,
-            usage: self.usage,
-            viewFormats: self.view_formats.clone(),
-        }
-    }
-}
-
 #[dom_struct]
 pub(crate) struct GPUCanvasContext {
     reflector_: Reflector,
@@ -123,22 +83,13 @@ pub(crate) struct GPUCanvasContext {
 
 impl GPUCanvasContext {
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    fn new_inherited(
-        global: &GlobalScope,
-        canvas: HTMLCanvasElementOrOffscreenCanvas,
-        channel: WebGPU,
-    ) -> Self {
+    fn new_inherited(canvas: HTMLCanvasElementOrOffscreenCanvas, channel: WebGPU) -> Self {
         let (sender, receiver) = generic_channel::channel().unwrap();
         let size = canvas.size().cast().cast_unit();
-        let mut buffer_ids = ArrayVec::<id::BufferId, PRESENTATION_BUFFER_COUNT>::new();
-        for _ in 0..PRESENTATION_BUFFER_COUNT {
-            buffer_ids.push(global.wgpu_id_hub().create_buffer_id());
-        }
-        if let Err(error) = channel.0.send(WebGPURequest::CreateContext {
-            buffer_ids,
-            size,
-            sender,
-        }) {
+        if let Err(error) = channel
+            .0
+            .send(WebGPURequest::CreateContext { size, sender })
+        {
             warn!("Failed to send CreateContext ({error:?})");
         }
         let context_id = receiver.recv().unwrap();
@@ -166,7 +117,6 @@ impl GPUCanvasContext {
         reflect_weak_referenceable_dom_object(
             cx,
             Rc::new(GPUCanvasContext::new_inherited(
-                global,
                 HTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(Dom::from_ref(canvas)),
                 channel,
             )),
@@ -214,7 +164,7 @@ impl GPUCanvasContext {
     /// <https://gpuweb.github.io/gpuweb/#abstract-opdef-gputexturedescriptor-for-the-canvas-and-configuration>
     fn texture_descriptor_for_canvas_and_configuration(
         &self,
-        configuration: &RootedGPUCanvasConfiguration,
+        configuration: &GPUCanvasConfiguration,
     ) -> GPUTextureDescriptor {
         let size = self.size();
         GPUTextureDescriptor {
@@ -278,23 +228,21 @@ impl GPUCanvasContext {
         let configuration = self.configuration.borrow();
         let configuration = configuration.as_ref()?;
         Some(ContextConfiguration {
-            device_id: configuration.device.id().0,
-            queue_id: configuration.device.queue_id().0,
+            device: configuration.device.id().0,
+            queue: configuration.device.queue_id().0,
             format: match configuration.format {
                 GPUTextureFormat::Bgra8unorm => ImageFormat::BGRA8,
                 GPUTextureFormat::Rgba8unorm => ImageFormat::RGBA8,
                 _ => unreachable!("Configure method should set valid texture format"),
             },
-            is_opaque: matches!(configuration.alpha_mode, GPUCanvasAlphaMode::Opaque),
+            is_opaque: matches!(configuration.alphaMode, GPUCanvasAlphaMode::Opaque),
             size: self.size(),
         })
     }
 
     fn pending_texture(&self) -> Option<PendingTexture> {
         self.current_texture.get().map(|texture| PendingTexture {
-            texture_id: texture.id().0,
-            encoder_id: self.global().wgpu_id_hub().create_command_encoder_id(),
-            command_buffer_id: self.global().wgpu_id_hub().create_command_buffer_id(),
+            texture: texture.id().0,
             configuration: self
                 .context_configuration()
                 .expect("Context should be configured if there is a texture."),
@@ -320,7 +268,7 @@ impl CanvasContext for GPUCanvasContext {
             // 3.1. Set context.[[textureDescriptor]] to the
             // GPUTextureDescriptor for the canvas and configuration(canvas, configuration).
             self.texture_descriptor.replace(Some(
-                self.texture_descriptor_for_canvas_and_configuration(&configuration.root()),
+                self.texture_descriptor_for_canvas_and_configuration(configuration),
             ));
         }
     }
@@ -366,7 +314,7 @@ impl GPUCanvasContextMethods<crate::DomTypeHolder> for GPUCanvasContext {
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpucanvascontext-configure>
-    fn Configure(&self, configuration: &RootedGPUCanvasConfiguration) -> Fallible<()> {
+    fn Configure(&self, configuration: &GPUCanvasConfiguration) -> Fallible<()> {
         // 1. Let device be configuration.device
         let device = &configuration.device;
 
@@ -397,7 +345,7 @@ impl GPUCanvasContextMethods<crate::DomTypeHolder> for GPUCanvasContext {
         }
 
         // 7. Let this.[[configuration]] to configuration.
-        self.configuration.replace(Some(configuration.into()));
+        self.configuration.replace(Some(configuration.clone()));
 
         // 8. Set this.[[textureDescriptor]] to descriptor.
         self.texture_descriptor.replace(Some(descriptor));
@@ -407,13 +355,11 @@ impl GPUCanvasContextMethods<crate::DomTypeHolder> for GPUCanvasContext {
 
         // 10. Issue the subsequent steps on the Device timeline of device.
         // 10.1. Validate texture descriptor
-        let texture_id = self.global().wgpu_id_hub().create_texture_id();
         self.droppable
             .channel
             .0
             .send(WebGPURequest::ValidateTextureDescriptor {
                 device_id: device.id().0,
-                texture_id,
                 descriptor: wgpu_descriptor,
             })
             .expect("Failed to create WebGPU SwapChain");
@@ -432,11 +378,11 @@ impl GPUCanvasContextMethods<crate::DomTypeHolder> for GPUCanvasContext {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucanvascontext-getconfiguration>
-    fn GetConfiguration(&self) -> Option<RootedGPUCanvasConfiguration> {
+    fn GetConfiguration(&self) -> Option<RootedTraceableBox<GPUCanvasConfiguration>> {
         self.configuration
             .borrow()
-            .as_ref()
-            .map(|configuration| configuration.root())
+            .clone()
+            .map(RootedTraceableBox::new)
     }
 
     /// <https://gpuweb.github.io/gpuweb/#dom-gpucanvascontext-getcurrenttexture>

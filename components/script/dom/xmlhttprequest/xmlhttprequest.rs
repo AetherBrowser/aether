@@ -455,7 +455,7 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
                 *self.request_headers.safe_borrow_mut(cx.no_gc()) = HeaderMap::new();
                 self.send_flag.set(false);
                 self.upload_listener.set(false);
-                *self.status.safe_borrow_mut(cx.no_gc()) = HttpStatus::new_error();
+                self.set_response_to_network_error(cx.no_gc());
 
                 // Step 13
                 if self.ready_state.get() != XMLHttpRequestState::Opened {
@@ -699,11 +699,14 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
                 .map_or(0, |e| e.total_bytes.unwrap_or(0)),
         );
 
-        // Step 5. If one or more event listeners are registered on this’s upload object,
-        // then set this’s upload listener flag.
-        // If we dont have data to upload, we dont want to emit events
-        let has_handlers = self.upload.upcast::<EventTarget>().has_handlers();
-        self.upload_listener.set(has_handlers && data.is_some());
+        // Step 5. If this’s synchronous is false, this’s request body is non-null, and one or more
+        // event listeners are registered on this’s upload object, then set this’s upload listener to true.
+        if !self.sync.get() &&
+            extracted_or_serialized.is_some() &&
+            self.upload.upcast::<EventTarget>().has_handlers()
+        {
+            self.upload_listener.set(true);
+        }
 
         // todo preserved headers?
 
@@ -868,9 +871,7 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
         if self.ready_state.get() == XMLHttpRequestState::Done {
             self.change_ready_state(cx, XMLHttpRequestState::Unsent);
             self.response_status.set(Err(()));
-            *self.status.safe_borrow_mut(cx.no_gc()) = HttpStatus::new_error();
-            self.response.safe_borrow_mut(cx.no_gc()).clear();
-            self.response_headers.safe_borrow_mut(cx.no_gc()).clear();
+            self.set_response_to_network_error(cx.no_gc());
         }
     }
 
@@ -1262,9 +1263,7 @@ impl XMLHttpRequest {
 
                 self.discard_subsequent_responses();
                 self.send_flag.set(false);
-                *self.status.safe_borrow_mut(cx.no_gc()) = HttpStatus::new_error();
-                self.response_headers.safe_borrow_mut(cx.no_gc()).clear();
-                // XXXManishearth set response to NetworkError
+                self.set_response_to_network_error(cx.no_gc());
                 self.change_ready_state(cx, XMLHttpRequestState::Done);
                 return_if_fetch_was_terminated!();
 
@@ -1623,6 +1622,17 @@ impl XMLHttpRequest {
         headers.remove(HeaderName::from_static("set-cookie2"));
         // XXXManishearth additional CORS filtering goes here
         headers
+    }
+
+    /// <https://fetch.spec.whatwg.org/#concept-network-error>
+    /// > A network error is a response whose type is "error", status is 0, status message is the
+    /// > empty byte sequence, header list is « », body is null, and body info is a new response
+    /// > body info.
+    fn set_response_to_network_error(&self, no_gc: &NoGC) {
+        *self.status.safe_borrow_mut(no_gc) = HttpStatus::new_error();
+        self.response.safe_borrow_mut(no_gc).clear();
+        self.response_headers.safe_borrow_mut(no_gc).clear();
+        self.response_url.safe_borrow_mut(no_gc).clear();
     }
 
     fn discard_subsequent_responses(&self) {

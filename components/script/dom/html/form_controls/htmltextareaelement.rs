@@ -2,9 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell};
 use std::default::Default;
+use std::rc::Rc;
 
+use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use dom_struct::dom_struct;
 use embedder_traits::{EmbedderControlRequest, InputMethodRequest, InputMethodType};
 use html5ever::{LocalName, Prefix, local_name, ns};
@@ -12,14 +14,15 @@ use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
+use script_bindings::dom::UnrootedDom;
 use script_bindings::domstring::TracedDOMString;
 use servo_base::text::{RangeAny, Utf16CodeUnits, Utf32CodeUnits};
 use style::attr::AttrValue;
 use stylo_dom::ElementState;
 
+use crate::dom::bindings::cell::AtomicSafeBorrowMut;
 use crate::dom::bindings::codegen::Bindings::HTMLFormElementBinding::SelectionMode;
 use crate::dom::bindings::codegen::Bindings::HTMLTextAreaElementBinding::HTMLTextAreaElementMethods;
-use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::error::ErrorResult;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
@@ -40,7 +43,7 @@ use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
-    BindContext, ChildrenMutation, CloneChildrenFlag, Node, NodeTraits, UnbindContext,
+    BindContext, ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
 use crate::dom::nodelist::NodeList;
 use crate::dom::text_input::EmbedderClipboardProvider;
@@ -52,10 +55,13 @@ use crate::dom::validitystate::{ValidationFlags, ValidityState};
 pub(crate) struct HTMLTextAreaElement {
     htmlelement: HTMLElement,
     #[no_trace]
-    text_input: DomRefCell<TextInput<EmbedderClipboardProvider>>,
+    text_input: AtomicRefCell<TextInput<EmbedderClipboardProvider>>,
     placeholder: RefCell<TracedDOMString>,
     // https://html.spec.whatwg.org/multipage/#concept-textarea-dirty
     value_dirty: Cell<bool>,
+    /// <https://html.spec.whatwg.org/multipage/#user-validity>
+    user_validity: Cell<bool>,
+    changed_by_user_while_focused: Cell<bool>,
     form_owner: MutNullableDom<HTMLFormElement>,
     labels_node_list: MutNullableDom<NodeList>,
     validity_state: MutNullableDom<ValidityState>,
@@ -69,9 +75,15 @@ pub(crate) struct HTMLTextAreaElement {
 impl LayoutDom<'_, HTMLTextAreaElement> {
     pub(crate) fn selection_for_layout(self) -> Option<RangeAny<Utf32CodeUnits>> {
         let element = self.unsafe_get();
-        #[expect(unsafe_code)]
-        let text_input = unsafe { element.text_input.borrow_for_layout() };
-        text_input.selection_for_layout
+        let selection = element.text_input.borrow().selection_for_layout;
+        selection.map(|selection| {
+            let state = self.upcast::<Element>().get_state_for_layout();
+            if state.contains(ElementState::PLACEHOLDER_SHOWN) {
+                RangeAny::collapsed_at(Utf32CodeUnits(0))
+            } else {
+                selection
+            }
+        })
     }
 
     pub(crate) fn get_cols(self) -> u32 {
@@ -109,13 +121,13 @@ impl HTMLTextAreaElement {
             .clone();
         HTMLTextAreaElement {
             htmlelement: HTMLElement::new_inherited_with_state(
-                ElementState::ENABLED | ElementState::READWRITE,
+                ElementState::ENABLED | ElementState::READWRITE | ElementState::OPTIONAL_,
                 local_name,
                 prefix,
                 document,
             ),
             placeholder: Default::default(),
-            text_input: DomRefCell::new(TextInput::new(
+            text_input: AtomicRefCell::new(TextInput::new(
                 Lines::Multiple,
                 DOMString::new(),
                 EmbedderClipboardProvider {
@@ -124,6 +136,8 @@ impl HTMLTextAreaElement {
                 },
             )),
             value_dirty: Cell::new(false),
+            user_validity: Cell::new(false),
+            changed_by_user_while_focused: Cell::new(false),
             form_owner: Default::default(),
             labels_node_list: Default::default(),
             validity_state: Default::default(),
@@ -139,9 +153,9 @@ impl HTMLTextAreaElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLTextAreaElement> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLTextAreaElement::new_inherited(
+            Rc::new(HTMLTextAreaElement::new_inherited(
                 local_name, prefix, document,
             )),
             document,
@@ -158,16 +172,23 @@ impl HTMLTextAreaElement {
     pub(crate) fn is_mutable(&self) -> bool {
         // https://html.spec.whatwg.org/multipage/#the-textarea-element%3Aconcept-fe-mutable
         // https://html.spec.whatwg.org/multipage/#the-readonly-attribute:concept-fe-mutable
-        !(self.upcast::<Element>().disabled_state() || self.ReadOnly())
+        !(self.is_form_element_disabled() || self.ReadOnly())
+    }
+
+    fn update_related_validity_states(&self, cx: &mut JSContext) {
+        self.validity_state(cx)
+            .perform_validation_and_update(cx, ValidationFlags::all());
+        self.update_user_valid_state(cx.no_gc());
     }
 
     fn handle_focus_event(&self, cx: &mut JSContext, event: &FocusEvent) {
-        let event_type = event.upcast::<Event>().type_();
         let document = self.owner_document();
+        let event_type = event.upcast::<Event>().type_();
         if *event_type == *"blur" {
             document
                 .embedder_controls()
-                .hide_embedder_control(self.upcast());
+                .hide_embedder_control_for_element(self.upcast());
+            self.set_user_validity(cx.no_gc(), self.changed_by_user_while_focused.get());
         } else if *event_type == *"focus" {
             // If there is a Document selection collapse it. This isn't really specified
             // and there are quite a few open specification issues about the interaction
@@ -230,6 +251,21 @@ impl HTMLTextAreaElement {
                 }),
             );
     }
+
+    /// <https://html.spec.whatwg.org/multipage/#concept-fe-disabled>
+    /// <https://html.spec.whatwg.org/multipage/#concept-element-disabled>
+    pub(crate) fn is_form_element_disabled(&self) -> bool {
+        // For textarea elements, the form element disabled concept is aligned with the disabled state.
+        self.upcast::<Element>()
+            .state()
+            .contains(ElementState::DISABLED)
+    }
+
+    pub(crate) fn disabled_state_changed(&self, no_gc: &NoGC) {
+        let read_write = !(self.ReadOnly() || self.is_form_element_disabled());
+        self.upcast::<Element>()
+            .set_read_write_state(no_gc, read_write);
+    }
 }
 
 impl TextControlElement for HTMLTextAreaElement {
@@ -237,16 +273,20 @@ impl TextControlElement for HTMLTextAreaElement {
         self.upcast()
     }
 
-    fn text_input(&self) -> Ref<'_, TextInput<EmbedderClipboardProvider>> {
+    fn text_input(&self) -> AtomicRef<'_, TextInput<EmbedderClipboardProvider>> {
         self.text_input.borrow()
     }
 
-    fn text_input_mut(&self) -> RefMut<'_, TextInput<EmbedderClipboardProvider>> {
+    fn text_input_mut(&self) -> AtomicRefMut<'_, TextInput<EmbedderClipboardProvider>> {
         self.text_input.borrow_mut()
     }
 
     fn selection_api_applies(&self) -> bool {
         true
+    }
+
+    fn has_active_composition(&self) -> bool {
+        self.text_input.borrow().has_active_composition()
     }
 
     fn has_selectable_text(&self) -> bool {
@@ -311,13 +351,12 @@ impl TextControlElement for HTMLTextAreaElement {
         self.Value()
     }
 
-    fn read_only_or_disabled(&self) -> bool {
+    fn is_read_only_or_disabled(&self) -> bool {
         self.ReadOnly() || self.Disabled()
     }
 
     fn handle_text_content_changed(&self, cx: &mut JSContext) {
-        self.validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::all());
+        self.update_related_validity_states(cx);
 
         let placeholder_shown =
             self.text_input.borrow().is_empty() && !self.placeholder.borrow().is_empty();
@@ -329,6 +368,7 @@ impl TextControlElement for HTMLTextAreaElement {
             .borrow()
             .update_placeholder_contents(cx, self);
         self.maybe_update_shared_selection();
+        self.maybe_queue_compositionend_event_for_interrupted_composition();
     }
 
     fn handle_key_reaction(&self, cx: &mut JSContext, action: KeyReaction) {
@@ -336,8 +376,13 @@ impl TextControlElement for HTMLTextAreaElement {
             KeyReaction::TriggerDefaultAction => (),
             KeyReaction::DispatchInput(text, input_type) => {
                 self.queue_input_event(text, input_type);
+                self.changed_by_user_while_focused.set(true);
                 self.value_dirty.set(true);
                 self.handle_text_content_changed(cx);
+                self.maybe_update_shared_selection();
+            },
+            KeyReaction::DispatchCompositionEnd(text) => {
+                self.queue_composition_event(atom!("compositionend"), text);
                 self.maybe_update_shared_selection();
             },
             KeyReaction::RedrawSelection => {
@@ -430,19 +475,15 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea-defaultvalue>
     fn DefaultValue(&self) -> DOMString {
-        self.upcast::<Node>().GetTextContent().unwrap()
+        // > The defaultValue attribute's getter must return the element's child text content.
+        self.upcast::<Node>().child_text_content()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea-defaultvalue>
     fn SetDefaultValue(&self, cx: &mut JSContext, value: DOMString) {
-        self.upcast::<Node>()
-            .set_text_content_for_element(cx, Some(value));
-
-        // if the element's dirty value flag is false, then the element's
-        // raw value must be set to the value of the element's textContent IDL attribute
-        if !self.value_dirty.get() {
-            self.reset(cx);
-        }
+        // > The defaultValue attribute's setter must string replace all with the given value
+        // > within this element.
+        Node::string_replace_all(cx, value, self.upcast());
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea-value>
@@ -591,10 +632,36 @@ impl HTMLTextAreaElement {
     pub(crate) fn clear(&self) {
         self.value_dirty.set(false);
         self.text_input.borrow_mut().set_content(DOMString::new());
+        self.maybe_queue_compositionend_event_for_interrupted_composition();
+    }
+
+    pub(crate) fn set_user_validity(&self, no_gc: &NoGC, value: bool) {
+        if self.user_validity.get() != value {
+            self.user_validity.set(value);
+            self.update_user_valid_state(no_gc);
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#selector-user-valid>
+    /// <https://html.spec.whatwg.org/multipage/#selector-user-invalid>
+    pub(crate) fn update_user_valid_state(&self, no_gc: &NoGC) {
+        if self.user_validity.get() {
+            let satisfies_constraints =
+                self.is_instance_validatable(no_gc) && self.satisfies_constraints();
+            let element = self.upcast::<Element>();
+            element.set_state(no_gc, ElementState::USER_VALID, satisfies_constraints);
+            element.set_state(no_gc, ElementState::USER_INVALID, !satisfies_constraints);
+        } else {
+            // Avoid computing constraint validation if user validity is false
+            let element = self.upcast::<Element>();
+            element.set_state(no_gc, ElementState::USER_VALID, false);
+            element.set_state(no_gc, ElementState::USER_INVALID, false);
+        }
     }
 
     pub(crate) fn reset(&self, cx: &mut JSContext) {
         // https://html.spec.whatwg.org/multipage/#the-textarea-element:concept-form-reset-control
+        self.set_user_validity(cx, false);
         self.value_dirty.set(false);
         self.text_input
             .safe_borrow_mut(cx.no_gc())
@@ -618,19 +685,6 @@ impl VirtualMethods for HTMLTextAreaElement {
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
         match *attr.local_name() {
-            local_name!("disabled") => {
-                let el = self.upcast::<Element>();
-                match mutation {
-                    AttributeMutation::Set(_) => {
-                        el.set_read_write_state(cx.no_gc(), false);
-                    },
-                    AttributeMutation::Removed => {
-                        if !el.disabled_state() && !el.read_write_state() {
-                            el.set_read_write_state(cx.no_gc(), true);
-                        }
-                    },
-                }
-            },
             local_name!("maxlength") => match *attr.value() {
                 AttrValue::Int(_, value) => {
                     let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
@@ -677,18 +731,35 @@ impl VirtualMethods for HTMLTextAreaElement {
                         el.set_read_write_state(cx.no_gc(), false);
                     },
                     AttributeMutation::Removed => {
-                        el.set_read_write_state(cx.no_gc(), !el.disabled_state());
+                        el.set_read_write_state(cx.no_gc(), !self.is_form_element_disabled());
                     },
                 }
             },
             local_name!("form") => {
                 self.form_attribute_mutated(cx, mutation);
             },
+            local_name!("required") => {
+                // https://html.spec.whatwg.org/multipage/#selector-required
+                // > The :required pseudo-class must match any element falling into one of the following categories:
+                // > - textarea elements that have a required attribute
+                let element = self.upcast::<Element>();
+                let required = matches!(mutation, AttributeMutation::Set(_));
+                element.set_state(cx.no_gc(), ElementState::REQUIRED, required);
+
+                // https://html.spec.whatwg.org/multipage/#selector-optional
+                // > The :optional pseudo-class must match any element falling into one of the following categories:
+                // > - textarea elements that do not have a required attribute
+                element.set_state(cx.no_gc(), ElementState::OPTIONAL_, !required);
+            },
+            local_name!("rows") | local_name!("cols") => {
+                // We need to recalculate the intrinsic sizes.
+                self.upcast::<Node>()
+                    .dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
+            },
             _ => {},
         }
 
-        self.validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::all());
+        self.update_related_validity_states(cx);
     }
 
     fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
@@ -719,11 +790,10 @@ impl VirtualMethods for HTMLTextAreaElement {
         // Always attempt to hide IME when unbinding input elements from the tree.
         self.owner_document()
             .embedder_controls()
-            .hide_embedder_control(self.upcast());
+            .hide_embedder_control_for_element(self.upcast());
 
         self.super_type().unwrap().unbind_from_tree(cx, context);
-        self.validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::all());
+        self.update_related_validity_states(cx);
     }
 
     // The cloning steps for textarea elements must propagate the raw value
@@ -743,14 +813,15 @@ impl VirtualMethods for HTMLTextAreaElement {
         el.text_input
             .safe_borrow_mut(cx.no_gc())
             .clone_content_from(&self.text_input.borrow());
-        el.validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::all());
+        el.update_related_validity_states(cx);
     }
 
     fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
         if let Some(s) = self.super_type() {
             s.children_changed(cx, mutation);
         }
+        // > The children changed steps for textarea elements must, if the element's dirty value
+        // > flag is false, set the element's raw value to its child text content.
         if !self.value_dirty.get() {
             self.reset(cx);
         }
@@ -762,8 +833,7 @@ impl VirtualMethods for HTMLTextAreaElement {
             self.handle_focus_event(cx, event);
         }
 
-        self.validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::all());
+        self.update_related_validity_states(cx);
 
         if let Some(super_type) = self.super_type() {
             super_type.handle_event(cx, event);
@@ -781,6 +851,10 @@ impl VirtualMethods for HTMLTextAreaElement {
 impl FormControl for HTMLTextAreaElement {
     fn form_owner(&self) -> Option<DomRoot<HTMLFormElement>> {
         self.form_owner.get()
+    }
+
+    fn form_owner_unrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, HTMLFormElement>> {
+        self.form_owner.get_unrooted(no_gc)
     }
 
     fn set_form_owner(&self, _cx: &mut JSContext, form: Option<&HTMLFormElement>) {
@@ -802,11 +876,18 @@ impl Validatable for HTMLTextAreaElement {
             .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
     }
 
+    fn satisfies_constraints(&self) -> bool {
+        let Some(validity_state) = self.validity_state.get() else {
+            return true;
+        };
+        validity_state.invalid_flags().is_empty()
+    }
+
     fn is_instance_validatable(&self, no_gc: &NoGC) -> bool {
         // https://html.spec.whatwg.org/multipage/#enabling-and-disabling-form-controls%3A-the-disabled-attribute%3Abarred-from-constraint-validation
         // https://html.spec.whatwg.org/multipage/#the-textarea-element%3Abarred-from-constraint-validation
         // https://html.spec.whatwg.org/multipage/#the-datalist-element%3Abarred-from-constraint-validation
-        !self.upcast::<Element>().disabled_state() &&
+        !self.is_form_element_disabled() &&
             !self.ReadOnly() &&
             !is_barred_by_datalist_ancestor(no_gc, self.upcast())
     }

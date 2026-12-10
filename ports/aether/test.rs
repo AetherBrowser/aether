@@ -384,6 +384,56 @@ fn test_view_source_url_refuses_unviewable_schemes() {
 }
 
 #[test]
+fn test_downloads_url_is_downloads_page() {
+    let downloads = crate::window::downloads_url();
+    assert_eq!(downloads.as_str(), crate::window::DOWNLOADS_URL);
+    assert_eq!(downloads.as_str(), "about:downloads");
+}
+
+#[test]
+fn test_location_bar_accepts_downloads_url() {
+    let url = location_bar_input_to_url(
+        crate::window::DOWNLOADS_URL,
+        "https://duckduckgo.com/html/?q=%s",
+    )
+    .expect("downloads URL should parse");
+    assert_eq!(url.as_str(), "about:downloads");
+}
+
+#[test]
+fn downloads_page_is_empty() {
+    let html = include_str!("../../resources/resource_protocol/downloads.html");
+    assert!(html.contains("href=\"about:newtab\""));
+    assert!(html.contains("<title>Downloads</title>"));
+    assert!(html.contains("<h2>Downloads</h2>"));
+}
+
+#[test]
+fn test_bookmarks_url_is_bookmarks_page() {
+    let bookmarks = crate::window::bookmarks_url();
+    assert_eq!(bookmarks.as_str(), crate::window::BOOKMARKS_URL);
+    assert_eq!(bookmarks.as_str(), "about:bookmarks");
+}
+
+#[test]
+fn test_location_bar_accepts_bookmarks_url() {
+    let url = location_bar_input_to_url(
+        crate::window::BOOKMARKS_URL,
+        "https://duckduckgo.com/html/?q=%s",
+    )
+    .expect("bookmarks URL should parse");
+    assert_eq!(url.as_str(), "about:bookmarks");
+}
+
+#[test]
+fn bookmarks_page_is_the_bookmarks_configuration() {
+    let html = include_str!("../../resources/resource_protocol/bookmarks.html");
+    assert!(html.contains("href=\"about:newtab\""));
+    assert!(html.contains("<title>Bookmarks</title>"));
+    assert!(html.contains("<h2>Bookmarks</h2>"));
+}
+
+#[test]
 fn test_history_url_is_history_page() {
     let history = crate::window::history_url();
     assert_eq!(history.as_str(), crate::window::HISTORY_URL);
@@ -441,6 +491,7 @@ fn settings_page_has_a_search_section() {
     assert!(html.contains("id=\"new-tabs\""));
     assert!(html.contains("id=\"show-search\""));
     assert!(html.contains("Aether logo"));
+    assert!(html.contains("href=\"about:newtab\""));
     assert!(html.contains("about:home"));
     assert!(html.contains("id=\"homepage-url-error\""));
     assert!(html.contains("addEventListener(\"blur\", commitHomepageUrl)"));
@@ -451,11 +502,20 @@ fn settings_page_has_a_search_section() {
     assert!(html.contains("about:search-engines"));
     assert!(html.contains("Default search engine"));
     assert!(html.contains("Add a search engine"));
+    assert!(html.contains("href=\"#network\""));
+    assert!(html.contains("<section id=\"network\" hidden>"));
+    assert!(html.contains("id=\"blocklist\""));
+    assert!(html.contains("id=\"filter-enabled\""));
+    assert!(html.contains("about:content-filter"));
+    assert!(html.contains("id=\"save-blocklist\""));
+    assert!(html.contains("id=\"filter-lists\""));
+    assert!(html.contains("filter-lists"));
 }
 
 #[test]
 fn history_page_has_its_settings_and_a_delete_dialog() {
     let html = include_str!("../../resources/resource_protocol/history.html");
+    assert!(html.contains("href=\"about:newtab\""));
     assert!(html.contains("<title>History</title>"));
     assert!(html.contains("about:history-data"));
     assert!(html.contains("Keep history for"));

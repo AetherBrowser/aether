@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::rc::Rc;
+
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
 use js::rust::HandleObject;
@@ -41,9 +43,9 @@ impl HTMLTableColElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLTableColElement> {
-        let n = Node::reflect_node_with_proto(
+        let n = Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLTableColElement::new_inherited(
+            Rc::new(HTMLTableColElement::new_inherited(
                 local_name, prefix, document,
             )),
             document,
@@ -68,6 +70,30 @@ impl HTMLTableColElementMethods<crate::DomTypeHolder> for HTMLTableColElement {
 
     // <https://html.spec.whatwg.org/multipage/#dom-col-width>
     make_dimension_setter!(SetWidth, "width");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-col-align>
+    make_getter!(Align, "align");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-col-align>
+    make_setter!(SetAlign, "align");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-col-ch>
+    make_getter!(Ch, "char");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-col-ch>
+    make_setter!(SetCh, "char");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-col-choff>
+    make_getter!(ChOff, "charoff");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-col-choff>
+    make_setter!(SetChOff, "charoff");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-col-valign>
+    make_getter!(VAlign, "valign");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-col-valign>
+    make_setter!(SetVAlign, "valign");
 }
 
 impl<'dom> LayoutDom<'dom, HTMLTableColElement> {

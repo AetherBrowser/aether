@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::rc::Rc;
+
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, QualName, local_name, ns};
 use js::context::{JSContext, NoGC};
@@ -53,9 +55,9 @@ impl HTMLTableRowElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLTableRowElement> {
-        let n = Node::reflect_node_with_proto(
+        let n = Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLTableRowElement::new_inherited(
+            Rc::new(HTMLTableRowElement::new_inherited(
                 local_name, prefix, document,
             )),
             document,
@@ -82,6 +84,30 @@ impl HTMLTableRowElementMethods<crate::DomTypeHolder> for HTMLTableRowElement {
 
     // https://html.spec.whatwg.org/multipage/#dom-tr-bgcolor
     make_legacy_color_setter!(SetBgColor, "bgcolor");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tr-align>
+    make_getter!(Align, "align");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tr-align>
+    make_setter!(SetAlign, "align");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tr-ch>
+    make_getter!(Ch, "char");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tr-ch>
+    make_setter!(SetCh, "char");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tr-choff>
+    make_getter!(ChOff, "charoff");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tr-choff>
+    make_setter!(SetChOff, "charoff");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tr-valign>
+    make_getter!(VAlign, "valign");
+
+    // <https://html.spec.whatwg.org/multipage/#dom-tr-valign>
+    make_setter!(SetVAlign, "valign");
 
     /// <https://html.spec.whatwg.org/multipage/#dom-tr-cells>
     fn Cells(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {

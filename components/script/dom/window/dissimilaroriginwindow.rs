@@ -72,7 +72,7 @@ impl DissimilarOriginWindow {
                 global_to_clone_from.devtools_chan().cloned(),
                 global_to_clone_from.mem_profiler_chan().clone(),
                 global_to_clone_from.time_profiler_chan().clone(),
-                global_to_clone_from.script_to_constellation_chan().sender,
+                global_to_clone_from.script_to_constellation_sender(),
                 global_to_clone_from.script_to_embedder_chan().clone(),
                 global_to_clone_from.resource_threads().clone(),
                 global_to_clone_from.storage_threads().clone(),
@@ -81,6 +81,9 @@ impl DissimilarOriginWindow {
                 #[cfg(feature = "webgpu")]
                 global_to_clone_from.wgpu_id_hub(),
                 Some(global_to_clone_from.is_secure_context()),
+                global_to_clone_from
+                    .upgrade_insecure_navigations_set()
+                    .clone(),
                 false,
             ),
             window_proxy: Dom::from_ref(window_proxy),

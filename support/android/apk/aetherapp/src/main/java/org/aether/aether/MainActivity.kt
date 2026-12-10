@@ -10,7 +10,6 @@ import android.content.SharedPreferences
 import android.os.Bundle
 import android.system.ErrnoException
 import android.system.Os
-import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -62,17 +61,11 @@ import androidx.preference.PreferenceManager
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.servo.servoview.BrowserSettings
+import org.servo.servoview.LoadingState
 import org.servo.servoview.Servo
 import org.servo.servoview.ServoNavigator
 
-class MainActivity : ComponentActivity(), Servo.Client {
-    private val urlTextFieldState = TextFieldState()
-    private var isRefreshing by mutableStateOf(false)
-    private lateinit var historyManager: HistoryManager
-    private var currentUrl = ""
-    private var currentTitle = ""
-    private var alertMessage by mutableStateOf<String?>(null)
-
+class MainActivity : ComponentActivity() {
     private class Settings(preferences: SharedPreferences) {
         var experimental = preferences.getBoolean("experimental", false)
     }
@@ -80,12 +73,11 @@ class MainActivity : ComponentActivity(), Servo.Client {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val urlTextFieldState = TextFieldState()
         val sharedPreferences = PreferenceManager.getDefaultSharedPreferences(applicationContext)
         val settings = Settings(sharedPreferences)
         val navigator = ServoNavigator()
         var experimentalModeEnabled by mutableStateOf(settings.experimental)
-
-        historyManager = HistoryManager(this)
 
         val historyActivityResultLauncher =
             registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -104,6 +96,7 @@ class MainActivity : ComponentActivity(), Servo.Client {
                 experimentalModeEnabled = Settings(sharedPreferences).experimental
             }
 
+            var loadingState by remember { mutableStateOf(LoadingState.Loading) }
             val servoFocusRequester = remember { FocusRequester() }
             var menuExpanded by remember { mutableStateOf(false) }
             var menuPage by remember { mutableStateOf(AppMenuPage.Root) }
@@ -119,15 +112,18 @@ class MainActivity : ComponentActivity(), Servo.Client {
                         }
                         Omnibox(
                             urlTextFieldState,
+                            canBookmark = navigator.canBookmark,
+                            bookmarked = navigator.isBookmarked,
+                            onToggleBookmark = navigator::toggleBookmark,
                             onSearch = { search ->
                                 navigator.navigate(search)
                                 servoFocusRequester.requestFocus()
                             },
                             modifier = Modifier.weight(1f).padding(end = 10.dp),
                         )
-                        if (isRefreshing) {
+                        if (loadingState == LoadingState.Loading) {
                             CircularProgressIndicator(
-                                modifier = Modifier.padding(end = 10.dp).size(20.dp)
+                                modifier = Modifier.padding(end = 10.dp).size(20.dp),
                             )
                         }
                         Box {
@@ -135,7 +131,7 @@ class MainActivity : ComponentActivity(), Servo.Client {
                                 onClick = {
                                     menuPage = AppMenuPage.Root
                                     menuExpanded = true
-                                }
+                                },
                             ) {
                                 Icon(
                                     painterResource(R.drawable.menu),
@@ -149,7 +145,7 @@ class MainActivity : ComponentActivity(), Servo.Client {
                                 onPageChange = { menuPage = it },
                                 canGoBack = navigator.canGoBack,
                                 canGoForward = navigator.canGoForward,
-                                isRefreshing = isRefreshing,
+                                isRefreshing = loadingState == LoadingState.Loading,
                                 onBack = {
                                     closeMenu()
                                     onHistoryBackMenuItemClicked(navigator)
@@ -160,8 +156,10 @@ class MainActivity : ComponentActivity(), Servo.Client {
                                 },
                                 onRefresh = {
                                     closeMenu()
-                                    if (isRefreshing) onCancelMenuItemClicked(navigator)
-                                    else onRefreshMenuItemClicked(navigator)
+                                    when (loadingState) {
+                                        LoadingState.Loading -> onCancelMenuItemClicked(navigator)
+                                        LoadingState.Finished -> onRefreshMenuItemClicked(navigator)
+                                    }
                                 },
                                 onNewTab = {
                                     closeMenu()
@@ -188,18 +186,31 @@ class MainActivity : ComponentActivity(), Servo.Client {
                             )
                         }
                     }
-                }
+                },
             ) { innerPadding ->
+                var title by remember { mutableStateOf<String?>(null) }
+                var url by remember { mutableStateOf<String?>(null) }
+                var alertMessage by remember { mutableStateOf<String?>(null) }
                 Servo(
                     experimentalModeEnabled = experimentalModeEnabled,
                     args = intent.getStringExtra("servoargs"),
                     initialUrl =
                         if (Intent.ACTION_VIEW == intent.action) intent.data.toString() else null,
                     logStr = intent.getStringExtra("servolog"),
-                    client = this,
+                    onLoadingStateChange = { loadingState = it },
+                    onTitleChange = { title = it },
+                    onUrlChange = {
+                        urlTextFieldState.edit { replace(0, length, locationText(it)) }
+                        url = it
+                    },
+                    onAlert = { alertMessage = it },
                     navigator = navigator,
                     modifier = Modifier.padding(innerPadding).focusRequester(servoFocusRequester),
                 )
+                val historyManager = remember { HistoryManager(this) }
+                if (loadingState == LoadingState.Finished) {
+                    url?.let { url -> historyManager.addEntry(url, title) }
+                }
                 BackHandler(enabled = menuExpanded || navigator.canGoBack) {
                     when {
                         menuExpanded && menuPage == AppMenuPage.MoreTools ->
@@ -209,15 +220,15 @@ class MainActivity : ComponentActivity(), Servo.Client {
                     }
                 }
                 LaunchedEffect(servoFocusRequester) { servoFocusRequester.requestFocus() }
-                alertMessage?.let { alertMessage ->
+                alertMessage?.let {
                     AlertDialog(
-                        onDismissRequest = { this.alertMessage = null },
+                        onDismissRequest = { alertMessage = null },
                         confirmButton = {
-                            TextButton(onClick = { this.alertMessage = null }) {
+                            TextButton(onClick = { alertMessage = null }) {
                                 Text(stringResource(android.R.string.ok))
                             }
                         },
-                        text = { Text(alertMessage) },
+                        text = { Text(it) },
                     )
                 }
             }
@@ -253,41 +264,9 @@ class MainActivity : ComponentActivity(), Servo.Client {
     }
 
     private fun onHistoryMenuItemClicked(
-        historyActivityResultLauncher: ActivityResultLauncher<Intent>
+        historyActivityResultLauncher: ActivityResultLauncher<Intent>,
     ) {
         historyActivityResultLauncher.launch(Intent(this, HistoryActivity::class.java))
-    }
-
-    override fun onAlert(message: String) {
-        alertMessage = message
-    }
-
-    override fun onLoadStarted() {
-        // This doesn’t seem to actually happen when navigating
-        // back to a page that is already cached.
-        Log.i(TAG, "onLoadStarted: ")
-        isRefreshing = true
-    }
-
-    // INFO: This currently gets called multiple times on each load.
-    override fun onLoadEnded() {
-        Log.i(TAG, "onLoadEnded: ")
-        if (currentUrl.isNotEmpty()) {
-            // HistoryManager has a basic method of preventing clobbering
-            // by the fact that onLoadEnded gets called multiple times
-            // per page.
-            historyManager.addEntry(currentUrl, currentTitle)
-        }
-        isRefreshing = false
-    }
-
-    override fun onTitleChanged(title: String) {
-        currentTitle = title
-    }
-
-    override fun onUrlChanged(url: String) {
-        currentUrl = url
-        urlTextFieldState.edit { replace(0, length, locationText(url)) }
     }
 
     /** Location-bar text: empty on the new tab and blank pages, as on desktop. */
@@ -297,10 +276,6 @@ class MainActivity : ComponentActivity(), Servo.Client {
             "about:blank" -> ""
             else -> url
         }
-
-    companion object {
-        private const val TAG = "MainActivity"
-    }
 }
 
 /** Same pages as the desktop hamburger menu in `ports/aether/desktop/menu.rs`. */
@@ -353,7 +328,7 @@ private fun AppMenu(
                     leading = {
                         Icon(
                             painterResource(
-                                if (isRefreshing) R.drawable.cancel else R.drawable.refresh
+                                if (isRefreshing) R.drawable.cancel else R.drawable.refresh,
                             ),
                             null,
                         )
@@ -447,14 +422,28 @@ private fun AppMenuItem(
     )
 }
 
+@Composable
+private fun BookmarkStar(bookmarked: Boolean, onClick: () -> Unit) {
+    IconButton(onClick = onClick) {
+        Icon(
+            painterResource(if (bookmarked) R.drawable.star else R.drawable.star_border),
+            stringResource(if (bookmarked) R.string.bookmark_remove else R.string.bookmark_add),
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun Omnibox(
     textFieldState: TextFieldState,
+    canBookmark: Boolean,
+    bookmarked: Boolean,
+    onToggleBookmark: () -> Unit,
     onSearch: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val searchBarState = rememberSearchBarState()
+    var focused by remember { mutableStateOf(false) }
 
     SearchBar(
         state = searchBarState,
@@ -467,11 +456,18 @@ private fun Omnibox(
                 onSearch = onSearch,
                 modifier =
                     Modifier.onFocusChanged { focusState ->
+                        focused = focusState.isFocused
                         if (focusState.isFocused) {
                             coroutineScope.launch { textFieldState.edit { selectAll() } }
                         }
                     },
                 placeholder = { Text(stringResource(R.string.url_or_search)) },
+                trailingIcon =
+                    if (canBookmark && !focused) {
+                        { BookmarkStar(bookmarked, onToggleBookmark) }
+                    } else {
+                        null
+                    },
             )
         },
         modifier = modifier,

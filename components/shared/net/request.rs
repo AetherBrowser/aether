@@ -1,7 +1,7 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use content_security_policy::{self as csp};
@@ -53,6 +53,8 @@ pub enum Initiator {
     XSLT,
     Prefetch,
     Link,
+    /// `navigator.sendBeacon`. Its fetch destination is empty, like `fetch()`.
+    Beacon,
 }
 
 /// A request [destination](https://fetch.spec.whatwg.org/#concept-request-destination)
@@ -147,6 +149,39 @@ pub enum InternalRequest {
     No,
 }
 
+/// Servo-internal. Indicates whether fetch of the HTTP response body shoulld be throttled.
+///
+/// By default, all HTTP response bodies are streamed into memory as fast as the underlying
+/// connection is capable of. This is generally the desired outcome, particularly if the response
+/// is being consumed in-memory. In some cases, a consumer may wish to control the flow of data
+/// being drained from the HTTP connection. This could for instance be to constrain memory usage
+/// while a file is being written.
+///
+/// # Usage instructions
+/// Applying backpressure on a fetch might look something like this:
+/// 1. A requester requests a HTTP [`crate::CoreResourceMsg::Fetch`] with
+///    [`BackpressureMode::Controlled`] with an initial number of bytes.
+/// 2. Intermediate responses such as automatic redirects are handled like normal.
+/// 3. `net` starts emitting response body chunks. At least one chunk is always emitted, unless the
+///    response body was empty.
+/// 4. Response handling gets suspended if more bytes than requested are ever emitted from the
+///    body. To continue receiving chunks, a new limit must be set by sending
+///    [`crate::CoreResourceMsg::SetResponseBackpressure`].
+///
+/// Care must be taken to eventually request more bytes or to cancel the request to avoid deadlock.
+///
+/// As always, remote servers may close the connection at any time. A server implementation might
+/// close the connection if they deem that we are reading too slowly.
+#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub enum BackpressureMode {
+    /// Bytes are forwarded to the fetch target as soon as possible.
+    #[default]
+    Disabled,
+    /// Requests up to a certain number of HTTP response bytes before backpressure kicks in.
+    /// See [BackpressureMode].
+    Controlled { initial_bytes: u64 },
+}
+
 /// <https://html.spec.whatwg.org/multipage/#preload-key>
 #[derive(Clone, Debug, Eq, Hash, Deserialize, MallocSizeOf, Serialize, PartialEq)]
 pub struct PreloadKey {
@@ -228,6 +263,8 @@ pub struct RequestClient {
     pub is_nested_browsing_context: bool,
     /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#insecure-requests-policy>
     pub insecure_requests_policy: InsecureRequestsPolicy,
+    /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>
+    pub upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
     /// <https://w3c.github.io/webappsec-secure-contexts/#potentially-trustworthy-origin>
     pub has_trustworthy_ancestor_origin: bool,
     /// <https://fetch.spec.whatwg.org/#determining-the-network-partition-key>
@@ -419,6 +456,12 @@ pub enum InsecureRequestsPolicy {
     Upgrade,
 }
 
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Eq, Hash, Serialize)]
+pub struct UpgradeInsecureNavigations {
+    pub host: String,
+    pub port: u16,
+}
+
 pub trait RequestHeadersSize {
     fn total_size(&self) -> usize;
 }
@@ -493,6 +536,9 @@ pub struct RequestBuilder {
     /// <https://fetch.spec.whatwg.org/#concept-request-policy-container>
     pub policy_container: RequestPolicyContainer,
 
+    /// <https://fetch.spec.whatwg.org/#request-user-activation>
+    pub user_activation: bool,
+
     /// <https://fetch.spec.whatwg.org/#concept-request-referrer>
     pub referrer: Referrer,
 
@@ -526,6 +572,9 @@ pub struct RequestBuilder {
     /// The embedder or WebDriver started this navigation.
     /// A document load leaves this unset, including one whose origin is opaque.
     pub embedder_initiated: bool,
+
+    /// Servo internal: Whether the response body is potentially throttled
+    pub backpressure_mode: BackpressureMode,
 }
 
 impl RequestBuilder {
@@ -553,6 +602,7 @@ impl RequestBuilder {
             keep_alive: false,
             credentials_mode: CredentialsMode::CredentialsSameOrigin,
             use_url_credentials: false,
+            user_activation: false,
             origin: Origin::Client,
             client: None,
             policy_container: RequestPolicyContainer::default(),
@@ -570,6 +620,7 @@ impl RequestBuilder {
             is_internal_request: Default::default(),
             crash: None,
             embedder_initiated: false,
+            backpressure_mode: BackpressureMode::Disabled,
         }
     }
 
@@ -633,6 +684,12 @@ impl RequestBuilder {
     /// <https://fetch.spec.whatwg.org/#request-keepalive-flag>
     pub fn keep_alive(mut self, keep_alive: bool) -> RequestBuilder {
         self.keep_alive = keep_alive;
+        self
+    }
+
+    /// <https://fetch.spec.whatwg.org/#request-user-activation>
+    pub fn user_activation(mut self, user_activation: bool) -> RequestBuilder {
+        self.user_activation = user_activation;
         self
     }
 
@@ -741,6 +798,11 @@ impl RequestBuilder {
         self
     }
 
+    pub fn backpressure_mode(mut self, backpressure_mode: BackpressureMode) -> RequestBuilder {
+        self.backpressure_mode = backpressure_mode;
+        self
+    }
+
     pub fn build(self) -> Request {
         let mut request = Request::new(
             self.id,
@@ -781,9 +843,11 @@ impl RequestBuilder {
         request.response_tainting = self.response_tainting;
         request.crash = self.crash;
         request.client = self.client;
+        request.user_activation = self.user_activation;
         request.policy_container = self.policy_container;
         request.is_internal_request = self.is_internal_request;
         request.embedder_initiated = self.embedder_initiated;
+        request.backpressure_mode = self.backpressure_mode;
         request
     }
 
@@ -876,6 +940,8 @@ pub struct Request {
     pub parser_metadata: ParserMetadata,
     /// <https://fetch.spec.whatwg.org/#concept-request-policy-container>
     pub policy_container: RequestPolicyContainer,
+    /// <https://fetch.spec.whatwg.org/#request-user-activation>
+    pub user_activation: bool,
     /// Servo internal: if crash details are present, trigger a crash error page with these details.
     pub crash: Option<String>,
     /// Servo internal: whether this request originates from Servo internal implementation
@@ -883,6 +949,8 @@ pub struct Request {
     /// The embedder or WebDriver started this navigation.
     /// A document load leaves this unset, including one whose origin is opaque.
     pub embedder_initiated: bool,
+    /// Servo internal: Whether the response body is potentially throttled
+    pub backpressure_mode: BackpressureMode,
 }
 
 impl Request {
@@ -921,6 +989,7 @@ impl Request {
             use_cors_preflight: false,
             credentials_mode: CredentialsMode::CredentialsSameOrigin,
             use_url_credentials: false,
+            user_activation: false,
             cache_mode: CacheMode::Default,
             redirect_mode: RedirectMode::Follow,
             integrity_metadata: String::new(),
@@ -933,6 +1002,7 @@ impl Request {
             is_internal_request: Default::default(),
             crash: None,
             embedder_initiated: false,
+            backpressure_mode: BackpressureMode::Disabled,
         }
     }
 

@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 
 use cookie::{Cookie, SameSite};
@@ -11,13 +12,16 @@ use itertools::Itertools;
 use js::context::JSContext;
 use js::jsval::NullValue;
 use net_traits::CookieSource::NonHTTP;
-use net_traits::{CookieAsyncResponse, CookieData, CoreResourceMsg};
+use net_traits::{
+    CookieAsyncResponse, CookieChange, CookieChangeType, CookieData, CoreResourceMsg,
+};
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::CookieStoreBinding::CookieSameSite;
 use script_bindings::reflector::reflect_dom_object;
 use servo_base::generic_channel::{GenericCallback, GenericSend, GenericSender};
 use servo_base::id::CookieStoreId;
 use servo_url::ServoUrl;
+use style::Atom;
 use style::str::starts_with_ignore_ascii_case;
 use time::OffsetDateTime;
 
@@ -25,14 +29,19 @@ use crate::dom::bindings::codegen::Bindings::CookieStoreBinding::{
     CookieInit, CookieListItem, CookieStoreDeleteOptions, CookieStoreGetOptions, CookieStoreMethods,
 };
 use crate::dom::bindings::error::Error;
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::USVString;
+use crate::dom::cookiechangeevent::CookieChangeEvent;
 use crate::dom::document::get_registrable_domain_suffix_of_or_is_equal_to;
+use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
+use crate::dom::serviceworker::extendablecookiechangeevent::ExtendableCookieChangeEvent;
+use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::window::Window;
 use crate::dom::{RootedPromise, TracedPromise};
 use crate::tasks::task_source::SendableTaskSource;
@@ -44,16 +53,26 @@ struct DroppableCookieStore {
     store_id: CookieStoreId,
     #[no_trace]
     unregister_channel: GenericSender<CoreResourceMsg>,
+    unregistered: Cell<bool>,
+}
+
+impl DroppableCookieStore {
+    fn unregister(&self) {
+        if !self.unregistered.get() {
+            self.unregistered.set(true);
+            let res = self
+                .unregister_channel
+                .send(CoreResourceMsg::RemoveCookieListener(self.store_id));
+            if res.is_err() {
+                error!("Failed to send cookiestore message to resource threads");
+            }
+        }
+    }
 }
 
 impl Drop for DroppableCookieStore {
     fn drop(&mut self) {
-        let res = self
-            .unregister_channel
-            .send(CoreResourceMsg::RemoveCookieListener(self.store_id));
-        if res.is_err() {
-            error!("Failed to send cookiestore message to resource threads");
-        }
+        self.unregister();
     }
 }
 
@@ -77,6 +96,25 @@ struct CookieListener {
 impl CookieListener {
     pub(crate) fn handle(&self, message: CookieAsyncResponse) {
         let context = self.context.clone();
+
+        // https://cookiestore.spec.whatwg.org/#process-cookie-changes
+        if let CookieData::Change(changes) = message.data {
+            self.task_source.queue(task!(cookie_change: move |cx| {
+                let store = context.root();
+                let global = store.global();
+                if let Some(window) = global.downcast::<Window>() {
+                    // Step 1. For every Window window, run the following steps:
+                    store.fire_a_change_event(cx, atom!("change"), changes, window);
+                } else if let Some(service_worker_global_scope) =
+                    global.downcast::<ServiceWorkerGlobalScope>()
+                {
+                    // Step 2. For every service worker registration registration, run the following steps:
+                    store.fire_a_cookiechange_event(cx, atom!("cookiechange"), changes, service_worker_global_scope);
+                }
+                }));
+            return;
+        }
+
         self.task_source.queue(task!(cookie_message: move |cx| {
             let Some(promise) = context.root().in_flight.safe_borrow_mut(cx.no_gc()).pop_front().map(|promise| promise.root(cx)) else {
                 warn!("No promise exists for cookie store response");
@@ -102,9 +140,10 @@ impl CookieListener {
                         .map(|cookie| cookie_to_list_item(cookie.0))
                         .collect_vec(),);
                 },
-                CookieData::Change(_) | CookieData::Set(_) => {
+                CookieData::Set(_) => {
                     promise.resolve_native(cx, &());
                 }
+                CookieData::Change(_) => unreachable!()
             }
         }));
     }
@@ -118,6 +157,7 @@ impl CookieStore {
             droppable: DroppableCookieStore {
                 store_id: CookieStoreId::new(),
                 unregister_channel,
+                unregistered: Cell::new(false),
             },
         }
     }
@@ -134,14 +174,31 @@ impl CookieStore {
         store
     }
 
+    /// Called when the global scope is being torn down to clean up the cookie store listener
+    /// and break the circular reference held by the resource thread.
+    pub(crate) fn clean_up(&self) {
+        self.droppable.unregister();
+        self.in_flight.borrow_mut().clear();
+    }
+
     fn setup_route(&self) {
-        let context = Trusted::new(self);
-        let cs_listener = CookieListener {
-            task_source: self
-                .global()
+        let global = self.global();
+        let (global_url, task_source) = if let Some(service_worker_global_scope) =
+            global.downcast::<ServiceWorkerGlobalScope>()
+        {
+            let task_source = global.task_manager().functional_task_source().to_sendable();
+            (service_worker_global_scope.scope_url(), task_source)
+        } else {
+            let task_source = global
                 .task_manager()
                 .dom_manipulation_task_source()
-                .to_sendable(),
+                .to_sendable();
+            (global.creation_url(), task_source)
+        };
+
+        let context = Trusted::new(self);
+        let cs_listener = CookieListener {
+            task_source,
             context,
         };
 
@@ -157,7 +214,7 @@ impl CookieStore {
             .send(CoreResourceMsg::NewCookieListener(
                 self.droppable.store_id,
                 callback,
-                self.global().creation_url(),
+                global_url,
             ));
         if res.is_err() {
             error!("Failed to send cookiestore message to resource threads");
@@ -178,6 +235,39 @@ fn cookie_to_list_item(cookie: Cookie) -> CookieListItem {
     }
 }
 
+/// <https://cookiestore.spec.whatwg.org/#prepare-lists>
+fn prepare_lists(changes: Vec<CookieChange>) -> (Vec<CookieListItem>, Vec<CookieListItem>) {
+    // 1. Let changedList be « ».
+    let mut changed_list = Vec::<CookieListItem>::new();
+
+    // 2. Let deletedList be « ».
+    let mut deleted_list = Vec::<CookieListItem>::new();
+
+    // 3. For each change in changes, run these steps:
+    for change in changes {
+        // 3.1. Let item be the result of running create a CookieListItem from change’s cookie.
+        let mut item = cookie_to_list_item(change.cookie.into_inner());
+
+        match change.type_ {
+            // 3.2. If change’s type is changed, then append item to changedList.
+            CookieChangeType::Changed => {
+                changed_list.push(item);
+            },
+            // 3.3. Otherwise, run these steps:
+            CookieChangeType::Deleted => {
+                // 3.3.1. Set item["value"] to undefined.
+                item.value = None;
+
+                // 3.3.2. Append item to deletedList.
+                deleted_list.push(item);
+            },
+        }
+    }
+
+    // 4. Return changedList and deletedList.
+    (changed_list, deleted_list)
+}
+
 impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
     /// <https://cookiestore.spec.whatwg.org/#dom-cookiestore-get>
     fn Get(&self, cx: &mut JSContext, name: USVString) -> RootedPromise {
@@ -192,7 +282,12 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
         if !origin.is_tuple() {
-            p.reject_error(cx, Error::Security(None));
+            p.reject_error(
+                cx,
+                Error::Security(Some(
+                    "Cannot access CookieStore from an opaque origin".into(),
+                )),
+            );
             return p;
         }
 
@@ -235,7 +330,12 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
         if !origin.is_tuple() {
-            p.reject_error(cx, Error::Security(None));
+            p.reject_error(
+                cx,
+                Error::Security(Some(
+                    "Cannot access CookieStore from an opaque origin".into(),
+                )),
+            );
             return p;
         }
 
@@ -316,7 +416,12 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
         if !origin.is_tuple() {
-            p.reject_error(cx, Error::Security(None));
+            p.reject_error(
+                cx,
+                Error::Security(Some(
+                    "Cannot access CookieStore from an opaque origin".into(),
+                )),
+            );
             return p;
         }
         // 4. Let url be settings’s creation URL.
@@ -359,7 +464,12 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
         if !origin.is_tuple() {
-            p.reject_error(cx, Error::Security(None));
+            p.reject_error(
+                cx,
+                Error::Security(Some(
+                    "Cannot access CookieStore from an opaque origin".into(),
+                )),
+            );
             return p;
         }
 
@@ -434,7 +544,12 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
         if !origin.is_tuple() {
-            p.reject_error(cx, Error::Security(None));
+            p.reject_error(
+                cx,
+                Error::Security(Some(
+                    "Cannot access CookieStore from an opaque origin".into(),
+                )),
+            );
             return p;
         }
 
@@ -493,7 +608,12 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
         if !origin.is_tuple() {
-            p.reject_error(cx, Error::Security(None));
+            p.reject_error(
+                cx,
+                Error::Security(Some(
+                    "Cannot access CookieStore from an opaque origin".into(),
+                )),
+            );
             return p;
         }
 
@@ -544,7 +664,12 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
         if !origin.is_tuple() {
-            p.reject_error(cx, Error::Security(None));
+            p.reject_error(
+                cx,
+                Error::Security(Some(
+                    "Cannot access CookieStore from an opaque origin".into(),
+                )),
+            );
             return p;
         }
 
@@ -598,7 +723,12 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 
         // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
         if !origin.is_tuple() {
-            p.reject_error(cx, Error::Security(None));
+            p.reject_error(
+                cx,
+                Error::Security(Some(
+                    "Cannot access CookieStore from an opaque origin".into(),
+                )),
+            );
             return p;
         }
 
@@ -633,6 +763,9 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
         // 7. Return p.
         p
     }
+
+    // <https://cookiestore.spec.whatwg.org/#dom-cookiestore-onchange>
+    event_handler!(change, GetOnchange, SetOnchange);
 }
 
 impl CookieStore {
@@ -879,5 +1012,55 @@ impl CookieStore {
 
         // 4. Return path.
         path
+    }
+
+    /// <https://cookiestore.spec.whatwg.org/#fire-a-change-event>
+    fn fire_a_change_event(
+        &self,
+        cx: &mut JSContext,
+        type_: Atom,
+        changes: Vec<CookieChange>,
+        window: &Window,
+    ) {
+        // 4. Let changedList and deletedList be the result of running prepare lists from changes.
+        let (changed, deleted) = prepare_lists(changes);
+
+        // 1. Let event be the result of creating an Event using CookieChangeEvent.
+        // 2. Set event’s type attribute to type.
+        // 3. Set event’s bubbles and cancelable attributes to false.
+        // 5. Set event’s changed attribute to changedList.
+        // 6. Set event’s deleted attribute to deletedList.
+        let event = CookieChangeEvent::new_with_proto(
+            cx, window, None, type_, false, false, &changed, &deleted,
+        );
+
+        // 7. Dispatch event at target.
+        event.upcast::<Event>().fire(cx, self.upcast());
+    }
+
+    /// Step 2 of <https://cookiestore.spec.whatwg.org/#process-cookie-changes>
+    fn fire_a_cookiechange_event(
+        &self,
+        cx: &mut JSContext,
+        type_: Atom,
+        changes: Vec<CookieChange>,
+        global_scope: &ServiceWorkerGlobalScope,
+    ) {
+        // Step 2.4. Let changedList and deletedList be the result of running prepare lists from changes.
+        let (changed, deleted) = prepare_lists(changes);
+
+        // Step 2.5. Fire a functional event named "cookiechange"
+        // using ExtendableCookieChangeEvent on registration with these properties:
+        let event = ExtendableCookieChangeEvent::new_with_proto(
+            cx,
+            global_scope,
+            None,
+            type_,
+            false,
+            false,
+            &changed,
+            &deleted,
+        );
+        event.upcast::<Event>().fire(cx, global_scope.upcast());
     }
 }

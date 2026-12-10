@@ -42,6 +42,7 @@ default_base = [
     "default_web_features",
     "default_tooling",
     "jemalloc",
+    "harfrust",
     "max_log_level",
     "multiprocess",
     "js_jit",
@@ -62,6 +63,8 @@ crown = ["servo/crown"]
 debugmozjs = ["servo/debugmozjs"]
 devtools = ["servo/devtools"]
 gamepad = ["servo/gamepad"]
+harfrust = ["servo/harfrust"]
+harfbuzz = ["servo/harfbuzz"]
 jitspew = ["servo/jitspew"]
 js_backtrace = ["servo/js_backtrace"]
 js_jit = ["servo/js_jit"]
@@ -75,7 +78,6 @@ subtlecrypto = ["servo/subtlecrypto"]
 tracing = ["dep:tracing", "dep:tracing-subscriber", "servo/tracing"]
 tracing-hitrace = ["tracing", "dep:hitrace"]
 tracing-perfetto = ["tracing", "dep:tracing-perfetto"]
-vello = ["servo/vello"]
 webgl_backtrace = ["servo/webgl_backtrace"]
 webgl = ["servo/webgl"]
 webgpu = ["servo/webgpu"]
@@ -88,6 +90,8 @@ cfg-if = { workspace = true }
 crossbeam-channel = { workspace = true }
 dpi = { workspace = true }
 euclid = { workspace = true }
+flate2 = { workspace = true }
+headers = { workspace = true }
 hitrace = { workspace = true, optional = true }
 image = { workspace = true }
 keyboard-types = { workspace = true }
@@ -96,7 +100,7 @@ log = { workspace = true }
 mime_guess = { workspace = true }
 raw-window-handle = { workspace = true }
 rustls = { workspace = true, features = ["aws-lc-rs"] }
-servo = { workspace = true, features = ["background_hang_monitor", "bluetooth", "testbinding"], default-features = false }
+servo = { workspace = true, features = ["background_hang_monitor", "bluetooth", "geolocation", "testbinding"], default-features = false }
 tokio = { workspace = true }
 tracing = { workspace = true, optional = true }
 tracing-perfetto = { workspace = true, optional = true }
@@ -131,6 +135,7 @@ ohos-vsync = { workspace = true }
 ohos-window-sys = { workspace = true }
 ohos-sys-opaque-types = { workspace = true }
 ohos-window-manager-sys = { workspace = true, features = ["api-14"] }
+memmap2 = { workspace = true }
 xcomponent-sys = { workspace = true, features = ["api-20", "keyboard-types"] }
 
 [target.'cfg(any(target_os = "android", target_env = "ohos"))'.dependencies]
@@ -146,7 +151,6 @@ egui-winit = { workspace = true, features = ["accesskit", "clipboard", "wayland"
 egui_glow = { workspace = true, features = ["winit"] }
 gilrs = { workspace = true }
 glow = { workspace = true }
-headers = { workspace = true }
 itertools = { workspace = true }
 rfd = { workspace = true }
 serde_json = { workspace = true }

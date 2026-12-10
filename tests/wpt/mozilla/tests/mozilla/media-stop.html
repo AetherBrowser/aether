@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Stopping a video, as its stop button does</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function nextEvent(media, type) {
+  return new Promise((resolve) => media.addEventListener(type, resolve, { once: true }));
+}
+
+async function playsOn(media) {
+  const start = media.currentTime;
+  while (media.currentTime <= start) {
+    await nextEvent(media, "timeupdate");
+  }
+}
+
+promise_test(async (t) => {
+  const media = document.createElement("video");
+  media.muted = true;
+  media.src = "/media/movie_5.webm";
+  media.addEventListener("error", t.unreached_func("the media failed to play"));
+  document.body.append(media);
+  await media.play();
+  await playsOn(media);
+
+  // As the stop button does.
+  media.pause();
+  media.currentTime = 0;
+  await nextEvent(media, "seeked");
+  assert_true(media.paused, "paused once stopped");
+  // The first frame may be a few milliseconds in.
+  assert_approx_equals(media.currentTime, 0, 0.1, "the position once stopped");
+  await new Promise((resolve) => t.step_timeout(resolve, 1000));
+  assert_approx_equals(media.currentTime, 0, 0.1, "the position a second after stopping");
+
+  await media.play();
+  await playsOn(media);
+}, "stopping a video rewinds and pauses it, and it plays again from the start");
+</script>

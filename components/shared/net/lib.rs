@@ -65,8 +65,8 @@ pub mod request;
 pub(crate) mod resource_fetch_timing;
 pub mod response;
 pub use resource_fetch_timing::{
-    RedirectEndValue, RedirectStartValue, ResourceAttribute, ResourceFetchTiming,
-    ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType,
+    ConnectionTimingInfo, RedirectEndValue, RedirectStartValue, ResourceAttribute,
+    ResourceFetchTiming, ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType,
 };
 
 /// <https://fetch.spec.whatwg.org/#document-accept-header-value>
@@ -311,6 +311,15 @@ pub trait FetchTaskTarget {
 
     /// Tell the listener that have a hint of how long the content is. This will be sent at most once.
     fn process_response_length_hint(&mut self, request_id: &Request, length: usize);
+
+    /// Servo internal. Called at most once per HTTP response when backpressure has been requested.
+    /// Returning true here means that this target takes responsibility for requesting more bytes.
+    /// Returning false will automatically request all bytes until a new limit is requested.
+    ///
+    /// Returning true and failing to request more bytes may result in a deadlock.
+    fn accept_backpressure(&mut self) -> bool {
+        false
+    }
 }
 
 /// <https://fetch.spec.whatwg.org/#concept-filtered-response>
@@ -385,20 +394,29 @@ impl FetchMetadata {
     }
 }
 
-impl FetchTaskTarget for GenericCallback<FetchResponseMsg> {
+pub struct ChannelFetchTaskTarget {
+    pub sender: GenericCallback<FetchResponseMsg>,
+    pub expect_backpressure: bool,
+}
+
+impl FetchTaskTarget for ChannelFetchTaskTarget {
     fn process_request_body(&mut self, request: &Request) {
-        let _ = self.send(FetchResponseMsg::ProcessRequestBody(request.id));
+        let _ = self
+            .sender
+            .send(FetchResponseMsg::ProcessRequestBody(request.id));
     }
 
     fn process_response(&mut self, request: &Request, response: &Response) {
-        let _ = self.send(FetchResponseMsg::ProcessResponse(
+        let _ = self.sender.send(FetchResponseMsg::ProcessResponse(
             request.id,
             response.metadata(),
         ));
     }
 
     fn process_response_chunk(&mut self, request: &Request, chunk: bytes::Bytes) {
-        let _ = self.send(FetchResponseMsg::ProcessResponseChunk(request.id, chunk));
+        let _ = self
+            .sender
+            .send(FetchResponseMsg::ProcessResponseChunk(request.id, chunk));
     }
 
     fn process_response_eof(&mut self, request: &Request, response: &Response) {
@@ -407,19 +425,25 @@ impl FetchTaskTarget for GenericCallback<FetchResponseMsg> {
             .map_or_else(|| Ok(()), |network_error| Err(network_error.clone()));
         let timing = response.get_resource_timing().inner().clone();
 
-        let _ = self.send(FetchResponseMsg::ProcessResponseEOF(
+        let _ = self.sender.send(FetchResponseMsg::ProcessResponseEOF(
             request.id, result, timing,
         ));
     }
 
     fn process_csp_violations(&mut self, request: &Request, violations: Vec<csp::Violation>) {
-        let _ = self.send(FetchResponseMsg::ProcessCspViolations(
+        let _ = self.sender.send(FetchResponseMsg::ProcessCspViolations(
             request.id, violations,
         ));
     }
 
     fn process_response_length_hint(&mut self, request: &Request, length: usize) {
-        let _ = self.send(FetchResponseMsg::ProcessContentLength(request.id, length));
+        let _ = self
+            .sender
+            .send(FetchResponseMsg::ProcessContentLength(request.id, length));
+    }
+
+    fn accept_backpressure(&mut self) -> bool {
+        self.expect_backpressure
     }
 }
 
@@ -727,6 +751,12 @@ impl ResourceThreads {
             .core_thread
             .send(CoreResourceMsg::EmbedderClearSessionCookies(id));
     }
+
+    pub fn store_cache_to_disk(&self, sender: GenericSender<()>) {
+        let _ = self
+            .core_thread
+            .send(CoreResourceMsg::StoreCacheToDisk(sender));
+    }
 }
 
 impl GenericSend<CoreResourceMsg> for ResourceThreads {
@@ -756,6 +786,8 @@ pub enum MessageData {
 
 #[derive(Debug, Deserialize, Serialize, MallocSizeOf)]
 pub enum WebSocketDomAction {
+    /// Abort connection establishment, even if the network has already connected.
+    Abort,
     SendMessage(MessageData),
     Close(Option<u16>, Option<String>),
 }
@@ -786,6 +818,10 @@ pub enum FetchChannels {
 pub enum CoreResourceMsg {
     Fetch(RequestBuilder, FetchChannels),
     Cancel(Vec<RequestId>),
+    /// Set the minimum number of bytes to be sent before response reading is suspended.
+    /// This has no effect outside HTTP or if backpressure was never requested to begin with.
+    /// See [`crate::request::BackpressureMode`] for more details.
+    SetResponseBackpressure(RequestId, u64),
     /// Initiate a fetch in response to processing a redirection
     FetchRedirect(
         RequestBuilder,
@@ -869,6 +905,7 @@ pub enum CoreResourceMsg {
     CollectMemoryReport(ReportsChan),
     RevokeTokenForFile(BlobTokenRevocationRequest),
     RefreshTokenForFile(BlobTokenRefreshRequest),
+    StoreCacheToDisk(GenericSender<()>),
 }
 
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -1253,13 +1290,19 @@ pub enum CookieSource {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CookieChange {
-    changed: Vec<Serde<Cookie<'static>>>,
-    deleted: Vec<Serde<Cookie<'static>>>,
+    pub cookie: Serde<Cookie<'static>>,
+    pub type_: CookieChangeType,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub enum CookieChangeType {
+    Changed,
+    Deleted,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum CookieData {
-    Change(CookieChange),
+    Change(Vec<CookieChange>),
     Get(Option<Serde<Cookie<'static>>>),
     GetAll(Vec<Serde<Cookie<'static>>>),
     Set(Result<(), ()>),
@@ -1307,6 +1350,8 @@ pub enum NetworkError {
     BlobURLStoreError(String),
     HttpError(String),
     DecompressionError,
+    /// The request matched the user's network filter.
+    ContentBlocked,
 }
 
 impl fmt::Debug for NetworkError {
@@ -1355,6 +1400,7 @@ impl fmt::Debug for NetworkError {
             },
             NetworkError::HttpError(s) => write!(f, "HTTP failure: {}", s),
             NetworkError::DecompressionError => write!(f, "Decompression error"),
+            NetworkError::ContentBlocked => write!(f, "Blocked by the network filter"),
         }
     }
 }
@@ -1376,7 +1422,8 @@ impl NetworkError {
                 NetworkError::CorsMethod |
                 NetworkError::CorsAuthorization |
                 NetworkError::CorsHeaders |
-                NetworkError::UnsupportedScheme
+                NetworkError::UnsupportedScheme |
+                NetworkError::ContentBlocked
         )
     }
 

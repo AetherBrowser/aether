@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(any(
     target_os = "windows",
     target_os = "linux",
@@ -19,14 +19,13 @@ use std::fs;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use accesskit::Affine;
 use dpi::PhysicalSize;
 use egui::text::{CCursor, CCursorRange};
 use egui::text_edit::TextEditState;
 use egui::{
-    Button, FontDefinitions, Id, Key, Label, LayerId, Order, PaintCallback, Panel, WidgetInfo,
-    WidgetType, pos2,
+    Button, FontDefinitions, Id, Key, Label, LayerId, Order, PaintCallback, Panel, Role, WidgetInfo,
 };
 #[cfg(any(
     target_os = "windows",
@@ -47,8 +46,8 @@ use euclid::{Length, Point2D, Rect, Scale, Size2D};
 use log::info;
 use log::warn;
 use servo::{
-    DeviceIndependentPixel, DevicePixel, Image, LoadStatus, OffscreenRenderingContext, PixelFormat,
-    RenderingContext, WebView, WebViewId,
+    DeviceIndependentPixel, DevicePixel, EmbedderControlId, Image, LoadStatus,
+    OffscreenRenderingContext, PixelFormat, RenderingContext, TooltipControl, WebView, WebViewId,
 };
 use url::Url;
 use winit::event::WindowEvent;
@@ -56,10 +55,14 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::Window;
 
 use crate::desktop::event_loop::AppEvent;
-use crate::desktop::headed_window;
-use crate::desktop::icons::{ToolbarIcon, ToolbarIconCache};
+use crate::desktop::headed_window::{self, TOOLTIP_DELAY};
+use crate::desktop::icons::{
+    LOCATION_BUTTON_SIZE, NAVIGATION_CONTROL_SIZE, TOOLBAR_BUTTON_CORNER_RADIUS, ToolbarIcon,
+    ToolbarIconCache,
+};
 use crate::desktop::menu::AppMenu;
 use crate::desktop::shortcuts::BrowserAction;
+use crate::desktop::webview_widget::WebViewWidget;
 use crate::home::{AETHER_HOME_URL, BLANK_URL};
 use crate::parser::complete_com_domain;
 use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
@@ -67,9 +70,30 @@ use crate::window::{
     ServoShellWindow, TopLevelWebViewCreationRequest, can_view_source, new_tab_url,
 };
 
+pub struct ActiveTooltip {
+    id: EmbedderControlId,
+    webview_id: WebViewId,
+    text: String,
+    shown_at: Instant,
+}
+
+/// Space between the bookmark star and the frame of the location bar.
+const BOOKMARK_STAR_INSET: f32 = (NAVIGATION_CONTROL_SIZE - LOCATION_BUTTON_SIZE) / 2.0;
+
+/// Corner radius of the location bar, concentric with the hover square of the bookmark star.
+const LOCATION_CORNER_RADIUS: u8 = TOOLBAR_BUTTON_CORNER_RADIUS + BOOKMARK_STAR_INSET as u8;
+
+/// Margin of the location bar text, which stops before the bookmark star.
+const LOCATION_TEXT_MARGIN: egui::Margin = egui::Margin {
+    left: 8,
+    right: (LOCATION_BUTTON_SIZE + 2.0 * BOOKMARK_STAR_INSET) as i8,
+    top: 2,
+    bottom: 2,
+};
+
 /// The egui id of the location bar.
 fn location_id() -> Id {
-    Id::new("location_input")
+    Id::unique("location_input")
 }
 
 /// The location bar text for `url`: empty on the new tab page, as in other browsers.
@@ -108,6 +132,8 @@ pub struct Gui {
     /// The text to display in the status bar on the bottom of the window.
     status_text: Option<String>,
 
+    pub tooltip: Option<ActiveTooltip>,
+
     /// Whether or not the current `WebView` can navigate backward.
     can_go_back: bool,
 
@@ -128,8 +154,10 @@ pub struct Gui {
     /// Action chosen in the application menu, performed by the window after the update.
     app_menu_action: Option<BrowserAction>,
 
-    /// Whether the docked developer tools panel is open beside the page.
-    devtools_open: bool,
+    /// Pages whose docked developer tools panel is open.
+    ///
+    /// Opening the panel on one page leaves the others unchanged.
+    devtools_open: HashSet<WebViewId>,
 
     /// Screen rect of the docked developer tools panel, in device-independent pixels.
     ///
@@ -137,9 +165,20 @@ pub struct Gui {
     /// so the close button works and the page does not receive them.
     devtools_rect: egui::Rect,
 
-    /// AccessKit tree updates pending the next egui tick.
+    /// A record of accessibility tree ids that correspond to extant WebViews and have already been
+    /// sent to AccessKit. This is used to avoid focusing a grafted tree before it has been sent.
+    /// Pruned at the end of each GUI update.
+    sent_webview_accesskit_trees: HashSet<accesskit::TreeId>,
+
+    /// AccessKit tree updates pending to be sent during the next call to [`Self::update`].
     /// This allows us to ensure that graft nodes are sent before the subtrees they graft.
     pending_accesskit_updates: Vec<accesskit::TreeUpdate>,
+
+    /// Whether the [`WebViewWidget`] corresponding to the currently active [`WebView`] has keyboard
+    /// focus within the egui interface. This remains `true` even if the application loses system
+    /// focus, so that application focus can be re-set to the [`WebViewWidget`] once the application
+    /// regains system focus.
+    webview_widget_focused: bool,
 }
 
 fn truncate_with_ellipsis(input: &str, max_length: usize) -> String {
@@ -289,6 +328,7 @@ impl Gui {
         event_loop_proxy: EventLoopProxy<AppEvent>,
         rendering_context: Rc<OffscreenRenderingContext>,
         initial_url: Url,
+        device_pixel_override: Option<f32>,
     ) -> Self {
         rendering_context
             .make_current()
@@ -317,6 +357,13 @@ impl Gui {
             // On platforms where winit fails to obtain a system theme, fall back to a light theme
             // since it is the more common default.
             options.fallback_theme = egui::Theme::Light;
+
+            // Set the zoom before the first frame. egui otherwise uses a 10000² placeholder
+            // size when a pending zoom is applied with no previous frame, which panics when
+            // creating the RenderingContext (same fix as servoshell #49812).
+            options.zoom_factor = device_pixel_override.map_or(1.0, |device_pixel_override| {
+                device_pixel_override / winit_window.scale_factor() as f32
+            });
         });
 
         Self {
@@ -330,15 +377,18 @@ impl Gui {
             location_focus_requested: false,
             load_status: LoadStatus::Complete,
             status_text: None,
+            tooltip: None,
             can_go_back: false,
             can_go_forward: false,
             favicon_textures: Default::default(),
             toolbar_icons: Default::default(),
             app_menu: Default::default(),
             app_menu_action: None,
-            devtools_open: false,
+            devtools_open: Default::default(),
             devtools_rect: egui::Rect::NOTHING,
+            sent_webview_accesskit_trees: Default::default(),
             pending_accesskit_updates: vec![],
+            webview_widget_focused: false,
         }
     }
 
@@ -358,8 +408,11 @@ impl Gui {
         self.location_focus_requested = true;
     }
 
-    pub(crate) fn toggle_developer_tools(&mut self) {
-        self.devtools_open = !self.devtools_open;
+    /// Opens or closes the docked developer tools for this page only.
+    pub(crate) fn toggle_developer_tools(&mut self, webview_id: WebViewId) {
+        if !self.devtools_open.remove(&webview_id) {
+            self.devtools_open.insert(webview_id);
+        }
     }
 
     /// Opens or closes the application menu from the keyboard on the next update.
@@ -371,12 +424,14 @@ impl Gui {
         self.app_menu_action.take()
     }
 
-    pub(crate) fn surrender_focus(&self) {
-        self.context.egui_ctx.memory_mut(|memory| {
-            if let Some(focused) = memory.focused() {
-                memory.surrender_focus(focused);
-            }
-        });
+    /// See [`webview_widget_focused`](#structfield.webview_widget_focused)
+    pub(crate) fn webview_widget_focused(&self) -> bool {
+        self.webview_widget_focused
+    }
+
+    /// See [`webview_widget_focused`](#structfield.webview_widget_focused)
+    pub(crate) fn set_webview_widget_focused(&mut self, focused: bool) {
+        self.webview_widget_focused = focused;
     }
 
     pub(crate) fn on_window_event(
@@ -419,6 +474,34 @@ impl Gui {
         self.app_menu.contains_pointer(position)
     }
 
+    /// Draws the bookmark star over the right end of the location bar.
+    fn bookmark_star(
+        ui: &mut egui::Ui,
+        toolbar_icons: &mut ToolbarIconCache,
+        location_rect: egui::Rect,
+        bookmarked: bool,
+    ) -> egui::Response {
+        let (icon, label) = if bookmarked {
+            (ToolbarIcon::Bookmark, "Remove bookmark")
+        } else {
+            (ToolbarIcon::BookmarkHollow, "Bookmark this page")
+        };
+        let mut star_rect = location_rect;
+        star_rect.max.x -= BOOKMARK_STAR_INSET;
+        let star = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(star_rect), |ui| {
+                toolbar_icons.location_button(ui, icon).on_hover_text(label)
+            })
+            .inner;
+        star.widget_info(|| {
+            let mut info = WidgetInfo::new(Role::Button);
+            info.label = Some(label.into());
+            info.selected = Some(bookmarked);
+            info
+        });
+        star
+    }
+
     /// Draws a browser tab, checking for clicks and queues appropriate [`UserInterfaceCommand`]s.
     /// Using a custom widget here would've been nice, but it doesn't seem as though egui
     /// supports that, so we arrange multiple Widgets in a way that they look connected.
@@ -434,7 +517,6 @@ impl Gui {
             (_, Some(url)) => url.to_string(),
             _ => "New Tab".into(),
         };
-
         let inactive_bg_color = ui.visuals().window_fill;
         let active_bg_color = ui.visuals().widgets.active.weak_bg_fill;
         let active = window.active_webview().map(|webview| webview.id()) == Some(webview.id());
@@ -484,7 +566,7 @@ impl Gui {
                     .fill(egui::Color32::TRANSPARENT),
             );
             close_button.widget_info(|| {
-                let mut info = WidgetInfo::new(WidgetType::Button);
+                let mut info = WidgetInfo::new(Role::Button);
                 info.label = Some("Close".into());
                 info
             });
@@ -519,7 +601,7 @@ impl Gui {
                     .button(ui, ToolbarIcon::Close)
                     .on_hover_text("Close developer tools");
                 close_button.widget_info(|| {
-                    let mut info = WidgetInfo::new(WidgetType::Button);
+                    let mut info = WidgetInfo::new(Role::Button);
                     info.label = Some("Close developer tools".into());
                     info
                 });
@@ -542,7 +624,7 @@ impl Gui {
             .frame(frame)
             .exact_size(split_width)
             .resizable(false)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 (close_clicked, close_button_rect) = Self::devtools_header(ui, toolbar_icons);
                 // Fill the dock so the reserved rect is the full right half,
                 // not just the header row.
@@ -591,20 +673,22 @@ impl Gui {
                 let frame = egui::Frame::default()
                     .fill(ctx.style().visuals.window_fill)
                     .inner_margin(4.0);
-                Panel::top("toolbar").frame(frame).show_inside(ctx, |ui| {
+                Panel::top("toolbar").frame(frame).show(ctx, |ui| {
                     ui.allocate_ui_with_layout(
                         ui.available_size(),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+
                             let back_button = ui
                                 .add_enabled_ui(self.can_go_back, |ui| {
                                     toolbar_icons
-                                        .button(ui, ToolbarIcon::Back)
+                                        .navigation_button(ui, ToolbarIcon::Back)
                                         .on_hover_text("Back")
                                 })
                                 .inner;
                             back_button.widget_info(|| {
-                                let mut info = WidgetInfo::new(WidgetType::Button);
+                                let mut info = WidgetInfo::new(Role::Button);
                                 info.label = Some("Back".into());
                                 info
                             });
@@ -616,12 +700,12 @@ impl Gui {
                             let forward_button = ui
                                 .add_enabled_ui(self.can_go_forward, |ui| {
                                     toolbar_icons
-                                        .button(ui, ToolbarIcon::Forward)
+                                        .navigation_button(ui, ToolbarIcon::Forward)
                                         .on_hover_text("Forward")
                                 })
                                 .inner;
                             forward_button.widget_info(|| {
-                                let mut info = WidgetInfo::new(WidgetType::Button);
+                                let mut info = WidgetInfo::new(Role::Button);
                                 info.label = Some("Forward".into());
                                 info
                             });
@@ -633,10 +717,10 @@ impl Gui {
                             match self.load_status {
                                 LoadStatus::Started | LoadStatus::HeadParsed => {
                                     let stop_button = toolbar_icons
-                                        .button(ui, ToolbarIcon::Stop)
+                                        .navigation_button(ui, ToolbarIcon::Stop)
                                         .on_hover_text("Stop");
                                     stop_button.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("Stop".into());
                                         info
                                     });
@@ -646,10 +730,10 @@ impl Gui {
                                 },
                                 LoadStatus::Complete | LoadStatus::Stopped => {
                                     let reload_button = toolbar_icons
-                                        .button(ui, ToolbarIcon::Reload)
+                                        .navigation_button(ui, ToolbarIcon::Reload)
                                         .on_hover_text("Reload");
                                     reload_button.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("Reload".into());
                                         info
                                     });
@@ -663,10 +747,10 @@ impl Gui {
                             }
 
                             let home_button = toolbar_icons
-                                .button(ui, ToolbarIcon::Home)
+                                .navigation_button(ui, ToolbarIcon::Home)
                                 .on_hover_text("Home");
                             home_button.widget_info(|| {
-                                let mut info = WidgetInfo::new(WidgetType::Button);
+                                let mut info = WidgetInfo::new(Role::Button);
                                 info.label = Some("Home".into());
                                 info
                             });
@@ -674,49 +758,69 @@ impl Gui {
                                 *location_dirty = false;
                                 window.queue_user_interface_command(UserInterfaceCommand::Home);
                             }
-                            ui.add_space(2.0);
+                            ui.add_space(4.0);
 
                             ui.allocate_ui_with_layout(
                                 ui.available_size(),
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     let menu_button_response = toolbar_icons
-                                        .button(ui, ToolbarIcon::Menu)
+                                        .navigation_button(ui, ToolbarIcon::Menu)
                                         .on_hover_text("Menu");
                                     menu_button_response.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("Menu".into());
                                         info.selected = Some(app_menu.is_open());
                                         info
                                     });
                                     menu_button = Some(menu_button_response);
 
-                                    let mut experimental_preferences_enabled =
+                                    let experimental_preferences_enabled =
                                         state.experimental_preferences_enabled();
                                     let prefs_toggle = ui
-                                        .toggle_value(&mut experimental_preferences_enabled, "☢")
+                                        .add(
+                                            Button::selectable(
+                                                experimental_preferences_enabled,
+                                                "☢",
+                                            )
+                                            .min_size(egui::Vec2::splat(NAVIGATION_CONTROL_SIZE))
+                                            .corner_radius(TOOLBAR_BUTTON_CORNER_RADIUS),
+                                        )
                                         .on_hover_text("Enable experimental prefs");
                                     prefs_toggle.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("Enable experimental preferences".into());
                                         info.selected = Some(experimental_preferences_enabled);
                                         info
                                     });
                                     if prefs_toggle.clicked() {
                                         state.set_experimental_preferences_enabled(
-                                            experimental_preferences_enabled,
+                                            !experimental_preferences_enabled,
                                         );
                                         *location_dirty = false;
                                         window.queue_user_interface_command(
                                             UserInterfaceCommand::ReloadAll,
                                         );
                                     }
+                                    ui.add_space(4.0);
+
+                                    let widgets = &mut ui.visuals_mut().widgets;
+                                    for visuals in [
+                                        &mut widgets.inactive,
+                                        &mut widgets.hovered,
+                                        &mut widgets.active,
+                                    ] {
+                                        visuals.corner_radius =
+                                            egui::CornerRadius::same(LOCATION_CORNER_RADIUS);
+                                    }
 
                                     let location_id = location_id();
                                     let location_field = ui.add_sized(
-                                        ui.available_size(),
+                                        egui::vec2(ui.available_width(), NAVIGATION_CONTROL_SIZE),
                                         egui::TextEdit::singleline(location)
                                             .id(location_id)
+                                            .margin(LOCATION_TEXT_MARGIN)
+                                            .align(egui::Align2::LEFT_CENTER)
                                             .hint_text("Search or enter address"),
                                     );
 
@@ -785,6 +889,22 @@ impl Gui {
                                             );
                                         }
                                     }
+
+                                    if !*location_dirty &&
+                                        let Some(webview) = window.active_webview() &&
+                                        let Some(url) = webview.url() &&
+                                        let Some(bookmarked) = state.bookmark_state(&url)
+                                    {
+                                        let bookmark_star = Self::bookmark_star(
+                                            ui,
+                                            toolbar_icons,
+                                            location_field.rect,
+                                            bookmarked,
+                                        );
+                                        if bookmark_star.clicked() {
+                                            state.toggle_bookmark(&webview);
+                                        }
+                                    }
                                 },
                             );
                         },
@@ -792,7 +912,7 @@ impl Gui {
                 });
 
                 // A simple Tab header strip
-                let outer = Panel::top("tabs").show_inside(ctx, |ui| {
+                let outer = Panel::top("tabs").show(ctx, |ui| {
                     // Add scroll for overflowing tabs
                     egui::ScrollArea::horizontal()
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -819,7 +939,7 @@ impl Gui {
                                         .button(ui, ToolbarIcon::Plus)
                                         .on_hover_text("New tab");
                                     new_tab_button.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("New tab".into());
                                         info
                                     });
@@ -856,11 +976,19 @@ impl Gui {
                 *toolbar_height = Length::default();
             }
 
+            // The dock follows the active page. A closed page drops its open state.
+            self.devtools_open
+                .retain(|id| window.webview_by_id(*id).is_some());
+            let devtools_open = window
+                .active_webview()
+                .is_some_and(|webview| self.devtools_open.contains(&webview.id()));
             // Split the page area in half: the WebView keeps the left, developer tools the right.
-            if self.devtools_open {
+            if devtools_open {
                 let dock = Self::show_devtools_dock(ctx, toolbar_icons);
                 if dock.close_clicked {
-                    self.devtools_open = false;
+                    if let Some(webview) = window.active_webview() {
+                        self.devtools_open.remove(&webview.id());
+                    }
                     self.devtools_rect = egui::Rect::NOTHING;
                 } else {
                     self.devtools_rect = dock.panel_rect;
@@ -869,38 +997,56 @@ impl Gui {
                 self.devtools_rect = egui::Rect::NOTHING;
             }
 
-            let scale =
-                Scale::<_, DeviceIndependentPixel, DevicePixel>::new(ctx.pixels_per_point());
-
-            headed_window.for_each_active_dialog(window, |dialog| dialog.update(ctx));
-
             // If the top parts of the GUI changed size, then update the size of the WebView and also
             // the size of its RenderingContext.
-            let available_rect = ctx.available_rect_before_wrap();
+            let webview_rect = ctx.available_rect_before_wrap();
+            headed_window.for_each_active_dialog(window, |dialog| dialog.update(ctx, webview_rect));
 
-            // Build a graft node for each WebView.
-            let affine = {
-                // The grafted WebView tree reports bounds in device pixels relative to the
-                // WebView's own origin, so this node supplies the offset of the WebView within
-                // the window, and scales it to the same scale as the rest of the nodes in egui's
-                // AccessKit tree.
-                let scale = (1.0 / window.platform_window().hidpi_scale_factor().get()) as f64;
-                let x = available_rect.min.x as f64;
-                let y = available_rect.min.y as f64;
-                Affine::new([scale, 0.0, 0.0, scale, x, y])
-            };
-            for (webview_id, webview) in window.webviews() {
-                if let Some(tree_id) = webview.accesskit_tree_id() {
-                    let id = egui::Id::new(webview_id);
-                    ctx.accesskit_node_builder(id, |node| {
-                        node.set_tree_id(tree_id);
-                        // Only the transform is set: AccessKit consumers exclude graft nodes from
-                        // the presented tree, so bounds on this node would never be read.
-                        node.set_transform(affine);
-                    });
+            // Some other widget may have claimed focus on this tick, so detect if the currently
+            // focused egui widget is still a WebView.
+            let focused_widget = ctx.memory(|memory| memory.focused());
+            if focused_widget.is_some_and(|focused_widget| {
+                !window
+                    .webview_collection()
+                    .values()
+                    .any(|webview| egui::Id::unique(webview.id()) == focused_widget)
+            }) {
+                self.webview_widget_focused = false;
+            }
+
+            // Create a WebViewWidget for each webview, not just the active one, so that every
+            // webview gets an AccessKit graft node. This prevents any TreeUpdates from inactive
+            // webviews from causing a panic in AccessKit.
+            let scale_factor =
+                Scale::<_, DeviceIndependentPixel, DevicePixel>::new(ctx.pixels_per_point());
+            let active_webview = window.active_webview();
+            for (_, webview) in window.webviews() {
+                let webview_active = active_webview.as_ref() == Some(&webview);
+                let webview_contains_focus = webview_active && self.webview_widget_focused;
+
+                // AccessKit will panic if we try to focus a graft node whose grafted tree hasn't
+                // been sent yet, so we need to keep track of whether a TreeUpdate containing the
+                // grafted tree has been sent before focusing the WebViewWidget if accessibility is
+                // active.
+                let tree_id_sent = webview
+                    .accesskit_tree_id()
+                    .is_none_or(|tree_id| self.sent_webview_accesskit_trees.contains(&tree_id));
+                let can_take_focus = webview_active && webview.focused() && tree_id_sent;
+                let panel = WebViewWidget::new(
+                    webview.clone(),
+                    scale_factor,
+                    webview_rect,
+                    webview_contains_focus,
+                    can_take_focus,
+                );
+
+                // If focus moves into the WebView via keyboard or assistive technology, then we need
+                // to update the GUI state to reflect that.
+                if ctx.add(panel).gained_focus() {
+                    self.webview_widget_focused = true;
                 }
             }
-            let size = Size2D::new(available_rect.width(), available_rect.height()) * scale;
+            let size = Size2D::new(webview_rect.width(), webview_rect.height()) * scale_factor;
             if let Some(webview) = window.active_webview() &&
                 size != webview.size()
             {
@@ -913,18 +1059,31 @@ impl Gui {
             if let Some(status_text) = &self.status_text {
                 egui::Tooltip::always_open(
                     ctx.clone(),
-                    LayerId::new(Order::Tooltip, Id::new("tooltip")),
-                    "tooltip layer".into(),
-                    pos2(0.0, available_rect.max.y),
+                    LayerId::new(Order::Tooltip, Id::unique("tooltip")),
+                    Id::unique("tooltip layer"),
+                    webview_rect.right_bottom(),
                 )
                 .show(|ui| ui.add(Label::new(status_text.clone()).extend()));
+            }
+
+            if let Some(tooltip) = &self.tooltip &&
+                tooltip.shown_at.elapsed() >= TOOLTIP_DELAY
+            {
+                egui::Tooltip::always_open(
+                    ctx.clone(),
+                    LayerId::new(Order::Tooltip, Id::unique("embedder_tooltip")),
+                    Id::unique("embedder tooltip layer"),
+                    webview_rect.right_bottom(),
+                )
+                .at_pointer()
+                .show(|ui| ui.add(Label::new(tooltip.text.clone()).extend()));
             }
 
             window.repaint_webviews();
 
             if let Some(render_to_parent) = rendering_context.render_to_parent_callback() {
                 ctx.layer_painter(LayerId::background()).add(PaintCallback {
-                    rect: available_rect,
+                    rect: webview_rect,
                     callback: Arc::new(CallbackFn::new(move |info, painter| {
                         let clip = info.viewport_in_pixels();
                         let rect_in_parent = Rect::new(
@@ -950,8 +1109,18 @@ impl Gui {
             .as_mut()
             .expect("guaranteed by Gui::new()");
         for tree_update in self.pending_accesskit_updates.drain(..) {
+            let tree_id = tree_update.tree_id;
             adapter.update_if_active(|| tree_update);
+            self.sent_webview_accesskit_trees.insert(tree_id);
         }
+
+        // Prune any AccessKit tree ids which don't correspond to extant WebViews.
+        self.sent_webview_accesskit_trees.retain(|tree_id| {
+            window
+                .webview_collection()
+                .values()
+                .any(|webview| webview.accesskit_tree_id() == Some(*tree_id))
+        });
     }
 
     /// Paint the GUI, as of the last update.
@@ -1043,6 +1212,52 @@ impl Gui {
         }
 
         status_changed
+    }
+
+    pub(crate) fn show_tooltip(&mut self, webview_id: WebViewId, control: &TooltipControl) {
+        self.tooltip = Some(ActiveTooltip {
+            id: control.id,
+            webview_id,
+            text: control.text.clone(),
+            shown_at: Instant::now(),
+        });
+    }
+
+    /// Clears the tooltip only if it is still the one identified by `id`, so a late hide
+    /// for an old tooltip doesn't remove a newer one.
+    pub(crate) fn hide_tooltip(&mut self, id: EmbedderControlId) -> bool {
+        if self
+            .tooltip
+            .as_ref()
+            .is_some_and(|tooltip| tooltip.id == id)
+        {
+            self.tooltip = None;
+            return true;
+        }
+        false
+    }
+
+    /// restart the delay if a tooltip is waiting to be shown. Return true if this did.
+    pub(crate) fn restart_pending_tooltip_delay(&mut self) -> bool {
+        match self.tooltip {
+            Some(ref mut tooltip) if tooltip.shown_at.elapsed() != Duration::from_millis(0) => {
+                tooltip.shown_at = Instant::now();
+                true
+            },
+            _ => false,
+        }
+    }
+
+    pub(crate) fn dismiss_tooltips_for_webview(&mut self, webview_id: WebViewId) -> bool {
+        if self
+            .tooltip
+            .as_ref()
+            .is_some_and(|tooltip| tooltip.webview_id == webview_id)
+        {
+            self.tooltip = None;
+            return true;
+        }
+        false
     }
 
     fn update_status_text(&mut self, window: &ServoShellWindow) -> bool {
@@ -1152,6 +1367,7 @@ fn load_pending_favicons(
             continue;
         };
         let Some(favicon) = webview.favicon() else {
+            texture_cache.remove(&id);
             continue;
         };
 
@@ -1170,6 +1386,11 @@ fn load_pending_favicons(
 
 #[cfg(test)]
 mod tests {
+    /// egui 0.38 panics in debug if a frame's texture updates are dropped unused.
+    fn finish_ui(mut output: egui::FullOutput) {
+        output.textures_delta.clear();
+    }
+
     use euclid::Point2D;
 
     use super::*;
@@ -1215,6 +1436,81 @@ mod tests {
         );
     }
 
+    /// Shows a location bar with its star and returns their responses.
+    fn location_bar_with_star(
+        ui: &mut egui::Ui,
+        icons: &mut ToolbarIconCache,
+        text: &mut String,
+    ) -> (egui::Response, egui::Response) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let field = ui.add_sized(
+                egui::vec2(400.0, NAVIGATION_CONTROL_SIZE),
+                egui::TextEdit::singleline(text).margin(LOCATION_TEXT_MARGIN),
+            );
+            let star = Gui::bookmark_star(ui, icons, field.rect, false);
+            (field, star)
+        })
+        .inner
+    }
+
+    #[test]
+    fn the_bookmark_star_stays_inside_the_frame_of_the_location_bar() {
+        let ctx = egui::Context::default();
+        let mut icons = ToolbarIconCache::default();
+        let mut text = String::new();
+
+        finish_ui(ctx.run_ui(screen_input(vec![]), |ui| {
+            let (field, star) = location_bar_with_star(ui, &mut icons, &mut text);
+
+            assert!(
+                field
+                    .rect
+                    .shrink(BOOKMARK_STAR_INSET)
+                    .contains_rect(star.rect)
+            );
+            assert_eq!(star.rect.right(), field.rect.right() - BOOKMARK_STAR_INSET);
+            assert_eq!(star.rect.center().y, field.rect.center().y);
+            assert!(field.rect.right() - star.rect.left() <= LOCATION_TEXT_MARGIN.right as f32);
+        }));
+    }
+
+    #[test]
+    fn a_click_on_the_star_does_not_reach_the_location_bar() {
+        let ctx = egui::Context::default();
+        let mut icons = ToolbarIconCache::default();
+        let mut text = String::new();
+        let mut star_center = egui::Pos2::ZERO;
+        finish_ui(ctx.run_ui(screen_input(vec![]), |ui| {
+            star_center = location_bar_with_star(ui, &mut icons, &mut text)
+                .1
+                .rect
+                .center();
+        }));
+
+        let button = |pressed| egui::Event::PointerButton {
+            pos: star_center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let mut star_clicked = false;
+        for events in [
+            vec![egui::Event::PointerMoved(star_center), button(true)],
+            vec![button(false)],
+            vec![],
+        ] {
+            finish_ui(ctx.run_ui(screen_input(events), |ui| {
+                let (field, star) = location_bar_with_star(ui, &mut icons, &mut text);
+
+                star_clicked |= star.clicked();
+                assert!(!field.clicked());
+                assert!(!field.has_focus());
+                assert!(!field.hovered());
+            }));
+        }
+        assert!(star_clicked);
+    }
+
     #[test]
     fn devtools_dock_splits_the_page_vertically() {
         let ctx = egui::Context::default();
@@ -1226,7 +1522,7 @@ mod tests {
             close_button_rect: egui::Rect::NOTHING,
         };
 
-        let _ = ctx.run_ui(screen_input(vec![]), |ui| {
+        finish_ui(ctx.run_ui(screen_input(vec![]), |ui| {
             let content = ui.available_rect_before_wrap();
             dock = Gui::show_devtools_dock(ui, &mut icons);
             page = ui.available_rect_before_wrap();
@@ -1243,7 +1539,7 @@ mod tests {
             assert!(dock.panel_rect.height() > content.height() * 0.9);
             assert!(dock.close_button_rect.center().x > content.center().x);
             assert!(!dock.close_clicked);
-        });
+        }));
     }
 
     #[test]
@@ -1252,15 +1548,17 @@ mod tests {
         let mut icons = ToolbarIconCache::default();
         let mut close_button_rect = egui::Rect::NOTHING;
 
-        let _ = ctx.run_ui(screen_input(vec![]), |ui| {
+        finish_ui(ctx.run_ui(screen_input(vec![]), |ui| {
             close_button_rect = Gui::show_devtools_dock(ui, &mut icons).close_button_rect;
-        });
+        }));
         assert!(close_button_rect.is_positive());
 
         let mut close_clicked = false;
-        let _ = ctx.run_ui(screen_input(click(close_button_rect.center())), |ui| {
-            close_clicked = Gui::show_devtools_dock(ui, &mut icons).close_clicked;
-        });
+        finish_ui(
+            ctx.run_ui(screen_input(click(close_button_rect.center())), |ui| {
+                close_clicked = Gui::show_devtools_dock(ui, &mut icons).close_clicked;
+            }),
+        );
         assert!(close_clicked);
     }
 

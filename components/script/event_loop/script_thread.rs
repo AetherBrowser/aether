@@ -34,7 +34,6 @@ use background_hang_monitor_api::{
     HangAnnotation, MonitoredComponentId, MonitoredComponentType,
 };
 use bytes::Bytes;
-use chrono::{DateTime, Local};
 use crossbeam_channel::unbounded;
 use data_url::mime::Mime;
 #[cfg(feature = "devtools")]
@@ -53,6 +52,7 @@ use fonts::{FontContext, SystemFontServiceProxy, WebFontLoadEvent};
 use headers::{HeaderMapExt, LastModified, ReferrerPolicy as ReferrerPolicyHeader};
 use http::header::REFRESH;
 use hyper_serde::Serde;
+use jiff::ZonedDateTime;
 use js::context::{JSContext, NoGC};
 use js::glue::GetWindowProxyClass;
 use js::jsapi::{GCReason, JSContext as UnsafeJSContext, JSGCParamKey};
@@ -64,9 +64,9 @@ use media::WindowGLContext;
 use metrics::MAX_TASK_NS;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
-use net_traits::image_cache::{ImageCacheFactory, ImageCacheResponseMessage};
+use net_traits::image_cache::{ImageCache, ImageCacheFactory, ImageCacheResponseMessage};
 use net_traits::pub_domains::is_same_site;
-use net_traits::request::{Referrer, RequestId};
+use net_traits::request::{Referrer, RequestId, UpgradeInsecureNavigations};
 use net_traits::response::ResponseInit;
 use net_traits::{
     FetchMetadata, FetchResponseMsg, Metadata, NetworkError, ResourceFetchTiming, ResourceThreads,
@@ -81,6 +81,8 @@ use profile_traits::tab_stats::{
 };
 use profile_traits::time::ProfilerCategory;
 use profile_traits::time_profile;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::cell::DomRefCell;
 use script_traits::{
@@ -100,12 +102,15 @@ use servo_base::{Epoch, generic_channel};
 use servo_canvas_traits::webgl::WebGLPipeline;
 use servo_config::opts::{self, DiagnosticsLoggingOption};
 use servo_config::{pref, prefs};
+#[cfg(feature = "devtools")]
 use servo_constellation_traits::{
-    HistoryTraversalSource, LoadData, LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent,
-    RemoteFocusOperation, ScreenshotReadinessResponse, ScriptToConstellationChan,
-    ScriptToConstellationMessage, ScrollStateUpdate, ServiceWorkerState,
-    SessionHistoryTraversalRequest, StructuredSerializedData, TargetSnapshotParams,
-    TraversalDirection, WindowSizeType,
+    HistoryTraversalSource, SessionHistoryTraversalRequest, TraversalDirection,
+};
+use servo_constellation_traits::{
+    LoadData, LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
+    ScreenshotReadinessResponse, ScriptToConstellationChan, ScriptToConstellationMessage,
+    ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData, TargetSnapshotParams,
+    WindowSizeType,
 };
 use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot, ServoUrl};
 use smallvec::SmallVec;
@@ -138,9 +143,7 @@ use crate::dom::customelementregistry::{
     CallbackReaction, CustomElementDefinition, CustomElementReactionStack,
 };
 use crate::dom::document::focus::FocusableArea;
-use crate::dom::document::{
-    AbortReason, Document, HasBrowsingContext, IsHTMLDocument, RenderingUpdateReason,
-};
+use crate::dom::document::{AbortReason, Document, HasBrowsingContext, IsHTMLDocument};
 use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmliframeelement::{HTMLIFrameElement, IframeContext, ProcessingMode};
@@ -149,7 +152,6 @@ use crate::dom::node::{Node, NodeTraits};
 use crate::dom::servoparser::{ParserContext, ServoParser};
 #[cfg(feature = "devtools")]
 use crate::dom::types::DebuggerGlobalScope;
-use crate::dom::types::SharedWorker;
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
 use crate::dom::window::Window;
@@ -177,6 +179,12 @@ use crate::runtime::script_runtime::{
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::script_execution::{RethrowErrors, ScriptOptions};
 use crate::tasks::task_queue::TaskQueue;
+
+pub(crate) struct RealmPrerequisites {
+    pub(crate) user_scripts: Rc<Vec<UserScript>>,
+    pub(crate) layout_config: LayoutConfig,
+    pub(crate) image_cache: Arc<dyn ImageCache>,
+}
 
 thread_local!(static SCRIPT_THREAD_ROOT: Cell<Option<*const ScriptThread>> = const { Cell::new(None) });
 
@@ -276,8 +284,8 @@ impl Default for SharedRwLocks {
 }
 
 #[derive(JSTraceable)]
-// ScriptThread instances are rooted on creation, so this is okay
-#[cfg_attr(crown, expect(crown::unrooted_must_root))]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_in_rc)]
 pub struct ScriptThread {
     /// A reference to the currently operating `ScriptThread`. This should always be
     /// upgradable to an `Rc` as long as the `ScriptThread` is running.
@@ -372,8 +380,9 @@ pub struct ScriptThread {
     /// Unminify Javascript.
     unminify_js: bool,
 
-    /// Directory with stored unminified scripts
-    local_script_source: Option<String>,
+    /// A directory with local script source overrides. This allows the embedder to override the
+    /// contents of scripts with one from the local disk.
+    local_script_source_override: Option<String>,
 
     /// Unminify Css.
     unminify_css: bool,
@@ -428,7 +437,7 @@ pub struct ScriptThread {
     needs_rendering_update: Arc<AtomicBool>,
 
     #[cfg(feature = "devtools")]
-    debugger_global: Dom<DebuggerGlobalScope>,
+    debugger_global: Option<Dom<DebuggerGlobalScope>>,
 
     debugger_paused: Cell<bool>,
 
@@ -493,6 +502,18 @@ impl Drop for ScriptMemoryFailsafe<'_> {
 }
 
 impl ScriptThreadFactory for ScriptThread {
+    fn create_shared_worker_manager(
+        senders: servo_constellation_traits::SharedWorkerManagerSenders,
+        origin: ImmutableOrigin,
+        image_cache_factory: Arc<dyn ImageCacheFactory>,
+    ) -> JoinHandle<()> {
+        crate::sharedworker_manager::SharedWorkerManager::create(
+            senders,
+            origin,
+            image_cache_factory,
+        )
+    }
+
     fn create(
         state: InitialScriptState,
         layout_factory: Arc<dyn LayoutFactory>,
@@ -659,10 +680,14 @@ impl ScriptThread {
 
         // Step 5: If the result of should navigation request of type be blocked by
         // Content Security Policy? given request and cspNavigationType is "Blocked", then return. [CSP]
-        if initiator_global
-            .get_csp_list()
-            .should_navigation_request_be_blocked(cx, initiator_global, load_data, container)
-        {
+        if initiator_global.call_on_csp_list(|csp_list| {
+            csp_list.should_navigation_request_be_blocked(
+                cx,
+                initiator_global,
+                load_data,
+                container,
+            )
+        }) {
             return false;
         }
 
@@ -938,24 +963,28 @@ impl ScriptThread {
         let gpu_id_hub = Arc::new(IdentityHub::default());
 
         #[cfg(feature = "devtools")]
-        let debugger_global = {
-            let debugger_global = DebuggerGlobalScope::new(
-                PipelineId::new(),
-                senders.devtools_server_sender.clone(),
-                senders.devtools_client_to_script_thread_sender.clone(),
-                senders.memory_profiler_sender.clone(),
-                senders.time_profiler_sender.clone(),
-                senders.pipeline_to_constellation_sender.clone(),
-                senders.pipeline_to_embedder_sender.clone(),
-                state.resource_threads.clone(),
-                state.storage_threads.clone(),
-                #[cfg(feature = "webgpu")]
-                gpu_id_hub.clone(),
-                &mut cx,
-            );
-            debugger_global.execute(&mut cx);
-            debugger_global
-        };
+        let devtools_client_to_script_thread_sender = if pref!(devtools_server_enabled) {
+            Some(&senders.devtools_client_to_script_thread_sender)
+        } else {
+            None
+        }
+        .cloned();
+
+        #[cfg(feature = "devtools")]
+        let debugger_global = DebuggerGlobalScope::new_if_needed(
+            &mut cx,
+            PipelineId::new(),
+            &senders.devtools_server_sender,
+            &devtools_client_to_script_thread_sender,
+            &senders.memory_profiler_sender,
+            &senders.time_profiler_sender,
+            &senders.pipeline_to_constellation_sender,
+            &senders.pipeline_to_embedder_sender,
+            &state.resource_threads,
+            &state.storage_threads,
+            #[cfg(feature = "webgpu")]
+            &gpu_id_hub,
+        );
 
         let shared_style_locks = Default::default();
         let user_contents_for_manager_id =
@@ -989,7 +1018,7 @@ impl ScriptThread {
                     timer_scheduler: Default::default(),
                     js_runtime: Rc::new(runtime),
                     mutation_observers: Default::default(),
-                    system_font_service: Arc::new(state.system_font_service.to_proxy()),
+                    system_font_service: SystemFontServiceProxy::new(&state.system_font_service),
                     #[cfg(feature = "webgl")]
                     webgl_chan: state.webgl_chan,
                     #[cfg(feature = "webxr")]
@@ -1000,7 +1029,7 @@ impl ScriptThread {
                         .debug
                         .is_enabled(DiagnosticsLoggingOption::ProfileScriptEvents),
                     unminify_js: opts.unminify_js,
-                    local_script_source: opts.local_script_source.clone(),
+                    local_script_source_override: opts.local_script_source_override.clone(),
                     unminify_css: opts.unminify_css,
                     shared_style_locks,
                     user_contents_for_manager_id: RefCell::new(user_contents_for_manager_id),
@@ -1014,7 +1043,8 @@ impl ScriptThread {
                     tab_stats_heartbeat: Default::default(),
                     needs_rendering_update: Arc::new(AtomicBool::new(false)),
                     #[cfg(feature = "devtools")]
-                    debugger_global: debugger_global.as_traced(),
+                    debugger_global: debugger_global
+                        .map(|debugger_global| debugger_global.as_traced()),
                     debugger_paused: Cell::new(false),
                     privileged_urls: state.privileged_urls,
                     this: weak_script_thread.clone(),
@@ -1210,6 +1240,11 @@ impl ScriptThread {
             };
 
             if !document.is_fully_active() {
+                if !document.is_active() {
+                    document
+                        .event_handler()
+                        .clear_pending_events_and_notify_embedder(cx.no_gc());
+                }
                 continue;
             }
 
@@ -1282,8 +1317,8 @@ impl ScriptThread {
                 // > global object as the timestamp [WEBANIMATIONS]
                 document.update_animations_and_send_events(cx);
 
-                // TODO(#31866): Implement "run the fullscreen steps" from
-                // https://fullscreen.spec.whatwg.org/multipage/#run-the-fullscreen-steps.
+                // > 12. For each doc of docs, run the fullscreen steps for doc.
+                document.overlay_handler().run_the_fullscreen_steps(cx);
 
                 // TODO(#31868): Implement the "context lost steps" from
                 // https://html.spec.whatwg.org/multipage/#context-lost-steps.
@@ -1294,21 +1329,11 @@ impl ScriptThread {
                 document.run_the_animation_frame_callbacks(cx);
             }
 
-            // Run the resize observer steps.
-            let mut depth = Default::default();
-            while document.gather_active_resize_observations_at_depth(cx, &depth) {
-                // Note: this will reflow the doc.
-                depth = document.broadcast_active_resize_observations(cx);
-            }
-
-            if document.has_skipped_resize_observations() {
-                document.deliver_resize_loop_error_notification(cx);
-                // Ensure that another turn of the event loop occurs to process
-                // the skipped observations.
-                document.add_rendering_update_reason(
-                    RenderingUpdateReason::ResizeObserverStartedObservingTarget,
-                );
-            }
+            // Run the resize observer steps. Note that this can cause a reflow
+            // of the Document.
+            // Step 16. For each doc of docs:
+            //  (the resize observer substeps are contained within this step)
+            document.run_the_resize_observer_steps(cx);
 
             // <https://html.spec.whatwg.org/multipage/#focus-fixup-rule>
             // > For each doc of docs, if the focused area of doc is not a focusable area, then run the
@@ -1343,7 +1368,7 @@ impl ScriptThread {
             }
 
             // > 23. For each doc of docs, process top layer removals given doc.
-            document.process_top_layer_removals(cx.no_gc());
+            document.overlay_handler().process_top_layer_removals(cx);
         }
 
         let should_generate_frame = !painters_generating_frames.is_empty();
@@ -1487,10 +1512,6 @@ impl ScriptThread {
                     // An event came-in from a document that is not fully-active, it has been stored by the task-queue.
                     // Continue without adding it to "sequential".
                 },
-                MixedMessage::FromConstellation(ScriptThreadMessage::ExitFullScreen(id)) => self
-                    .profile_event(ScriptThreadEventCategory::ExitFullscreen, Some(id), || {
-                        self.handle_exit_fullscreen(cx, id);
-                    }),
                 _ => {
                     sequential.push(event);
                 },
@@ -1611,6 +1632,9 @@ impl ScriptThread {
         match *msg {
             MixedMessage::FromConstellation(ref inner_msg) => match *inner_msg {
                 ScriptThreadMessage::SendInputEvent(..) => ScriptThreadEventCategory::InputEvent,
+                ScriptThreadMessage::ExitFullScreen(..) => {
+                    ScriptThreadEventCategory::ExitFullscreen
+                },
                 _ => ScriptThreadEventCategory::ConstellationMsg,
             },
             #[cfg(feature = "devtools")]
@@ -1681,6 +1705,9 @@ impl ScriptThread {
                 },
                 ScriptThreadEventCategory::FontLoading => {
                     time_profile!(ProfilerCategory::ScriptFontLoading, None, profiler_chan, f)
+                },
+                ScriptThreadEventCategory::Functional => {
+                    time_profile!(ProfilerCategory::ScriptFunctional, None, profiler_chan, f)
                 },
                 ScriptThreadEventCategory::FormPlannedNavigation => time_profile!(
                     ProfilerCategory::ScriptPlannedNavigation,
@@ -1947,6 +1974,8 @@ impl ScriptThread {
                 self.handle_webdriver_msg(cx, pipeline_id, msg)
             },
             ScriptThreadMessage::WebFontLoadFinished(pipeline_id, event) => {
+                self.handle_finished_web_font_loads(cx, pipeline_id);
+
                 // If the font load did not succeed then this message only serves to bump the script thread
                 // so it attempts to resolve the document.fonts.ready promise. This happens as a result
                 // of processing this message, so there's nothing more to do.
@@ -1959,12 +1988,14 @@ impl ScriptThread {
                 parent: parent_id,
                 child: child_id,
                 aborted,
+                initial_about_blank,
             } => self.handle_iframe_finished_loading(
                 cx,
                 parent_id,
                 browsing_context_id,
                 child_id,
                 aborted,
+                initial_about_blank,
             ),
             ScriptThreadMessage::DispatchStorageEvent(
                 pipeline_id,
@@ -1994,6 +2025,9 @@ impl ScriptThread {
             ScriptThreadMessage::PaintMetric(pipeline_id, event) => {
                 self.handle_paint_metric(cx, pipeline_id, event)
             },
+            ScriptThreadMessage::ExitFullScreen(pipeline_id) => {
+                self.handle_exit_fullscreen(cx, pipeline_id)
+            },
             ScriptThreadMessage::MediaSessionAction(pipeline_id, action) => {
                 self.handle_media_session_action(cx, pipeline_id, action)
             },
@@ -2013,7 +2047,6 @@ impl ScriptThread {
                 }
             },
             msg @ ScriptThreadMessage::SpawnPipeline(..) |
-            msg @ ScriptThreadMessage::ExitFullScreen(..) |
             msg @ ScriptThreadMessage::ExitScriptThread => {
                 panic!("should have handled {:?} already", msg)
             },
@@ -2148,18 +2181,20 @@ impl ScriptThread {
                 reason,
                 msg,
             } => {
-                let global = self.documents.borrow().find_global(pipeline_id).unwrap();
-                let _ac = enter_auto_realm(cx, &*global);
-                global.gpu_device_lost(device, reason, msg);
+                if let Some(global) = self.documents.borrow().find_global(pipeline_id) {
+                    let _ac = enter_auto_realm(cx, &*global);
+                    global.gpu_device_lost(device, reason, msg);
+                } // page can already be destroyed
             },
             WebGPUMsg::UncapturedError {
                 device,
                 pipeline_id,
                 error,
             } => {
-                let global = self.documents.borrow().find_global(pipeline_id).unwrap();
-                let _ac = enter_auto_realm(cx, &*global);
-                global.handle_uncaptured_gpu_error(device, error);
+                if let Some(global) = self.documents.borrow().find_global(pipeline_id) {
+                    let _ac = enter_auto_realm(cx, &*global);
+                    global.handle_uncaptured_gpu_error(device, error);
+                } // page can already be destroyed
             },
             _ => {},
         }
@@ -2273,6 +2308,9 @@ impl ScriptThread {
             DevtoolScriptControlMsg::GetXPath(id, node_id, reply) => {
                 devtools::handle_get_xpath(&self.devtools_state, id, &node_id, reply)
             },
+            DevtoolScriptControlMsg::GetBackgroundColor(id, node_id, reply) => {
+                devtools::handle_get_background_color(cx, &self.devtools_state, id, &node_id, reply)
+            },
             DevtoolScriptControlMsg::GetInnerOrOuterHTML(id, node_id, reply, html_type) => {
                 devtools::handle_get_inner_or_outer_html(
                     cx,
@@ -2354,56 +2392,74 @@ impl ScriptThread {
                 )
             },
             DevtoolScriptControlMsg::Eval(code, id, frame_actor_id, eager, reply) => {
-                self.debugger_global.fire_eval(
-                    cx,
-                    code.into(),
-                    id,
-                    None,
-                    frame_actor_id,
-                    eager,
-                    reply,
-                );
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_eval(
+                        cx,
+                        code.into(),
+                        id,
+                        None,
+                        frame_actor_id,
+                        eager,
+                        reply,
+                    );
+                }
             },
             DevtoolScriptControlMsg::GetPossibleBreakpoints(spidermonkey_id, result_sender) => {
-                self.debugger_global.fire_get_possible_breakpoints(
-                    cx,
-                    spidermonkey_id,
-                    result_sender,
-                );
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_get_possible_breakpoints(
+                        cx,
+                        spidermonkey_id,
+                        result_sender,
+                    );
+                }
             },
             DevtoolScriptControlMsg::SetBreakpoint(spidermonkey_id, script_id, offset) => {
-                self.debugger_global
-                    .fire_set_breakpoint(cx, spidermonkey_id, script_id, offset);
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_set_breakpoint(cx, spidermonkey_id, script_id, offset);
+                }
             },
             DevtoolScriptControlMsg::ClearBreakpoint(spidermonkey_id, script_id, offset) => {
-                self.debugger_global
-                    .fire_clear_breakpoint(cx, spidermonkey_id, script_id, offset);
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_clear_breakpoint(cx, spidermonkey_id, script_id, offset);
+                }
             },
             DevtoolScriptControlMsg::Interrupt => {
-                self.debugger_global.fire_interrupt(cx);
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_interrupt(cx);
+                }
             },
             DevtoolScriptControlMsg::ListFrames(pipeline_id, start, count, result_sender) => {
-                self.debugger_global
-                    .fire_list_frames(cx, pipeline_id, start, count, result_sender);
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_list_frames(cx, pipeline_id, start, count, result_sender);
+                }
             },
             DevtoolScriptControlMsg::GetEnvironment(request, result_sender) => {
-                self.debugger_global
-                    .fire_get_environment(cx, request, result_sender);
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_get_environment(cx, request, result_sender);
+                }
             },
             DevtoolScriptControlMsg::Resume(resume_limit_type, frame_actor_id) => {
-                self.debugger_global
-                    .fire_resume(cx, resume_limit_type, frame_actor_id);
-                self.debugger_paused.set(false);
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_resume(cx, resume_limit_type, frame_actor_id);
+                    self.debugger_paused.set(false);
+                }
             },
             DevtoolScriptControlMsg::Blackbox(spidermonkey_id, coverage) => {
-                self.debugger_global
-                    .fire_blackbox(cx, spidermonkey_id, coverage);
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_blackbox(cx, spidermonkey_id, coverage);
+                }
             },
             DevtoolScriptControlMsg::Unblackbox(spidermonkey_id, coverage) => {
-                self.debugger_global
-                    .fire_unblackbox(cx, spidermonkey_id, coverage);
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_unblackbox(cx, spidermonkey_id, coverage);
+                }
             },
         }
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(crate) fn debugger_global(&self) -> Option<DomRoot<DebuggerGlobalScope>> {
+        self.debugger_global.as_ref().map(Dom::as_rooted)
     }
 
     /// Enter a nested event loop for debugger pause.
@@ -2647,6 +2703,15 @@ impl ScriptThread {
             WebDriverScriptCommand::GetActiveElement(reply) => {
                 webdriver_handlers::handle_get_active_element(&documents, pipeline_id, reply)
             },
+            WebDriverScriptCommand::GetComputedLabel(node_id, reply) => {
+                webdriver_handlers::handle_get_computed_label(
+                    cx,
+                    &documents,
+                    pipeline_id,
+                    node_id,
+                    reply,
+                )
+            },
             WebDriverScriptCommand::GetComputedRole(node_id, reply) => {
                 webdriver_handlers::handle_get_computed_role(
                     cx,
@@ -2670,7 +2735,6 @@ impl ScriptThread {
             },
             WebDriverScriptCommand::GetElementAttribute(node_id, name, reply) => {
                 webdriver_handlers::handle_get_attribute(
-                    cx,
                     &documents,
                     pipeline_id,
                     node_id,
@@ -2759,16 +2823,6 @@ impl ScriptThread {
                 strict_file_interactability,
                 reply,
             ),
-            WebDriverScriptCommand::AddLoadStatusSender(_, response_sender) => {
-                webdriver_handlers::handle_add_load_status_sender(
-                    &documents,
-                    pipeline_id,
-                    response_sender,
-                )
-            },
-            WebDriverScriptCommand::RemoveLoadStatusSender(_) => {
-                webdriver_handlers::handle_remove_load_status_sender(&documents, pipeline_id)
-            },
             // https://github.com/servo/servo/issues/23535
             // The Script messages need different treatment since the JS script might mutate
             // `self.documents`, which would conflict with the immutable borrow of it that
@@ -2822,6 +2876,10 @@ impl ScriptThread {
             .get(&new_state.id)
             .and_then(Weak::upgrade)
         else {
+            warn!(
+                "trying to update unknown webview state for {:?}",
+                new_state.id
+            );
             return;
         };
 
@@ -2893,7 +2951,7 @@ impl ScriptThread {
         let document = self.documents.borrow().find_document(id);
         if let Some(document) = document {
             let mut realm = enter_auto_realm(cx, &*document);
-            document.exit_fullscreen(&mut realm);
+            document.overlay_handler().exit_fullscreen(&mut realm);
         }
     }
 
@@ -2902,10 +2960,6 @@ impl ScriptThread {
             ScriptThreadEventCategory::SpawnPipeline,
             Some(new_pipeline_info.new_pipeline_id),
             || {
-                #[cfg(feature = "devtools")]
-                self.devtools_state
-                    .notify_pipeline_created(new_pipeline_info.new_pipeline_id);
-
                 // Kick off the fetch for the new resource.
                 let webview_state = self.shared_webview_state(&new_pipeline_info.webview_state);
                 self.pre_page_load(cx, InProgressLoad::new(new_pipeline_info, webview_state));
@@ -3205,11 +3259,12 @@ impl ScriptThread {
             browsing_context_id,
             webview_id,
             Some(parent_pipeline_id),
-            Some(frame_element),
+            Some(&frame_element),
             // Any local window proxy has already been created, so there
             // is no need to pass along existing opener information that
             // will be discarded.
             None,
+            new_pipeline_id,
         );
     }
 
@@ -3240,8 +3295,12 @@ impl ScriptThread {
 
     /// Window was resized, but this script was not active, so don't reflow yet
     fn handle_resize_inactive_msg(&self, id: PipelineId, new_viewport_details: ViewportDetails) {
-        let window = self.documents.borrow().find_window(id)
-            .expect("ScriptThread: received a resize msg for a pipeline not in this script thread. This is a bug.");
+        let Some(window) = self.documents.borrow().find_window(id) else {
+            // This can happen when a navigation away from about:blank begins
+            // and the iframe is resized.
+            warn!("ScriptThread: received a resize msg for a pipeline not in this script thread.");
+            return;
+        };
         window.set_viewport_details(new_viewport_details);
     }
 
@@ -3343,7 +3402,20 @@ impl ScriptThread {
                 parser.abort(cx, AbortReason::PipelineExited);
             }
 
+            let window = document.window();
+
             if !document.window_detached() {
+                // https://html.spec.whatwg.org/multipage/#nav-traversal-ui:close-a-top-level-traversable
+                // > Browser user agents should offer users the ability to arbitrarily close
+                // > any top-level traversable in their top-level traversable set.
+                //
+                // Make sure to do this before shutting down layout, as unloading can access
+                // layout information as well such as `getBoundingClientRect`
+                if discard_browsing_context == DiscardBrowsingContext::Yes && window.is_top_level()
+                {
+                    window.close(cx);
+                }
+
                 debug!("{pipeline_id}: Shutting down layout");
                 document.window().layout_mut().exit_now();
             }
@@ -3355,7 +3427,6 @@ impl ScriptThread {
             if !document.window_detached() {
                 // We discard the browsing context after requesting layout shut down,
                 // to avoid running layout on detached iframes.
-                let window = document.window();
                 if discard_browsing_context == DiscardBrowsingContext::Yes {
                     let browsing_context_id = window.window_proxy().browsing_context_id();
                     window.discard_browsing_context();
@@ -3450,6 +3521,26 @@ impl ScriptThread {
         });
     }
 
+    /// Updates the `FontFace`s of `@font-face` rules whose fonts finished loading, so that their
+    /// status and `loaded` promise reflect the result of the load.
+    fn handle_finished_web_font_loads(&self, cx: &mut JSContext, pipeline_id: PipelineId) {
+        let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
+            return;
+        };
+
+        let finished_loads = document
+            .window()
+            .font_context()
+            .take_finished_web_font_loads();
+        if finished_loads.is_empty() {
+            return;
+        }
+
+        document
+            .Fonts(cx)
+            .handle_finished_web_font_loads(cx, finished_loads);
+    }
+
     /// Handles a Web font being loaded. Does nothing if the page no longer exists.
     fn handle_web_font_loaded(&self, no_gc: &NoGC, pipeline_id: PipelineId) {
         let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
@@ -3509,13 +3600,14 @@ impl ScriptThread {
         browsing_context_id: BrowsingContextId,
         child_id: PipelineId,
         aborted: bool,
+        initial_about_blank: bool,
     ) {
         let iframe = self
             .documents
             .borrow()
             .find_iframe(parent_id, browsing_context_id);
         match iframe {
-            Some(iframe) => iframe.load_finished(cx, child_id, aborted),
+            Some(iframe) => iframe.load_finished(cx, child_id, aborted, initial_about_blank),
             None => warn!("Message sent to closed pipeline {}.", parent_id),
         }
     }
@@ -3565,51 +3657,40 @@ impl ScriptThread {
             incomplete.load_data.url, incomplete.pipeline_id
         );
 
-        let font_context = Arc::new(FontContext::new(
-            self.system_font_service.clone(),
-            self.paint_api.clone(),
-            self.resource_threads.clone(),
-        ));
-
-        let font_resolver = Arc::new(SvgFontResolver::new(font_context.clone()));
-
-        let image_cache = self.image_cache_factory.create(
-            webview_id,
+        let realm_prerequisites = self.realm_prerequisites(
+            &incomplete.webview_state,
             incomplete.pipeline_id,
-            &self.paint_api,
-            font_resolver,
+            final_url.clone(),
+            incomplete.parent_info.is_some(),
+            incomplete.viewport_details,
+            incomplete.user_content_manager_id,
         );
+        let image_cache = realm_prerequisites.image_cache;
+        let webview_state = incomplete.webview_state.clone();
 
-        let (user_contents, user_stylesheets) = incomplete
-            .user_content_manager_id
-            .and_then(|user_content_manager_id| {
-                self.user_contents_for_manager_id
-                    .borrow()
-                    .get(&user_content_manager_id)
-                    .map(|script_thread_user_contents| {
-                        (
-                            script_thread_user_contents.user_scripts.clone(),
-                            script_thread_user_contents.user_stylesheets.clone(),
-                        )
-                    })
-            })
-            .unwrap_or_default();
-
-        let layout_config = LayoutConfig {
-            id: incomplete.pipeline_id,
-            webview_id,
-            url: final_url.clone(),
-            is_iframe: incomplete.parent_info.is_some(),
-            script_chan: self.senders.constellation_sender.clone(),
-            image_cache: image_cache.clone(),
-            font_context,
-            time_profiler_chan: self.senders.time_profiler_sender.clone(),
-            paint_api: self.paint_api.clone(),
-            viewport_details: incomplete.viewport_details,
-            user_stylesheets,
-            theme: incomplete.webview_state.theme.get(),
-            embedder_chan: self.senders.pipeline_to_embedder_sender.clone(),
-        };
+        let iframe = incomplete.parent_info.and_then(|parent_id| {
+            self.documents
+                .borrow()
+                .find_iframe(parent_id, incomplete.browsing_context_id)
+        });
+        // Make sure to filter parent_info again, in the event that an iframe
+        // was removed from a document prior to the load finishing. This can
+        // happen when an iframe is appended to a document, which triggers a
+        // load, and then immediately afterwards would get removed.
+        //
+        // This means that the parent_info should be set either if the iframe
+        // could be found in the current script_thread (same-origin) or if the
+        // document is not in current script_thread (cross-origin).
+        //
+        // In the event that the iframe could no longer be found for the `parent_id`
+        // in the current script_thread, but the parent_info would have been set,
+        // then the parent-child relation was removed prior to load finishing and
+        // hence we filter it out here.
+        let iframe_in_this_script_thread = iframe.is_some();
+        let parent_info = incomplete.parent_info.filter(|parent_id| {
+            iframe_in_this_script_thread ||
+                self.documents.borrow().find_document(*parent_id).is_none()
+        });
 
         // Create the window and document objects.
         // <https://html.spec.whatwg.org/multipage/#set-up-a-window-environment-settings-object>
@@ -3623,7 +3704,8 @@ impl ScriptThread {
         ) {
             Some(window) => {
                 window.set_up_a_window_environment_settings_object(
-                    self.layout_factory.create(layout_config),
+                    self.layout_factory
+                        .create(realm_prerequisites.layout_config),
                     creation_url,
                     // TODO(37417): Set correct top-level URL here.
                     final_url.clone(),
@@ -3633,26 +3715,12 @@ impl ScriptThread {
                 window
             },
             None => {
-                Window::new(
+                self.create_window_and_browsing_context(
                     cx,
-                    incomplete.webview_state,
-                    self.js_runtime.clone(),
-                    self.senders.self_sender.clone(),
-                    self.layout_factory.create(layout_config),
-                    self.senders.image_cache_sender.clone(),
-                    self.resource_threads.clone(),
-                    self.storage_threads.clone(),
-                    #[cfg(feature = "bluetooth")]
-                    self.senders.bluetooth_sender.clone(),
-                    self.senders.memory_profiler_sender.clone(),
-                    self.senders.time_profiler_sender.clone(),
-                    #[cfg(feature = "devtools")]
-                    self.senders.devtools_server_sender.clone(),
-                    self.senders.pipeline_to_constellation_sender.clone(),
-                    self.senders.pipeline_to_embedder_sender.clone(),
-                    self.senders.constellation_sender.clone(),
+                    &webview_state,
                     incomplete.pipeline_id,
                     incomplete.parent_info,
+                    parent_info,
                     incomplete.viewport_details,
                     origin.clone(),
                     creation_url,
@@ -3661,33 +3729,22 @@ impl ScriptThread {
                     // pass in the URL from the frame that includes the iframe (which potentially
                     // is another nested iframe in a frame).
                     final_url.clone(),
-                    incomplete.navigation_start,
-                    #[cfg(feature = "webgl")]
-                    self.webgl_chan.as_ref().map(|chan| chan.channel()),
-                    #[cfg(feature = "webxr")]
-                    self.webxr_registry.clone(),
-                    self.paint_api.clone(),
-                    self.unminify_js,
-                    self.unminify_css,
-                    self.local_script_source.clone(),
-                    user_contents,
-                    self.player_context.clone(),
-                    #[cfg(feature = "webgpu")]
-                    self.gpu_id_hub.clone(),
                     incomplete.load_data.inherited_secure_context,
-                    self.this.clone(),
+                    incomplete
+                        .load_data
+                        .inherited_upgrade_insecure_navigations_set,
+                    incomplete.navigation_start,
+                    realm_prerequisites.user_scripts,
+                    realm_prerequisites.layout_config,
+                    incomplete.browsing_context_id,
+                    incomplete.opener,
+                    incomplete.frame_name.map(DOMString::from),
+                    iframe.as_deref(),
                 )
             },
         };
-        #[cfg(feature = "devtools")]
-        if self.senders.devtools_server_sender.is_some() {
-            self.debugger_global.fire_add_debuggee(
-                cx,
-                window.upcast(),
-                incomplete.pipeline_id,
-                None,
-            );
-        }
+
+        self.post_create_realm(cx, incomplete.pipeline_id, &window);
 
         let mut realm = enter_auto_realm(cx, &*window);
         let cx = &mut realm;
@@ -3700,11 +3757,12 @@ impl ScriptThread {
         // > If the last modification date and time are not known,
         // > the attribute must return the current date and time in the above format.
         let last_modified = metadata.headers.as_ref().and_then(|headers| {
-            headers.typed_get::<LastModified>().map(|tm| {
-                let tm: SystemTime = tm.into();
-                let local_time: DateTime<Local> = tm.into();
-                local_time.format("%m/%d/%Y %H:%M:%S").to_string()
-            })
+            headers
+                .typed_get::<LastModified>()
+                .and_then(|last_modified| {
+                    ZonedDateTime::try_from(SystemTime::from(last_modified)).ok()
+                })
+                .map(|date_time| date_time.strftime("%m/%d/%Y %H:%M:%S").to_string())
         });
 
         let loader = DocumentLoader::new_with_threads(
@@ -3795,44 +3853,7 @@ impl ScriptThread {
         // Step 10. Set window's associated Document to document.
         window.init_document(&document);
 
-        let iframe = incomplete.parent_info.and_then(|parent_id| {
-            self.documents
-                .borrow()
-                .find_iframe(parent_id, incomplete.browsing_context_id)
-        });
-        // Make sure to filter parent_info again, in the event that an iframe
-        // was removed from a document prior to the load finishing. This can
-        // happen when an iframe is appended to a document, which triggers a
-        // load, and then immediately afterwards would get removed.
-        //
-        // This means that the parent_info should be set either if the iframe
-        // could be found in the current script_thread (same-origin) or if the
-        // document is not in current script_thread (cross-origin).
-        //
-        // In the event that the iframe could no longer be found for the `parent_id`
-        // in the current script_thread, but the parent_info would have been set,
-        // then the parent-child relation was removed prior to load finishing and
-        // hence we filter it out here.
-        let iframe_in_this_script_thread = iframe.is_some();
-        let parent_info = incomplete.parent_info.filter(|parent_id| {
-            iframe_in_this_script_thread ||
-                self.documents.borrow().find_document(*parent_id).is_none()
-        });
-
-        // Initialize the browsing context for the window.
-        let window_proxy = self.window_proxies.local_window_proxy(
-            cx,
-            &self.senders,
-            &window,
-            incomplete.browsing_context_id,
-            webview_id,
-            parent_info,
-            iframe,
-            incomplete.opener,
-        );
-        if let Some(name) = incomplete.frame_name {
-            window_proxy.set_name(DOMString::from(name));
-        }
+        let window_proxy = window.window_proxy();
         if window_proxy.parent().is_some() {
             // https://html.spec.whatwg.org/multipage/#navigating-across-documents:delaying-load-events-mode-2
             // The user agent must take this nested browsing context
@@ -3840,7 +3861,6 @@ impl ScriptThread {
             // when this navigation algorithm later matures.
             window_proxy.stop_delaying_load_events_mode();
         }
-        window.init_window_proxy(&window_proxy);
 
         if let Some(parent_pipeline) = parent_info {
             if iframe_in_this_script_thread {
@@ -3903,20 +3923,23 @@ impl ScriptThread {
             .unwrap();
 
         // Notify devtools that a new script global exists.
-        let incomplete_browsing_context_id: BrowsingContextId = webview_id.into();
-        let is_top_level_global = incomplete_browsing_context_id == incomplete.browsing_context_id;
         #[cfg(feature = "devtools")]
-        self.notify_devtools(
-            document.Title(),
-            final_url.clone(),
-            is_top_level_global,
-            (
-                incomplete.browsing_context_id,
-                incomplete.pipeline_id,
-                None,
-                webview_id,
-            ),
-        );
+        {
+            let incomplete_browsing_context_id: BrowsingContextId = webview_id.into();
+            let is_top_level_global =
+                incomplete_browsing_context_id == incomplete.browsing_context_id;
+            self.notify_devtools(
+                document.Title(),
+                final_url.clone(),
+                is_top_level_global,
+                (
+                    incomplete.browsing_context_id,
+                    incomplete.pipeline_id,
+                    None,
+                    webview_id,
+                ),
+            );
+        }
 
         if !incomplete.load_data.is_initial_about_blank {
             if is_html_document == IsHTMLDocument::NonHTMLDocument {
@@ -4563,6 +4586,7 @@ impl ScriptThread {
         }
     }
 
+    #[cfg(feature = "devtools")]
     fn handle_navigate_to(&self, pipeline_id: PipelineId, url: ServoUrl) {
         // The constellation only needs to know the WebView ID for navigation,
         // but actors don't keep track of it. Infer WebView ID from pipeline ID instead.
@@ -4582,6 +4606,7 @@ impl ScriptThread {
         }
     }
 
+    #[cfg(feature = "devtools")]
     fn handle_traverse_history(&self, pipeline_id: PipelineId, direction: TraversalDirection) {
         // The constellation only needs to know the WebView ID for navigation,
         // but actors don't keep track of it. Infer WebView ID from pipeline ID instead.
@@ -4648,8 +4673,6 @@ impl ScriptThread {
         for (_, document) in self.documents.borrow().iter() {
             document.queue_online_offline_events(online);
         }
-
-        SharedWorker::set_network_online_state(online);
     }
 
     pub(crate) fn enqueue_microtask(cx: &js::context::JSContext, job: Box<dyn MicrotaskRunnable>) {
@@ -4787,6 +4810,196 @@ impl ScriptThread {
 
     pub(crate) fn online() -> bool {
         with_script_thread(|script_thread| script_thread.online.get())
+    }
+
+    pub(crate) fn track_document(document: &Document) {
+        with_script_thread(|script_thread| {
+            script_thread
+                .documents
+                .borrow_mut()
+                .insert(document.pipeline_id(), document)
+        });
+    }
+
+    pub(crate) fn realm_prerequisites(
+        &self,
+        webview_state: &WebViewState,
+        new_pipeline_id: PipelineId,
+        creation_url: ServoUrl,
+        is_nested_browsing_context: bool,
+        viewport_details: ViewportDetails,
+        user_content_manager_id: Option<UserContentManagerId>,
+    ) -> RealmPrerequisites {
+        let (user_scripts, user_stylesheets) = user_content_manager_id
+            .and_then(|user_content_manager_id| {
+                self.user_contents_for_manager_id
+                    .borrow()
+                    .get(&user_content_manager_id)
+                    .map(|script_thread_user_contents| {
+                        (
+                            script_thread_user_contents.user_scripts.clone(),
+                            script_thread_user_contents.user_stylesheets.clone(),
+                        )
+                    })
+            })
+            .unwrap_or_default();
+
+        let font_context = Arc::new(FontContext::new(
+            self.system_font_service.clone(),
+            self.paint_api.clone(),
+            self.resource_threads.clone(),
+        ));
+
+        let font_resolver = Arc::new(SvgFontResolver::new(font_context.clone()));
+
+        let image_cache = self.image_cache_factory.create(
+            webview_state.id,
+            new_pipeline_id,
+            &self.paint_api,
+            font_resolver,
+        );
+
+        let mut random_bytes = [0u8; 16];
+        SysRng
+            .try_fill_bytes(&mut random_bytes)
+            .expect("Failed to generate random hasher key");
+        let document_random_hasher_key = (
+            u64::from_ne_bytes(random_bytes[..8].try_into().unwrap()),
+            u64::from_ne_bytes(random_bytes[8..].try_into().unwrap()),
+        );
+
+        let layout_config = LayoutConfig {
+            id: new_pipeline_id,
+            webview_id: webview_state.id,
+            url: creation_url,
+            is_iframe: is_nested_browsing_context,
+            script_chan: self.senders.constellation_sender.clone(),
+            image_cache: image_cache.clone(),
+            font_context,
+            time_profiler_chan: self.senders.time_profiler_sender.clone(),
+            paint_api: self.paint_api.clone(),
+            viewport_details,
+            user_stylesheets,
+            theme: webview_state.theme.get(),
+            embedder_chan: self.senders.pipeline_to_embedder_sender.clone(),
+            document_random_hasher_key,
+        };
+
+        RealmPrerequisites {
+            user_scripts,
+            layout_config,
+            image_cache,
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    /// <https://html.spec.whatwg.org/multipage/#creating-browsing-contexts:creating-a-new-javascript-realm>
+    /// Step 10. Let realm execution context be the result of
+    /// creating a new realm given agent and the following customizations:
+    /// > For the global object, create a new Window object.
+    /// > For the global this binding, use browsingContext's WindowProxy object.
+    pub(crate) fn create_window_and_browsing_context(
+        &self,
+        cx: &mut JSContext,
+        webview_state: &WebViewState,
+        new_pipeline_id: PipelineId,
+        parent_info_at_creation: Option<PipelineId>,
+        parent_info: Option<PipelineId>,
+        viewport_details: ViewportDetails,
+        origin: MutableOrigin,
+        creation_url: ServoUrl,
+        top_level_creation_url: ServoUrl,
+        inherited_secure_context: Option<bool>,
+        inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
+        navigation_start: CrossProcessInstant,
+        user_scripts: Rc<Vec<UserScript>>,
+        layout_config: LayoutConfig,
+        browsing_context_id: BrowsingContextId,
+        opener: Option<BrowsingContextId>,
+        frame_name: Option<DOMString>,
+        frame_element: Option<&HTMLIFrameElement>,
+    ) -> DomRoot<Window> {
+        let webview_state = self.shared_webview_state(webview_state);
+        let webview_id = webview_state.id;
+        let window = Window::new(
+            cx,
+            webview_state,
+            self.js_runtime.clone(),
+            self.senders.self_sender.clone(),
+            self.layout_factory.create(layout_config),
+            self.senders.image_cache_sender.clone(),
+            self.resource_threads.clone(),
+            self.storage_threads.clone(),
+            #[cfg(feature = "bluetooth")]
+            self.senders.bluetooth_sender.clone(),
+            self.senders.memory_profiler_sender.clone(),
+            self.senders.time_profiler_sender.clone(),
+            #[cfg(feature = "devtools")]
+            self.senders.devtools_server_sender.clone(),
+            self.senders.pipeline_to_constellation_sender.clone(),
+            self.senders.pipeline_to_embedder_sender.clone(),
+            self.senders.constellation_sender.clone(),
+            new_pipeline_id,
+            parent_info_at_creation,
+            viewport_details,
+            origin,
+            creation_url,
+            top_level_creation_url,
+            navigation_start,
+            #[cfg(feature = "webgl")]
+            self.webgl_chan.as_ref().map(|chan| chan.channel()),
+            #[cfg(feature = "webxr")]
+            self.webxr_registry.clone(),
+            self.paint_api.clone(),
+            self.unminify_js,
+            self.unminify_css,
+            self.local_script_source_override.clone(),
+            user_scripts,
+            self.player_context.clone(),
+            #[cfg(feature = "webgpu")]
+            self.gpu_id_hub.clone(),
+            inherited_secure_context,
+            inherited_upgrade_insecure_navigations_set,
+            self.this.clone(),
+        );
+
+        // Initialize the browsing context for the window.
+        let window_proxy = self.window_proxies.local_window_proxy(
+            cx,
+            &self.senders,
+            &window,
+            browsing_context_id,
+            webview_id,
+            parent_info,
+            frame_element,
+            opener,
+            new_pipeline_id,
+        );
+        window.init_window_proxy(&window_proxy);
+
+        if let Some(name) = frame_name {
+            window_proxy.set_name(&name);
+        }
+
+        window
+    }
+
+    pub(crate) fn post_create_realm(
+        &self,
+        cx: &mut JSContext,
+        pipeline_id: PipelineId,
+        window: &Window,
+    ) {
+        #[cfg(feature = "devtools")]
+        {
+            if self.senders.devtools_server_sender.is_some() &&
+                let Some(debugger_global) = &self.debugger_global
+            {
+                debugger_global.fire_add_debuggee(cx, window.upcast(), pipeline_id, None);
+            }
+
+            self.devtools_state.notify_pipeline_created(pipeline_id);
+        }
     }
 }
 

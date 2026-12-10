@@ -41,31 +41,34 @@
     }
   };
 
-  // Playback rates offered by the speed selector.
-  const PLAYBACK_RATES = [0.5, 1, 1.25, 1.5, 2];
-
   function generateMarkup(isAudioOnly) {
     return `
-      <div class="controls">
-        <button id="play-pause-button"></button>
-        <div>
-          <input id="progress" type="range" value="0" min="0" max="100" step="1"></input>
-          <span id="position-duration-box" class="hidden">
-            <span id="position-text">#1</span>
-            <span id="duration"> / #2</span>
-          </span>
+      <button id="play-pause-button" class="button playPauseButton" paused="true"></button>
+      ${isAudioOnly ? "" : '<button id="stop-button" class="button stopButton" aria-label="Stop"></button>'}
+      <div id="scrubber-stack" class="scrubberStack">
+        <div class="progressStack">
+          <progress id="buffer-bar" class="bufferBar" value="0" max="100"></progress>
+          <progress id="progress-bar" class="progressBar" value="0" max="100"></progress>
         </div>
-        <div>
-          <button id="volume-switch"></button>
-          <input id="volume-level" type="range" value="100" min="0" max="100" step="1"></input>
-        </div>
-        <select id="playback-rate" aria-label="Playback speed" title="Playback speed">
-          ${PLAYBACK_RATES.map(rate => `<option value="${rate}">${rate}×</option>`).join("")}
-        </select>
-        ${isAudioOnly ? "" : '<button id="fullscreen-switch" class="fullscreen"></button>'}
+        <input type="range" id="scrubber" class="scrubber" value="0" min="0" max="0" step="any" aria-label="Seek" disabled>
       </div>
+      <span id="position-duration-box" class="positionDurationBox">
+        <span id="position-text">#1</span>
+        <span id="duration" class="duration"> / #2</span>
+      </span>
+      <button id="mute-button" class="button muteButton"></button>
+      <input type="range" id="volume-level" class="volumeLevel" value="100" min="0" max="100" step="1">
+      <select id="playback-rate" class="playbackRate" aria-label="Playback speed" title="Playback speed">
+        ${PLAYBACK_RATES.map(rate => `<option value="${rate}">${rate}×</option>`).join("")}
+      </select>
+      ${isAudioOnly ? "" : '<button id="fullscreen-switch" class="button fullscreenSwitch"></button>'}
     `;
   }
+
+  // While the scrubber is dragged, the media seeks at most this often.
+  const SCRUB_SEEK_INTERVAL_MS = 250;
+  const SCRUB_KEY_STEP_SECONDS = 5;
+  const PLAYBACK_RATES = [0.5, 1, 1.25, 1.5, 2];
 
   function camelCase(str) {
     const rdashes = /-(.)/g;
@@ -155,18 +158,20 @@
 
 
       const elementNames = [
-        "duration",
-        "playback-rate",
         "play-pause-button",
+        "buffer-bar",
+        "progress-bar",
+        "scrubber",
         "position-duration-box",
         "position-text",
-        "progress",
-        "volume-switch",
-        "volume-level"
+        "duration",
+        "mute-button",
+        "volume-level",
+        "playback-rate"
       ];
-
+      // Audio controls are narrower: only videos have a stop button.
       if (!this.isAudioOnly) {
-        elementNames.push("fullscreen-switch");
+        elementNames.push("stop-button", "fullscreen-switch");
       }
 
       // Import elements.
@@ -181,7 +186,6 @@
       const durationFormat = durationSpan.textContent;
       const positionFormat = positionTextNode.textContent;
 
-      durationSpan.classList.add("duration");
       durationSpan.setAttribute("role", "none");
 
       Object.defineProperties(this.elements.positionDurationBox, {
@@ -213,7 +217,6 @@
             if (self.duration != duration) {
               self.duration = duration;
             }
-            self.classList.remove("hidden");
           }
         }
       });
@@ -236,8 +239,10 @@
         "seeked",
         "emptied",
         "loadedmetadata",
+        "durationchange",
         "error",
         "suspend",
+        "fullscreenchange",
         "ratechange"
       ];
       this.mediaEvents.forEach(event => {
@@ -246,13 +251,23 @@
 
       this.controlEvents = [
         { el: this.elements.playPauseButton, type: "click" },
-        { el: this.elements.volumeSwitch, type: "click" },
+        { el: this.elements.muteButton, type: "click" },
+        { el: this.elements.scrubber, type: "input" },
+        { el: this.elements.scrubber, type: "change" },
+        { el: this.elements.scrubber, type: "pointerup" },
+        { el: this.elements.scrubber, type: "pointercancel" },
+        { el: this.elements.scrubber, type: "keydown" },
         { el: this.elements.volumeLevel, type: "input" },
         { el: this.elements.playbackRate, type: "change" }
       ];
-
+      // Set by the first move of the scrubber, not when it is grabbed.
+      this.scrubbing = false;
+      this.lastScrubSeek = 0;
       if (!this.isAudioOnly) {
-        this.controlEvents.push({ el: this.elements.fullscreenSwitch, type: "click" });
+        this.controlEvents.push(
+          { el: this.elements.stopButton, type: "click" },
+          { el: this.elements.fullscreenSwitch, type: "click" }
+        );
       }
 
       this.controlEvents.forEach(({ el, type }) => {
@@ -286,13 +301,13 @@
 
           // Transition to the next state.
           this.state = to;
-          this.onStateChange(from);
+          this.onStateChange();
         };
       }
 
       // Set initial state.
       this.state = this.media.paused ? PAUSED : PLAYING;
-      this.onStateChange(null);
+      this.onStateChange();
     }
 
     cleanupDom() {
@@ -317,45 +332,87 @@
     }
 
     // State change handler
-    onStateChange(from) {
-      this.render(from);
+    onStateChange() {
+      this.render();
     }
 
-    render(from = this.state) {
+    render() {
       // Error
       if (this.state == ERRORED) {
         // XXX render errored state
         return;
       }
 
-      if (this.state != from) {
-        // Play/Pause button.
-        const playPauseButton = this.elements.playPauseButton;
-        playPauseButton.classList.remove(from);
-        playPauseButton.classList.add(this.state);
+      // Play button: show the play icon when paused or ended, the pause icon
+      // otherwise
+      const paused = this.state == PAUSED || this.state == ENDED;
+      if (paused) {
+        this.elements.playPauseButton.setAttribute("paused", "");
+      } else {
+        this.elements.playPauseButton.removeAttribute("paused");
       }
 
-      // Progress.
-      const positionPercent =
-        (this.media.currentTime / this.media.duration) * 100;
-      if (Number.isFinite(positionPercent)) {
-        this.elements.progress.value = positionPercent;
-      } else {
-        this.elements.progress.value = 0;
+      // Buffered and Playing progress
+      const duration = this.media.duration;
+      // In seconds: a percent is too coarse on a long media.
+      const seekable = Number.isFinite(duration) && duration > 0;
+      const scrubber = this.elements.scrubber;
+      if (scrubber.disabled == seekable) {
+        scrubber.disabled = !seekable;
       }
+      const scrubberMax = seekable ? duration : 0;
+      if (Number(scrubber.max) != scrubberMax) {
+        scrubber.max = scrubberMax;
+      }
+      // While dragged, the scrubber must not be moved by timeupdate.
+      const currentTime = this.scrubbing
+        ? Number(scrubber.value)
+        : this.media.currentTime;
+      if (!this.scrubbing) {
+        scrubber.value = seekable ? currentTime : 0;
+      }
+      const positionPercent = seekable ? (currentTime / duration) * 100 : 0;
+      this.elements.progressBar.value = Number.isFinite(positionPercent)
+        ? positionPercent
+        : 0;
+
+      let bufferedEnd = 0;
+      if (this.media.buffered && this.media.buffered.length > 0) {
+        // Only use the last buffered range.
+        bufferedEnd = this.media.buffered.end(this.media.buffered.length - 1);
+      }
+      const bufferedPercent = duration ? (bufferedEnd / duration) * 100 : 0;
+      this.elements.bufferBar.value = Number.isFinite(bufferedPercent)
+        ? bufferedPercent
+        : 0;
 
       // Current time and duration.
-      let currentTime = formatTime(0);
-      let duration = formatTime(0);
-      if (!isNaN(this.media.currentTime) && !isNaN(this.media.duration)) {
-        currentTime = formatTime(Math.round(this.media.currentTime * 1000));
-        duration = formatTime(Math.round(this.media.duration * 1000));
+      let currentTimeText = formatTime(0);
+      let durationText = formatTime(0);
+      if (Number.isFinite(currentTime) && Number.isFinite(duration)) {
+        const showHours = duration >= 3600;
+        currentTimeText = formatTime(currentTime * 1000, showHours);
+        durationText = formatTime(duration * 1000, showHours);
+      } else if (Number.isFinite(currentTime) && duration == Infinity) {
+        currentTimeText = formatTime(currentTime * 1000);
+        durationText = "";
       }
-      this.elements.positionDurationBox.show(currentTime, duration);
+      this.elements.positionDurationBox.show(currentTimeText, durationText);
+      const muted = this.media.muted || this.media.volume == 0;
+      if (muted) {
+        this.elements.muteButton.setAttribute("muted","");
+      } else {
+        this.elements.muteButton.removeAttribute("muted");
+      }
 
-      // Volume.
-      this.elements.volumeSwitch.className =
-        this.media.muted || !this.media.volume ? "muted" : "volumeup";
+      if (!this.isAudioOnly) {
+        this.elements.fullscreenSwitch.toggleAttribute(
+          "fullscreen-active",
+          document.fullscreenElement === this.media
+        );
+      }
+
+      // Volume slider.
       const volumeLevelValue = this.media.muted
         ? 0
         : Math.round(this.media.volume * 100);
@@ -363,12 +420,11 @@
         this.elements.volumeLevel.value = volumeLevelValue;
       }
 
-      // Playback rate.
       this.renderPlaybackRate();
     }
 
-    // Shows the current playback rate in the selector. A rate set by a script that is
-    // not one of the offered ones gets its own option, removed once it is not used.
+    // A rate set by a script that is not one of the offered ones gets its own option,
+    // removed once it is not used.
     renderPlaybackRate() {
       const select = this.elements.playbackRate;
       const rate = String(this.media.playbackRate);
@@ -411,16 +467,22 @@
             case this.elements.playPauseButton:
               this.playOrPause();
               break;
-            case this.elements.volumeSwitch:
+            case this.elements.stopButton:
+              this.stopPlayback();
+              break;
+            case this.elements.muteButton:
               this.toggleMuted();
               break;
             case this.elements.fullscreenSwitch:
-                this.toggleFullscreen();
-                break;
+              this.toggleFullscreen();
+              break;
           }
           break;
         case "input":
           switch (event.currentTarget) {
+            case this.elements.scrubber:
+              this.scrub();
+              break;
             case this.elements.volumeLevel:
               this.changeVolume();
               break;
@@ -428,10 +490,22 @@
           break;
         case "change":
           switch (event.currentTarget) {
+            case this.elements.scrubber:
+              this.endScrub();
+              break;
             case this.elements.playbackRate:
               this.changePlaybackRate();
               break;
           }
+          break;
+        // No `change` comes when the thumb is released unmoved or the drag is cancelled.
+        // The range handles the pointer after this listener, hence the timeout.
+        case "pointerup":
+        case "pointercancel":
+          setTimeout(() => this.endScrub(), 0);
+          break;
+        case "keydown":
+          this.scrubWithKey(event);
           break;
         default:
           throw new Error(`Unknown event ${event.type}`);
@@ -450,12 +524,17 @@
           this[event.type]();
           break;
         case "volumechange":
-        case "ratechange":
         case "timeupdate":
         case "resize":
-          this.render();
-          break;
+        case "loadeddata":
         case "loadedmetadata":
+        case "durationchange":
+        case "progress":
+        case "playing":
+        case "suspend":
+        case "fullscreenchange":
+        case "ratechange":
+          this.render();
           break;
       }
     }
@@ -477,31 +556,70 @@
       }
     }
 
+    // Not named stop(): every state transition becomes a method of the same name.
+    stopPlayback() {
+      this.media.pause();
+      this.media.currentTime = 0;
+    }
+
+    scrub() {
+      this.scrubbing = true;
+      const now = performance.now();
+      if (now - this.lastScrubSeek >= SCRUB_SEEK_INTERVAL_MS) {
+        this.lastScrubSeek = now;
+        this.media.fastSeek(Number(this.elements.scrubber.value));
+      }
+      this.render();
+    }
+
+    endScrub() {
+      if (!this.scrubbing) {
+        return;
+      }
+      this.scrubbing = false;
+      this.media.currentTime = Number(this.elements.scrubber.value);
+    }
+
+    // The range input does not handle keys itself.
+    scrubWithKey(event) {
+      const duration = this.media.duration;
+      if (!Number.isFinite(duration) || duration <= 0) {
+        return;
+      }
+      let time;
+      switch (event.key) {
+        case "ArrowLeft":
+        case "ArrowDown":
+          time = this.media.currentTime - SCRUB_KEY_STEP_SECONDS;
+          break;
+        case "ArrowRight":
+        case "ArrowUp":
+          time = this.media.currentTime + SCRUB_KEY_STEP_SECONDS;
+          break;
+        case "Home":
+          time = 0;
+          break;
+        case "End":
+          time = duration;
+          break;
+        default:
+          return;
+      }
+      event.preventDefault();
+      this.media.currentTime = Math.min(Math.max(time, 0), duration);
+    }
+
     toggleMuted() {
       this.media.muted = !this.media.muted;
     }
 
+    // The icon follows `fullscreenchange`, which also comes when Escape or the page leaves
+    // fullscreen.
     toggleFullscreen() {
-        const { fullscreenEnabled, fullscreenElement } = document;
-
-        const isElementFullscreen = fullscreenElement && fullscreenElement === this.media;
-
-        if (fullscreenEnabled && isElementFullscreen) {
-            document.exitFullscreen().then(() => {
-                this.elements.fullscreenSwitch.classList.remove("fullscreen-active");
-            });
-        } else {
-            this.media.requestFullscreen().then(() => {
-                this.elements.fullscreenSwitch.classList.add("fullscreen-active");
-            });
-        }
-    }
-
-    changeVolume() {
-      const volume = parseInt(this.elements.volumeLevel.value);
-      if (!isNaN(volume)) {
-        this.media.volume = volume / 100;
-      }
+      const request = document.fullscreenElement === this.media
+        ? document.exitFullscreen()
+        : this.media.requestFullscreen();
+      request.catch(error => console.warn(`Fullscreen failed: ${error.message}`));
     }
 
     changePlaybackRate() {
@@ -510,8 +628,14 @@
         this.media.playbackRate = rate;
       }
     }
+
+    changeVolume() {
+      const volume = parseInt(this.elements.volumeLevel.value);
+      if (!isNaN(volume)) {
+        this.media.volume = volume / 100;
+      }
+    }
   }
 
   new MediaControls();
 })();
-

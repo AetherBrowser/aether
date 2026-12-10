@@ -35,6 +35,7 @@ use crate::version;
 /// [experimental features documentation](https://book.servo.org/design-documentation/experimental-features.html).
 pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
     "dom_async_clipboard_enabled",
+    "dom_entries_api_enabled",
     "dom_exec_command_enabled",
     "dom_fontface_enabled",
     "dom_indexeddb_enabled",
@@ -47,11 +48,13 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
     "dom_storage_manager_api_enabled",
     "dom_webgl2_enabled",
     "dom_webgpu_enabled",
+    "layout_css_aspect_ratio_enabled",
     "layout_css_backdrop_filter_enabled",
     "layout_css_columns_enabled",
     "layout_css_container_queries_enabled",
     "layout_css_ellipse_corners_enabled",
     "layout_css_font_variations_enabled",
+    "layout_css_writing_mode_enabled",
 ];
 
 #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
@@ -118,6 +121,8 @@ pub(crate) struct ServoShellPreferences {
     /// Enable memory output if tracing is enabled.
     #[allow(unused)]
     pub memory_output: bool,
+    /// Directory of `prefs.json`, `search.json`, `home.json`, and filter lists.
+    pub config_directory: Option<PathBuf>,
 }
 
 impl Default for ServoShellPreferences {
@@ -146,46 +151,41 @@ impl Default for ServoShellPreferences {
             log_to_file: false,
             experimental_preferences_enabled: false,
             memory_output: false,
+            config_directory: None,
         }
     }
 }
 
-#[cfg(all(
-    unix,
-    not(target_os = "macos"),
-    not(target_os = "ios"),
-    not(target_os = "android"),
-    not(target_env = "ohos")
-))]
-pub fn default_config_dir() -> Option<PathBuf> {
-    let mut config_dir = ::dirs::config_dir().unwrap();
-    config_dir.push("aether");
-    config_dir.push("default");
-    Some(config_dir)
+#[cfg(all(not(target_os = "android"), not(target_env = "ohos")))]
+pub fn default_config_directory() -> Option<PathBuf> {
+    Some(::dirs::config_dir()?.join("aether"))
 }
 
-/// Overrides the default preference dir
+#[cfg(all(not(target_os = "android"), not(target_env = "ohos")))]
+pub fn default_storage_directory() -> Option<PathBuf> {
+    Some(::dirs::data_local_dir()?.join("aether"))
+}
+
+#[cfg(all(not(target_os = "android"), not(target_env = "ohos")))]
+pub fn default_cache_directory() -> Option<PathBuf> {
+    Some(::dirs::cache_dir()?.join("aether"))
+}
+
+/// The default application files directory for Android and OHOS, which use the same directory for
+/// configuration, cache, and storage.
 #[cfg(any(target_os = "android", target_env = "ohos"))]
-pub(crate) static DEFAULT_CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
+pub(crate) static APPLICATION_FILES_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 #[cfg(any(target_os = "android", target_env = "ohos"))]
-pub fn default_config_dir() -> Option<PathBuf> {
-    DEFAULT_CONFIG_DIR.get().cloned()
+pub fn default_config_directory() -> Option<PathBuf> {
+    APPLICATION_FILES_DIRECTORY.get().cloned()
 }
-
-#[cfg(target_os = "macos")]
-pub fn default_config_dir() -> Option<PathBuf> {
-    // FIXME: use `config_dir()` ($HOME/Library/Preferences)
-    // instead of `data_dir()` ($HOME/Library/Application Support) ?
-    let mut config_dir = ::dirs::data_dir().unwrap();
-    config_dir.push("Aether");
-    Some(config_dir)
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+pub fn default_storage_directory() -> Option<PathBuf> {
+    APPLICATION_FILES_DIRECTORY.get().cloned()
 }
-
-#[cfg(target_os = "windows")]
-pub fn default_config_dir() -> Option<PathBuf> {
-    let mut config_dir = ::dirs::config_dir().unwrap();
-    config_dir.push("Aether");
-    Some(config_dir)
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+pub fn default_cache_directory() -> Option<PathBuf> {
+    APPLICATION_FILES_DIRECTORY.get().cloned()
 }
 
 /// Get a Servo [`Preferences`] to use when initializing Servo by first reading the user
@@ -216,6 +216,8 @@ fn get_preferences(prefs_files: &[PathBuf], config_dir: &Option<PathBuf>) -> Pre
     for pref_file_path in prefs_files.iter() {
         apply_preferences(&mut preferences, read_prefs_file(pref_file_path))
     }
+
+    preferences.embedder_name = "aether".into();
 
     preferences
 }
@@ -387,6 +389,10 @@ fn map_debug_options(arg: String) -> Vec<String> {
     arg.split(',').map(|s| s.to_owned()).collect()
 }
 
+fn unminification_output_directory() -> Option<PathBuf> {
+    Some(std::env::current_dir().ok()?.join("unminified"))
+}
+
 #[derive(Bpaf, Clone, Debug)]
 #[bpaf(options, version(version()), usage("servoshell [OPTIONS] URL"))]
 // Newlines in comments are intentional to have the right formatting for the help message.
@@ -468,7 +474,7 @@ struct CmdArgs {
 
     /// Number of threads to use for layout.
     #[bpaf(short('y'), long, argument("1"))]
-    layout_threads: Option<i64>,
+    layout_threads: Option<u64>,
 
     ///
     ///  Directory root with unminified scripts.
@@ -689,23 +695,29 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         return ArgumentParsingResult::ContentProcess(content_process);
     }
 
-    let config_dir = cmd_args
+    let config_directory = cmd_args
         .config_dir
         .clone()
-        .or_else(default_config_dir)
+        .or_else(default_config_directory)
         .inspect(|config_dir| {
             if !config_dir.exists() {
                 fs::create_dir_all(config_dir).expect("Could not create config_dir");
             }
         });
+    let mut preferences = get_preferences(&cmd_args.prefs_file, &config_directory);
+
     let temporary_storage = cmd_args.temporary_storage;
+    let (storage_directory, cache_directory) = if !temporary_storage {
+        (default_storage_directory(), default_cache_directory())
+    } else {
+        (None, None)
+    };
+
     if let Some(ref time_profiler_trace_path) = cmd_args.profiler_trace_path {
         let mut path = PathBuf::from(time_profiler_trace_path);
         path.pop();
         fs::create_dir_all(&path).expect("Error in creating profiler trace path");
     }
-
-    let mut preferences = get_preferences(&cmd_args.prefs_file, &config_dir);
 
     update_preferences_from_command_line_arguments(&mut preferences, &cmd_args);
 
@@ -733,12 +745,12 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
     let search_engines = if cfg!(test) {
         SearchEngines::builtin()
     } else {
-        load_search_engines(config_dir.as_deref())
+        load_search_engines(config_directory.as_deref())
     };
     let home_settings = if cfg!(test) {
         HomeSettings::default()
     } else {
-        load_home_settings(config_dir.as_deref())
+        load_home_settings(config_directory.as_deref())
     };
 
     let servoshell_preferences = ServoShellPreferences {
@@ -767,6 +779,7 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         #[cfg(target_env = "ohos")]
         log_to_file: cmd_args.log_to_file,
         memory_output: cmd_args.memory_output,
+        config_directory,
     };
 
     let Ok(debug_options) = parse_diagnostics_logging(cmd_args.debug) else {
@@ -790,8 +803,8 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         sandbox: cmd_args.sandbox,
         random_pipeline_closure_probability: cmd_args.random_pipeline_closure_probability,
         random_pipeline_closure_seed: cmd_args.random_pipeline_closure_seed,
-        config_dir,
-        temporary_storage,
+        storage_directory,
+        cache_directory,
         shaders_path: cmd_args.shaders,
         certificate_path: cmd_args
             .certificate_path
@@ -799,10 +812,11 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         host_file: cmd_args.host_file,
         ignore_certificate_errors: cmd_args.ignore_certificate_errors,
         unminify_js: cmd_args.unminify_js,
-        local_script_source: cmd_args
+        unminify_css: cmd_args.unminify_css,
+        unminification_output_directory: unminification_output_directory(),
+        local_script_source_override: cmd_args
             .local_script_source
             .map(|p| p.to_string_lossy().into_owned()),
-        unminify_css: cmd_args.unminify_css,
         force_ipc: cmd_args.force_ipc,
     };
 

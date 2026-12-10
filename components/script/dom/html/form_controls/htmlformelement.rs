@@ -4,6 +4,7 @@
 
 use std::borrow::{Cow, ToOwned};
 use std::cell::Cell;
+use std::rc::Rc;
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use dom_struct::dom_struct;
@@ -151,9 +152,9 @@ impl HTMLFormElement {
         document: &Document,
         proto: Option<HandleObject>,
     ) -> DomRoot<HTMLFormElement> {
-        Node::reflect_node_with_proto(
+        Node::reflect_weak_referenceable_node_with_proto(
             cx,
-            Box::new(HTMLFormElement::new_inherited(local_name, prefix, document)),
+            Rc::new(HTMLFormElement::new_inherited(local_name, prefix, document)),
             document,
             proto,
         )
@@ -766,12 +767,12 @@ impl HTMLFormElement {
         submit_method_flag: SubmittedFrom,
         submitter: FormSubmitterElement,
     ) {
-        // Step 1
+        // Step 1. If form cannot navigate, then return.
         if self.upcast::<Element>().cannot_navigate() {
             return;
         }
 
-        // Step 2
+        // Step 2. If form's constructing entry list is true, then return.
         if self.constructing_entry_list.get() {
             return;
         }
@@ -786,21 +787,28 @@ impl HTMLFormElement {
         }
 
         let base = doc.base_url();
-        // TODO: Handle browsing contexts (Step 5)
-        // Step 6
+        // Step 5. If submitted from submit() method is false:
         if submit_method_flag == SubmittedFrom::NotFromForm {
-            // Step 6.1
+            // Step 5.1. If form's firing submission events is true, then return.
             if self.firing_submission_events.get() {
                 return;
             }
-            // Step 6.2
+            // Step 5.2. Set form's firing submission events to true.
             self.firing_submission_events.set(true);
-            // Step 6.3
+            // Step 5.3. For each element field in the list of submittable elements
+            // whose form owner is form, set field's user validity to true.
+            self.Elements(cx).set_user_validity_on_all(cx.no_gc());
+            // Step 5.4. If the submitter element's no-validate state is false,
+            // then interactively validate the constraints of form and examine
+            // the result. If the result is negative (i.e., the constraint validation
+            // concluded that there were invalid fields and probably informed the
+            // user of this):
             if !submitter.no_validate(self) && self.interactive_validation(cx).is_err() {
                 self.firing_submission_events.set(false);
                 return;
             }
-            // Step 6.4
+            // Step 5.5. Let submitterButton be null if submitter is form.
+            // Otherwise, let submitterButton be submitter.
             // spec calls this "submitterButton" but it doesn't have to be a button,
             // just not be the form itself
             let submitter_button = match submitter {
@@ -815,8 +823,11 @@ impl HTMLFormElement {
                 FormSubmitterElement::Button(b) => Some(b.upcast::<HTMLElement>()),
             };
 
-            // Step 6.5
-            let event = SubmitEvent::new(
+            // Step 5.6. Let shouldContinue be the result of firing an event named
+            // submit at form using SubmitEvent, with the submitter attribute
+            // initialized to submitterButton, the bubbles attribute initialized to
+            // true, and the cancelable attribute initialized to true.
+            let should_continue = SubmitEvent::new(
                 cx,
                 self.global().as_window(),
                 atom!("submit"),
@@ -824,29 +835,31 @@ impl HTMLFormElement {
                 true,
                 submitter_button,
             );
-            let event = event.upcast::<Event>();
-            event.fire(cx, self.upcast::<EventTarget>());
+            let should_continue = should_continue.upcast::<Event>();
+            should_continue.fire(cx, self.upcast::<EventTarget>());
 
-            // Step 6.6
+            // Step 5.7. Set form's firing submission events to false.
             self.firing_submission_events.set(false);
-            // Step 6.7
-            if event.DefaultPrevented() {
+
+            // Step 5.8. If shouldContinue is false, then return.
+            if should_continue.DefaultPrevented() {
                 return;
             }
-            // Step 6.8
+            // Step 5.9. If form cannot navigate, then return.
             if self.upcast::<Element>().cannot_navigate() {
                 return;
             }
         }
 
-        // Step 7
+        // Step 6. Let encoding be the result of picking an encoding for the form.
         let encoding = self.pick_encoding();
 
-        // Step 8
-        let mut form_data = match self.get_form_dataset(cx, Some(submitter), Some(encoding)) {
-            Some(form_data) => form_data,
-            None => return,
-        };
+        // Step 7. Let entry list be the result of constructing the entry list with
+        // form, submitter, and encoding.
+        // Step 8. Assert: entry list is not null.
+        let mut form_data = self
+            .get_form_dataset(cx, Some(submitter), Some(encoding))
+            .expect("Entry list should not be null");
 
         // Step 9. If form cannot navigate, then return.
         if self.upcast::<Element>().cannot_navigate() {
@@ -859,7 +872,7 @@ impl HTMLFormElement {
         // TODO
 
         // Step 12. Let action be the submitter element's action.
-        let mut action = submitter.action();
+        let mut action = submitter.action(cx.no_gc());
 
         // Step 13. If action is the empty string, let action be the URL of the form document.
         if action.is_empty() {
@@ -901,7 +914,7 @@ impl HTMLFormElement {
         // for choosing a navigable given target, form's node navigable, and noopener.
         let Some(chosen) = doc.browsing_context().and_then(|source| {
             source
-                .choose_a_navigable(cx, &target.unwrap_or_default(), noopener)
+                .choose_a_navigable(cx, &target.unwrap_or_default(), noopener, false)
                 .0
         }) else {
             // Step 23. If targetNavigable is null, then return.
@@ -931,6 +944,10 @@ impl HTMLFormElement {
             target_document.get_referrer_policy(),
             Some(target_window.as_global_scope().is_secure_context()),
             Some(target_document.insecure_requests_policy()),
+            target_window
+                .as_global_scope()
+                .upgrade_insecure_navigations_set()
+                .clone(),
             target_document.has_trustworthy_ancestor_origin(),
             target_document.creation_sandboxing_flag_set_considering_parent_iframe(),
         );
@@ -1282,7 +1299,10 @@ impl HTMLFormElement {
         let mut data_set = Vec::new();
         for child in self.controls.borrow().iter() {
             // Step 5.1: The field element is disabled.
-            if child.disabled_state() {
+            if child
+                .downcast::<HTMLElement>()
+                .is_some_and(|html_element| html_element.is_form_element_disabled(cx.no_gc()))
+            {
                 continue;
             }
             let child = child.upcast::<Node>();
@@ -1619,7 +1639,7 @@ pub(crate) enum FormSubmitterElement<'a> {
 
 impl FormSubmitterElement<'_> {
     /// <https://html.spec.whatwg.org/multipage/#concept-fs-action>
-    fn action(&self) -> DOMString {
+    fn action(&self, no_gc: &NoGC) -> DOMString {
         match *self {
             FormSubmitterElement::Form(form) => form.Action(),
             FormSubmitterElement::Input(input_element) => input_element
@@ -1627,7 +1647,7 @@ impl FormSubmitterElement<'_> {
                 .get_nullable_string_attribute(&local_name!("formaction"))
                 .unwrap_or_else(|| {
                     input_element
-                        .form_owner()
+                        .form_owner_unrooted(no_gc)
                         .map(|form| form.Action())
                         .unwrap_or_default()
                 }),
@@ -1636,7 +1656,7 @@ impl FormSubmitterElement<'_> {
                 .get_nullable_string_attribute(&local_name!("formaction"))
                 .unwrap_or_else(|| {
                     button_element
-                        .form_owner()
+                        .form_owner_unrooted(no_gc)
                         .map(|form| form.Action())
                         .unwrap_or_default()
                 }),
@@ -1744,6 +1764,7 @@ impl FormSubmitterElement<'_> {
 
 pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
     fn form_owner(&self) -> Option<DomRoot<HTMLFormElement>>;
+    fn form_owner_unrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, HTMLFormElement>>;
     fn set_form_owner(&self, cx: &mut JSContext, form: Option<&HTMLFormElement>);
     fn to_html_element(&self) -> &HTMLElement;
 
@@ -1775,8 +1796,9 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
         let old_owner = self.form_owner();
         let has_form_id = elem.has_attribute(&local_name!("form"));
         let nearest_form_ancestor = node
-            .ancestors()
-            .find_map(DomRoot::downcast::<HTMLFormElement>);
+            .ancestors_unrooted(cx.no_gc())
+            .find_map(UnrootedDom::downcast::<HTMLFormElement>)
+            .map(|element| element.as_rooted());
 
         // Step 1
         if old_owner.is_some() &&
@@ -1792,13 +1814,15 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
             // to element's form content attribute's value, is a form element, then associate the element
             // with that form element.
             let form_id = elem.get_string_attribute(&local_name!("form"));
-            let first_relevant_element = if let Some(shadow_root) = self.containing_shadow_root() {
-                shadow_root
-                    .upcast::<DocumentFragment>()
-                    .GetElementById(cx, form_id)
-            } else {
-                node.owner_document().GetElementById(cx, form_id)
-            };
+            let first_relevant_element =
+                if let Some(shadow_root) = self.containing_shadow_root_unrooted(cx.no_gc()) {
+                    shadow_root
+                        .upcast::<DocumentFragment>()
+                        .GetElementById(cx, form_id)
+                } else {
+                    node.owner_document_unrooted(cx.no_gc())
+                        .GetElementById(cx, form_id)
+                };
 
             first_relevant_element.and_then(DomRoot::downcast::<HTMLFormElement>)
         } else {
@@ -1893,11 +1917,11 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
 
     /// <https://html.spec.whatwg.org/multipage/#association-of-controls-and-forms>
     fn unbind_form_control_from_tree(&self, cx: &mut JSContext) {
-        let elem = self.to_element();
-        let has_form_attr = elem.has_attribute(&local_name!("form"));
+        let element = self.to_element();
+        let has_form_attr = element.has_attribute(&local_name!("form"));
         let same_subtree = self
             .form_owner()
-            .is_none_or(|form| elem.is_in_same_home_subtree(&*form));
+            .is_none_or(|form| element.is_in_same_home_subtree(&*form));
 
         self.unregister_if_necessary();
 

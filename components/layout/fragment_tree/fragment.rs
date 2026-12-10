@@ -9,16 +9,17 @@ use std::sync::atomic::AtomicBool;
 use app_units::Au;
 use atomic_refcell::AtomicRef;
 use euclid::{Point2D, Rect, Size2D};
-use fonts::{FontMetrics, ShapedTextSlice};
+use fonts::{FontRef, ShapedTextSlice};
 use layout_api::BoxAreaType;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_base::id::PipelineId;
+use servo_base::id::{PipelineId, ScrollTreeNodeId};
 use servo_base::print_tree::PrintTree;
 use servo_base::text::Utf32CodeUnits;
 use servo_url::ServoUrl;
 use style::Zero;
+use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use style_traits::CSSPixel;
 use webrender_api::{FontInstanceKey, ImageKey};
@@ -28,7 +29,7 @@ use crate::SharedStyle;
 use crate::cell::{ArcRefCell, RefOrAtomicRef};
 use crate::flow::inline::text_run::SharedTextRunData;
 use crate::fragment_tree::FragmentStatus;
-use crate::geom::{LogicalSides, PhysicalPoint, PhysicalRect};
+use crate::geom::{LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect};
 use crate::layout_impl::LayoutThread;
 
 #[derive(Clone, MallocSizeOf)]
@@ -51,6 +52,36 @@ pub(crate) enum Fragment {
     Text(#[conditional_malloc_size_of] Arc<TextFragment>),
     Image(#[conditional_malloc_size_of] Arc<ImageFragment>),
     IFrame(#[conditional_malloc_size_of] Arc<IFrameFragment>),
+}
+
+/// A combination of a [`Fragment`] and its logical rectangle, which is used to keep
+/// a list of fragment children in order to later convert their logical rectangle
+/// into a physical rectangle when the size of the parent fragment is known.
+pub(crate) type FragmentAndLogicalRect = WithLogicalRect<Fragment>;
+
+#[derive(Clone, MallocSizeOf)]
+pub(crate) struct WithLogicalRect<T> {
+    pub fragment: T,
+    /// The logical rectangle of the fragment relative to its parent's box. This logical rectangle
+    /// will be converted into a physical one, and the Fragment's `content_rect` will be updated
+    /// once the parent box's final size is known.
+    pub logical_rect: LogicalRect<Au>,
+}
+
+impl<T> WithLogicalRect<T> {
+    pub(crate) fn new(fragment: T, logical_rect: LogicalRect<Au>) -> Self {
+        Self {
+            fragment,
+            logical_rect,
+        }
+    }
+
+    pub(crate) fn map_fragment<U>(self, f: impl Fn(T) -> U) -> WithLogicalRect<U> {
+        WithLogicalRect {
+            fragment: f(self.fragment),
+            logical_rect: self.logical_rect,
+        }
+    }
 }
 
 #[derive(Clone, MallocSizeOf)]
@@ -94,11 +125,10 @@ pub(crate) struct TextFragment {
     pub base: BaseFragment,
     #[conditional_malloc_size_of]
     pub run_data: Arc<SharedTextRunData>,
-    #[conditional_malloc_size_of]
-    pub font_metrics: Arc<FontMetrics>,
+    pub font: FontRef,
     pub font_key: FontInstanceKey,
     #[conditional_malloc_size_of]
-    pub glyphs: Vec<Arc<ShapedTextSlice>>,
+    pub shaped_text_slice: Option<Arc<ShapedTextSlice>>,
     /// Extra space to add for each justification opportunity.
     pub justification_adjustment: Au,
     /// The range of characters this [`TextFragment`] represents within the text of its
@@ -179,12 +209,8 @@ impl Fragment {
     pub fn print(&self, tree: &mut PrintTree) {
         match self {
             Fragment::LayoutRoot(layout_root_fragment) => layout_root_fragment.inner().print(tree),
-            Fragment::Box(fragment) => fragment.print(tree),
-            Fragment::Float(fragment) => {
-                tree.new_level("Float".to_string());
-                fragment.print(tree);
-                tree.end_level();
-            },
+            Fragment::Box(fragment) => fragment.print(tree, "Box"),
+            Fragment::Float(fragment) => fragment.print(tree, "Float"),
             Fragment::AbsoluteOrFixedPositionedPlaceholder(_) => {
                 tree.add_item("AbsoluteOrFixedPositioned".to_string());
             },
@@ -236,6 +262,12 @@ impl Fragment {
             Fragment::AbsoluteOrFixedPositionedPlaceholder(_) |
             Fragment::Image(..) |
             Fragment::IFrame(..) => self.base().map(|base| base.rect()).unwrap_or_default(),
+        }
+    }
+
+    fn set_rect(&self, rect: PhysicalRect<Au>) {
+        if let Some(base) = self.base() {
+            base.set_rect(rect);
         }
     }
 
@@ -329,7 +361,7 @@ impl Fragment {
             rect
         } else {
             let mut rect = fragment.padding_rect();
-            rect.origin = PhysicalPoint::new(fragment.border.left, fragment.border.top);
+            rect.origin = PhysicalPoint::new(fragment.border().left, fragment.border().top);
             rect
         };
 
@@ -429,6 +461,13 @@ impl Fragment {
         self.retrieve_box_fragment()
             .is_some_and(|this_box_fragment| std::ptr::eq(&**this_box_fragment, box_fragment))
     }
+
+    pub(crate) fn spatial_tree_node(&self) -> Option<ScrollTreeNodeId> {
+        if let Fragment::Positioning(positioning_fragment) = self {
+            return positioning_fragment.spatial_tree_node.get();
+        };
+        self.retrieve_box_fragment()?.spatial_tree_node()
+    }
 }
 
 impl TextFragment {
@@ -442,12 +481,11 @@ impl TextFragment {
 
     pub fn print(&self, tree: &mut PrintTree) {
         tree.add_item(format!(
-            "Text num_glyphs={} box={:?}",
-            self.glyphs
-                .iter()
-                .map(|shaped_text_slice| shaped_text_slice.glyph_count())
-                .sum::<usize>(),
-            self.base.rect()
+            "Text {:?} num_glyphs={}",
+            self.base,
+            self.shaped_text_slice
+                .as_ref()
+                .map_or(0, |shaped_text_slice| shaped_text_slice.glyph_count())
         ));
     }
 
@@ -524,8 +562,8 @@ impl TextFragment {
 
         let mut current_character = self.character_range_in_dom_node.start;
         let mut current_offset = Au::zero();
-        for glyph_store in &self.glyphs {
-            for glyph in glyph_store.glyphs() {
+        if let Some(shaped_text_slice) = &self.shaped_text_slice {
+            for glyph in shaped_text_slice.glyphs() {
                 let mut advance = glyph.advance();
                 if glyph.char_is_word_separator() {
                     advance += self.justification_adjustment;
@@ -542,39 +580,53 @@ impl TextFragment {
     }
 
     fn scrollable_overflow_for_parent(&self) -> PhysicalRect<Au> {
-        let mut rect = self.base.rect();
-        let mut hanging_advance = Au::zero();
-        for slice in self.glyphs.iter().rev() {
-            hanging_advance += slice.hangable_advance();
-            if slice.has_non_hangable_non_removable_content() {
-                break;
-            }
+        let rect = self.base.rect();
+        let hanging_advance = self
+            .shaped_text_slice
+            .as_ref()
+            .map_or_else(Au::zero, |slice| slice.hangable_advance());
+
+        let writing_mode = self.writing_mode();
+        let size = LogicalVec2::from_physical_size(&rect.size, writing_mode);
+        LogicalRect {
+            start_corner: LogicalVec2::zero(),
+            size: LogicalVec2 {
+                inline: size.inline - hanging_advance,
+                block: size.block,
+            },
+        }
+        .to_physical(writing_mode, size)
+        .translate(rect.origin.to_vector())
+    }
+
+    fn writing_mode(&self) -> WritingMode {
+        let mut writing_mode = self.style().writing_mode;
+        let is_rtl = self
+            .shaped_text_slice
+            .as_ref()
+            .is_some_and(|shaped_text| shaped_text.is_rtl());
+
+        // If the directionality of the run is different from the parent writing mode then,
+        // invert the RTL-related bits.
+        if is_rtl == writing_mode.is_bidi_ltr() {
+            writing_mode ^= WritingMode::RTL | WritingMode::INLINE_REVERSED;
         }
 
-        // TODO: This is not correct for vertical and right-to-left writing modes.
-        rect.size.width -= hanging_advance;
-
-        rect
+        writing_mode
     }
 }
 
 impl ImageFragment {
     pub fn print(&self, tree: &mut PrintTree) {
-        tree.add_item(format!(
-            "Image\
-                \nrect={:?}",
-            self.base.rect()
-        ));
+        tree.add_item(format!("Image {:?}", self.base,));
     }
 }
 
 impl IFrameFragment {
     pub fn print(&self, tree: &mut PrintTree) {
         tree.add_item(format!(
-            "IFrame\
-                \npipeline={:?} rect={:?}",
-            self.pipeline_id,
-            self.base.rect()
+            "IFrame {:?} pipeline={:?}",
+            self.base, self.pipeline_id,
         ));
     }
 }
@@ -659,5 +711,30 @@ impl CumulativeContentRectCalculation<'_> {
 impl<'a> From<&'a LayoutThread> for CumulativeContentRectCalculation<'a> {
     fn from(layout_thread: &'a LayoutThread) -> Self {
         Self::Lazy { layout_thread }
+    }
+}
+
+/// A temporary data structure to contain fragments that are meant to be
+/// children of another fragment.
+#[derive(Clone, MallocSizeOf, Default)]
+pub(crate) struct FragmentChildren(pub(crate) Vec<FragmentAndLogicalRect>);
+
+impl FragmentChildren {
+    pub(crate) fn into_physical_fragments(
+        self,
+        writing_mode: WritingMode,
+        container_size: LogicalVec2<Au>,
+    ) -> Vec<Fragment> {
+        self.0
+            .into_iter()
+            .map(|fragment_and_logical_rect| {
+                fragment_and_logical_rect.fragment.set_rect(
+                    fragment_and_logical_rect
+                        .logical_rect
+                        .to_physical(writing_mode, container_size),
+                );
+                fragment_and_logical_rect.fragment
+            })
+            .collect()
     }
 }

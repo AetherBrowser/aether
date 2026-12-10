@@ -41,8 +41,8 @@ use servo_geometry::DeviceIndependentPixel;
 use smallvec::SmallVec;
 use style_traits::CSSPixel;
 use webrender::{
-    MemoryReport, ONE_TIME_USAGE_HINT, RenderApi, RenderBackendHooks, SceneBuilderHooks,
-    ShaderPrecacheFlags, Transaction, UploadMethod,
+    MemoryReport, ONE_TIME_USAGE_HINT, RenderApi, RenderBackendHooks, ResourceUpdate,
+    SceneBuilderHooks, ShaderPrecacheFlags, Transaction, UploadMethod,
 };
 use webrender_api::units::{
     DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D, WorldPoint,
@@ -1058,7 +1058,10 @@ impl Painter {
         let pipeline_id = display_list_info.pipeline_id;
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
 
-        details.install_new_scroll_tree(display_list_info.scroll_tree);
+        details.install_new_scroll_tree_and_iframes(
+            display_list_info.scroll_tree,
+            display_list_info.iframes,
+        );
         details.viewport_scale = Some(display_list_info.viewport_details.hidpi_scale_factor);
 
         let epoch = display_list_info.epoch.into();
@@ -1231,8 +1234,13 @@ impl Painter {
         data: Arc<GenericSharedMemory>,
         index: u32,
     ) {
+        // In single process mode, this avoids a copy, as it only clones the
+        // GenericSharedMemory which has cheap clones.
+        let data = Arc::unwrap_or_clone(data).into_arc_vec();
         let mut transaction = Transaction::new();
-        transaction.add_raw_font(font_key, (**data).into(), index);
+        transaction.update_resources(vec![ResourceUpdate::AddFont(webrender::AddFont::Raw(
+            font_key, data, index,
+        ))]);
         self.send_transaction(transaction);
     }
 

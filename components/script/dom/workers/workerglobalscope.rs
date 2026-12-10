@@ -21,12 +21,12 @@ use encoding_rs::UTF_8;
 use fonts::FontContext;
 use headers::{HeaderMapExt, ReferrerPolicy as ReferrerPolicyHeader};
 use js::context::JSContext;
+#[cfg(feature = "devtools")]
 use js::conversions::ToJSValConvertible;
 use js::jsapi::{Heap, JSContext as RawJSContext, Value};
 use js::realm::CurrentRealm;
 use js::rust::{HandleValue, MutableHandleValue, ParentRuntime};
 use mime::Mime;
-use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
     CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, RequestBuilder, RequestId,
@@ -35,9 +35,12 @@ use net_traits::{FetchMetadata, Metadata, NetworkError, ReferrerPolicy, Resource
 use profile_traits::mem::{ProcessReports, perform_memory_report};
 use script_bindings::callback::RootedCallback;
 use script_bindings::cell::{DomRefCell, Ref};
+#[cfg(feature = "devtools")]
 use script_bindings::conversions::root_from_handlevalue;
 use script_bindings::domstring::TracedDOMString;
+#[cfg(feature = "devtools")]
 use script_bindings::reflector::DomObject;
+#[cfg(feature = "devtools")]
 use script_bindings::root::rooted_heap_handle;
 use script_bindings::trace::CustomTraceable;
 use servo_base::cross_process_instant::CrossProcessInstant;
@@ -46,7 +49,7 @@ use servo_base::id::{PipelineId, PipelineNamespace, WorkerId};
 #[cfg(feature = "webgl")]
 use servo_canvas_traits::webgl::WebGLChan;
 use servo_constellation_traits::WorkerGlobalScopeInit;
-use servo_url::{MutableOrigin, ServoUrl};
+use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use style::Atom;
 use timers::TimerScheduler;
 use uuid::Uuid;
@@ -74,6 +77,7 @@ use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::bindings::utils::define_all_exposed_interfaces;
 use crate::dom::crypto::Crypto;
 use crate::dom::csp::{GlobalCspReporting, Violation, parse_csp_list_from_metadata};
+use crate::dom::css::fontfaceset::FontFaceSet;
 #[cfg(feature = "devtools")]
 use crate::dom::debugger::debuggerglobalscope::DebuggerGlobalScope;
 use crate::dom::dedicatedworkerglobalscope::DedicatedWorkerGlobalScope;
@@ -109,8 +113,10 @@ use crate::runtime::script_runtime::{IntroductionType, Runtime, get_reports};
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::script_execution::{RethrowErrors, ScriptOptions};
 use crate::scripting::script_module::{ModuleRequest, ModuleStatus};
+use crate::sharedworker_host::{SharedWorkerContext, SharedWorkerThreadControl};
 use crate::tasks::task::TaskCanceller;
 use crate::tasks::task_manager::TaskManager;
+use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
 #[cfg(feature = "devtools")]
 pub(crate) type WorkerDevtoolsControlMsg = DevtoolScriptControlMsg;
@@ -125,6 +131,8 @@ pub(crate) type WorkerDebuggerGlobalScope = ();
 /// <https://html.spec.whatwg.org/multipage/#animation-frames>
 pub(crate) fn prepare_workerscope_init(
     global: &GlobalScope,
+    caller_is_secure_context: bool,
+    origin: ImmutableOrigin,
     #[cfg(feature = "devtools")] devtools_sender: Option<GenericSender<DevtoolScriptControlMsg>>,
     worker_id: Option<WorkerId>,
     #[cfg(feature = "webgl")] webgl_chan: Option<WebGLChan>,
@@ -155,9 +163,12 @@ pub(crate) fn prepare_workerscope_init(
         worker_id: worker_id.unwrap_or_else(|| WorkerId(Uuid::new_v4())),
         animation_frame_provider_supported,
         pipeline_id: global.pipeline_id(),
-        origin: global.origin().immutable().clone(),
-        inherited_secure_context: Some(global.is_secure_context()),
-        unminify_js: global.unminify_js(),
+        origin,
+        inherited_secure_context: Some(caller_is_secure_context),
+        inherited_upgrade_insecure_navigations_set: global
+            .upgrade_insecure_navigations_set()
+            .clone(),
+        unminify_js: global.unminify_javascript(),
         #[cfg(feature = "webgl")]
         webgl_chan,
         online: global.online(),
@@ -316,6 +327,9 @@ pub(crate) struct WorkerGlobalScope {
     #[no_trace]
     worker_id: WorkerId,
     #[no_trace]
+    #[ignore_malloc_size_of = "Shared worker execution control"]
+    shared_worker_control: DomRefCell<Option<SharedWorkerContext>>,
+    #[no_trace]
     worker_url: DomRefCell<ServoUrl>,
     #[conditional_malloc_size_of]
     closing: Arc<AtomicBool>,
@@ -325,6 +339,7 @@ pub(crate) struct WorkerGlobalScope {
     location: MutNullableDom<WorkerLocation>,
     navigator: MutNullableDom<WorkerNavigator>,
     crypto: MutNullableDom<Crypto>,
+    fonts: MutNullableDom<FontFaceSet>,
     #[no_trace]
     /// <https://html.spec.whatwg.org/multipage/#the-workerglobalscope-common-interface:policy-container>
     #[conditional_malloc_size_of]
@@ -438,10 +453,12 @@ impl WorkerGlobalScope {
                 #[cfg(feature = "webgpu")]
                 gpu_id_hub,
                 init.inherited_secure_context,
+                init.inherited_upgrade_insecure_navigations_set,
                 init.unminify_js,
             ),
             caches: Default::default(),
             worker_id: init.worker_id,
+            shared_worker_control: Default::default(),
             worker_name: worker_name.traced(),
             worker_type,
             worker_url: DomRefCell::new(worker_url),
@@ -451,6 +468,7 @@ impl WorkerGlobalScope {
             location: Default::default(),
             navigator: Default::default(),
             crypto: Default::default(),
+            fonts: Default::default(),
             policy_container: Default::default(),
             #[cfg(feature = "devtools")]
             devtools_receiver,
@@ -517,12 +535,50 @@ impl WorkerGlobalScope {
 
     /// Clear various items when the worker event-loop shuts-down.
     pub(crate) fn clear_js_runtime(&self) {
+        self.shared_worker_control.borrow_mut().take();
         self.upcast::<GlobalScope>()
             .remove_web_messaging_and_dedicated_workers_infra();
 
         // Drop the runtime.
         let runtime = self.runtime.borrow_mut().take();
         drop(runtime);
+    }
+
+    pub(crate) fn set_shared_worker_control(&self, control: Arc<SharedWorkerThreadControl>) {
+        let runtime = self.runtime.borrow();
+        let context = runtime
+            .as_ref()
+            .expect("worker runtime exists")
+            .thread_safe_js_context();
+        *self.shared_worker_control.borrow_mut() =
+            Some(control.register_context(self.worker_id, context));
+    }
+
+    pub(crate) fn shared_worker_control(&self) -> Option<Arc<SharedWorkerThreadControl>> {
+        self.shared_worker_control
+            .borrow()
+            .as_ref()
+            .map(|context| context.control.clone())
+    }
+
+    pub(crate) fn lifetime_wake_receiver(&self) -> crossbeam_channel::Receiver<()> {
+        self.shared_worker_control
+            .borrow()
+            .as_ref()
+            .map(|context| context.wakeups.clone())
+            .unwrap_or_else(crossbeam_channel::never)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#run-a-worker>
+    pub(crate) fn wait_until_resumed(&self) -> bool {
+        let Some(control) = self.shared_worker_control() else {
+            return !self.is_closing();
+        };
+        if !control.wait_until_resumed(&self.closing, self.timers.get()) {
+            self.close();
+            return false;
+        }
+        true
     }
 
     pub(crate) fn runtime_handle(&self) -> ParentRuntime {
@@ -560,6 +616,16 @@ impl WorkerGlobalScope {
 
     pub(crate) fn worker_id(&self) -> WorkerId {
         self.worker_id
+    }
+
+    /// The debugger global for this worker, if devtools created one.
+    #[cfg(feature = "devtools")]
+    pub(crate) fn debugger_global(
+        &self,
+        cx: &mut JSContext,
+    ) -> Option<DomRoot<DebuggerGlobalScope>> {
+        let debugger_global_handle = rooted_heap_handle(self, |this| &this.debugger_global);
+        root_from_handlevalue::<DebuggerGlobalScope>(cx, debugger_global_handle).ok()
     }
 
     pub(crate) fn pipeline_id(&self) -> PipelineId {
@@ -686,6 +752,7 @@ impl WorkerGlobalScope {
                     dedicated.forward_simple_error_at_worker();
                 } else if let Some(shared) = self.downcast::<SharedWorkerGlobalScope>() {
                     shared.forward_simple_error_at_worker();
+                    self.close();
                 }
 
                 // TODO Step 1.2. Run the environment discarding steps for inside settings.
@@ -699,7 +766,7 @@ impl WorkerGlobalScope {
             js::rust::wrappers2::JS_AddInterruptCallback(cx, Some(interrupt_callback));
         }
 
-        if self.is_closing() {
+        if !self.wait_until_resumed() {
             return;
         }
 
@@ -728,9 +795,8 @@ impl WorkerGlobalScope {
             } else if let Some(shared) = self.downcast::<SharedWorkerGlobalScope>() {
                 // Step 11. Enable outside port's port message queue.
                 shared.enable_outside_port_message_queue();
-                // Step 13. If the initial Connect arrived before execution-ready,
-                // queue the global task to fire its connect event now.
-                shared.fire_pending_connect(cx);
+                // Step 13. If is shared is true, then queue a global task on the DOM manipulation task source given worker global scope to fire an event named connect at worker global scope, using MessageEvent, with the data attribute initialized to the empty string, the ports attribute initialized to a new frozen array containing inside port, and the source attribute initialized to inside port.
+                shared.queue_pending_connect_events();
             }
         }
     }
@@ -816,31 +882,30 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
             // Step 3: Append the result of invoking the Get Trusted Type compliant string algorithm
             // with TrustedScriptURL, this's relevant global object, url, "WorkerGlobalScope importScripts",
             // and "script" to urlStrings.
+            let global_scope = self.upcast::<GlobalScope>();
             let url = TrustedScriptURL::get_trusted_type_compliant_string(
                 cx,
-                self.upcast::<GlobalScope>(),
+                global_scope,
                 url,
                 "WorkerGlobalScope importScripts",
             )?;
             let url = self.worker_url.borrow().join(&url.str());
-            match url {
-                Ok(url) => urls.push(url),
+            let url = match url {
+                Ok(url) => ensure_blob_referenced_by_url_is_kept_alive(global_scope, url),
                 Err(_) => return Err(Error::Syntax(None)),
             };
+            urls.push(url);
         }
 
         for url in urls {
             let global_scope = self.upcast::<GlobalScope>();
-            let request = RequestBuilder::new(
-                global_scope.webview_id(),
-                UrlWithBlobClaim::from_url_without_having_claimed_blob(url.clone()),
-                global_scope.get_referrer(),
-            )
-            .destination(Destination::Script)
-            .credentials_mode(CredentialsMode::Include)
-            .parser_metadata(ParserMetadata::NotParserInserted)
-            .use_url_credentials(true)
-            .with_global_scope(global_scope);
+            let request =
+                RequestBuilder::new(global_scope.webview_id(), url, global_scope.get_referrer())
+                    .destination(Destination::Script)
+                    .credentials_mode(CredentialsMode::Include)
+                    .parser_metadata(ParserMetadata::NotParserInserted)
+                    .use_url_credentials(true)
+                    .with_global_scope(global_scope);
 
             // https://html.spec.whatwg.org/multipage/#fetch-a-classic-worker-imported-script
             let (url, bytes, muted_errors) = match load_whole_resource(
@@ -861,8 +926,8 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
 
                     // Step 7: Check if the MIME type is not a JavaScript MIME type
                     let not_a_javascript_mime_type =
-                        !metadata.content_type.clone().is_some_and(|ct| {
-                            let mime: Mime = ct.into_inner().into();
+                        !metadata.content_type.is_some_and(|content_type| {
+                            let mime: Mime = content_type.into_inner().into();
                             SCRIPT_JS_MIMES.contains(&mime.essence_str())
                         });
                     if not_a_javascript_mime_type {
@@ -945,6 +1010,16 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
     /// <https://html.spec.whatwg.org/multipage/#dom-worker-navigator>
     fn Navigator(&self, cx: &mut JSContext) -> DomRoot<WorkerNavigator> {
         self.navigator.or_init(|| WorkerNavigator::new(cx, self))
+    }
+
+    /// <https://drafts.csswg.org/css-font-loading/#font-face-source>
+    fn Fonts(&self, cx: &mut JSContext) -> DomRoot<FontFaceSet> {
+        self.fonts.or_init(|| {
+            let fonts = FontFaceSet::new(cx, self.upcast(), None);
+            // A worker's font source starts out empty, so there is nothing to wait for.
+            fonts.maybe_switch_worker_set_to_loaded(cx);
+            fonts
+        })
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dfn-Crypto>
@@ -1152,7 +1227,7 @@ impl WorkerGlobalScope {
     /// in the queue for this worker event-loop.
     /// Returns a boolean indicating whether further events should be processed.
     pub(crate) fn process_event(&self, msg: CommonScriptMsg, cx: &mut JSContext) -> bool {
-        if self.is_closing() {
+        if !self.wait_until_resumed() {
             return false;
         }
 
@@ -1188,7 +1263,14 @@ impl WorkerGlobalScope {
 
         // Step 2. Set workerGlobal's closing flag to true. (This prevents any
         // further tasks from being queued.)
-        self.closing.store(true, Ordering::SeqCst);
+        if !self.closing.swap(true, Ordering::SeqCst) &&
+            let Some(shared) = self.downcast::<SharedWorkerGlobalScope>()
+        {
+            shared.notify_closing();
+        }
+        if let Some(control) = self.shared_worker_control() {
+            control.wake_waiters();
+        }
         self.upcast::<GlobalScope>()
             .task_manager()
             .cancel_all_tasks_and_ignore_future_tasks();
@@ -1264,7 +1346,7 @@ unsafe extern "C" fn interrupt_callback(cx: *mut RawJSContext) -> bool {
     };
 
     // A false response causes the script to terminate.
-    !worker.is_closing()
+    worker.wait_until_resumed()
 }
 
 struct WorkerCspProcessor {

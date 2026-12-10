@@ -156,15 +156,15 @@ impl Range {
     /// <https://dom.spec.whatwg.org/#concept-range-root>
     ///
     /// > The root of a live range is the root of its start node.
-    pub(crate) fn root(&self) -> DomRoot<Node> {
-        self.start_container().GetRootNode(&Default::default())
+    fn root<'a>(&self, no_gc: &'a NoGC) -> UnrootedDom<'a, Node> {
+        self.start_container().root_node_unrooted(no_gc)
     }
 
     /// <https://dom.spec.whatwg.org/#contained>
     pub(crate) fn contains(&self, no_gc: &NoGC, node: &Node) -> bool {
         // > A node node is contained in a live range range if node’s root is range’s root,
         // > and (node, 0) is after range’s start, and (node, node’s length) is before range’s end.
-        node.GetRootNode(&Default::default()) == self.root() &&
+        node.root_node_unrooted(no_gc) == self.root(no_gc) &&
             matches!(
                 (
                     bp_position(no_gc, node, 0, &self.start_container(), self.start_offset()),
@@ -273,7 +273,7 @@ impl Range {
     fn compare_point(&self, no_gc: &NoGC, node: &Node, offset: u32) -> Fallible<Ordering> {
         // Step 1. If node’s root is not this’s root, then throw a "WrongDocumentError"
         // DOMException.
-        if node.GetRootNode(&Default::default()) != self.root() {
+        if node.root_node_unrooted(no_gc) != self.root(no_gc) {
             return Err(Error::WrongDocument(Some(
                 "Node is not in the same tree as the range".into(),
             )));
@@ -447,7 +447,7 @@ impl Range {
             StartOrEnd::Start => {
                 // Step 4.1. If range’s root is not equal to node’s root, or if bp is after
                 // the range’s end, set range’s end to bp.
-                if self.root() != node.GetRootNode(&Default::default()) ||
+                if self.root(no_gc) != node.root_node_unrooted(no_gc) ||
                     bp_position(
                         no_gc,
                         node,
@@ -469,7 +469,7 @@ impl Range {
             StartOrEnd::End => {
                 // Step 4.1. If range’s root is not equal to node’s root, or if bp is
                 // before the range’s start, set range’s start to bp.
-                if self.root() != node.GetRootNode(&Default::default()) ||
+                if self.root(no_gc) != node.root_node_unrooted(no_gc) ||
                     bp_position(
                         no_gc,
                         node,
@@ -623,6 +623,7 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         self.set_start(no_gc, &parent, index);
         // Step 5.
         self.set_end(no_gc, &parent, index + 1);
+        self.maybe_update_document(); // owning document could have changed
         Ok(())
     }
 
@@ -638,6 +639,7 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         self.set_start(no_gc, node, 0);
         // Step 4.
         self.set_end(no_gc, node, length);
+        self.maybe_update_document(); // owning document could have changed
         Ok(())
     }
 
@@ -656,7 +658,7 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         }
         // Step 2. If this’s root is not sourceRange’s root, then throw a
         // "WrongDocumentError" DOMException.
-        if self.root() != source_range.root() {
+        if self.root(no_gc) != source_range.root(no_gc) {
             return Err(Error::WrongDocument(Some(
                 "Ranges are not in the same tree".into(),
             )));
@@ -734,7 +736,7 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
     /// <https://dom.spec.whatwg.org/#dom-range-intersectsnode>
     fn IntersectsNode(&self, no_gc: &NoGC, node: &Node) -> bool {
         // Step 1. If node’s root is not this’s root, then return false.
-        if self.root() != node.GetRootNode(&Default::default()) {
+        if self.root(no_gc) != node.root_node_unrooted(no_gc) {
             return false;
         }
         // Step 2. Let parent be node’s parent.
@@ -1067,7 +1069,13 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         };
 
         // Step 6.
-        Node::ensure_pre_insertion_validity(cx.no_gc(), node, &parent, reference_node.as_deref())?;
+        Node::ensure_pre_insertion_validity(
+            cx.no_gc(),
+            node,
+            &parent,
+            reference_node.as_deref(),
+            &[],
+        )?;
 
         // Step 7.
         let split_text;
@@ -1630,7 +1638,7 @@ impl Document {
             let start_offset = range.start_offset();
             if &*start_container == node &&
                 start_offset > offset &&
-                start_offset <= offset + removed_code_units
+                start_offset <= offset.saturating_add(removed_code_units)
             {
                 range.set_start_without_reporting(node, offset);
             }
@@ -1641,14 +1649,15 @@ impl Document {
             let end_offset = range.end_offset();
             if &*end_container == node &&
                 end_offset > offset &&
-                end_offset <= offset + removed_code_units
+                end_offset <= offset.saturating_add(removed_code_units)
             {
                 range.set_end_without_reporting(node, offset);
             }
             // Step 10: For each live range whose start node is node and start offset is
             // greater than offset + count: increase its start offset by data’s length and
             // decrease it by count.
-            if &*start_container == node && start_offset > offset + removed_code_units {
+            if &*start_container == node && start_offset > offset.saturating_add(removed_code_units)
+            {
                 range.set_start_without_reporting(
                     node,
                     start_offset + added_code_units() - removed_code_units,
@@ -1657,7 +1666,7 @@ impl Document {
             // Step 11: For each live range whose end node is node and end offset is
             // greater than offset + count: increase its end offset by data’s length and
             // decrease it by count.
-            if &*end_container == node && end_offset > offset + removed_code_units {
+            if &*end_container == node && end_offset > offset.saturating_add(removed_code_units) {
                 range.set_end_without_reporting(
                     node,
                     end_offset + added_code_units() - removed_code_units,

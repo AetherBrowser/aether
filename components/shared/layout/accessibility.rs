@@ -13,14 +13,11 @@ bitflags! {
     #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
     pub struct AccessibilityDamage: u16 {
         /// The properties of this node (other than children) have changed.
-        const Node = 0b0001;
+        const Node = 1 << 0;
         /// Children have been added to or removed from this node.
-        const Children = 0b0010;
+        const Children = 1 << 1;
         /// This node and its descendants have bounds damage from layout.
-        const Layout = 0b0100;
-
-        /// All properties of this node need to be recomputed.
-        const Rebuild = 0b0111;
+        const Layout = 1 << 2;
     }
 }
 malloc_size_of::malloc_size_of_is_0!(AccessibilityDamage);
@@ -51,6 +48,7 @@ pub static SUPPORTED_ARIA_ROLES: LazyLock<FxHashSet<Atom>> = LazyLock::new(|| {
         Atom::from("feed"),
         Atom::from("figure"),
         Atom::from("generic"),
+        Atom::from("group"),
         Atom::from("heading"),
         Atom::from("insertion"),
         Atom::from("link"),
@@ -63,6 +61,7 @@ pub static SUPPORTED_ARIA_ROLES: LazyLock<FxHashSet<Atom>> = LazyLock::new(|| {
         Atom::from("note"),
         Atom::from("paragraph"),
         Atom::from("presentation"),
+        Atom::from("region"),
         Atom::from("rowgroup"),
         Atom::from("search"),
         Atom::from("status"),
@@ -94,6 +93,7 @@ pub static ARIA_ROLE_TO_ACCESSKIT_ROLE: LazyLock<FxHashMap<Atom, Role>> = LazyLo
         (Atom::from("feed"), Role::Feed),
         (Atom::from("figure"), Role::Figure),
         (Atom::from("generic"), Role::Section),
+        (Atom::from("group"), Role::Group),
         (Atom::from("heading"), Role::Heading),
         (Atom::from("insertion"), Role::ContentInsertion),
         (Atom::from("link"), Role::Link),
@@ -106,6 +106,7 @@ pub static ARIA_ROLE_TO_ACCESSKIT_ROLE: LazyLock<FxHashMap<Atom, Role>> = LazyLo
         (Atom::from("note"), Role::Note),
         (Atom::from("paragraph"), Role::Paragraph),
         (Atom::from("presentation"), Role::GenericContainer),
+        (Atom::from("region"), Role::Region),
         (Atom::from("rowgroup"), Role::RowGroup),
         (Atom::from("search"), Role::Search),
         (Atom::from("separator"), Role::Splitter),

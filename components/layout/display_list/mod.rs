@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{OnceCell, RefCell};
+use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 
@@ -17,6 +18,7 @@ use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, ScrollTreeNodeId};
+use servo_base::text::Utf32CodeUnits;
 use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::{pref, prefs};
 use servo_url::ServoUrl;
@@ -65,7 +67,7 @@ use crate::fragment_tree::{
     IFrameFragment, ImageFragment, PositioningFragment, SpecificLayoutInfo, Tag, TextFragment,
 };
 use crate::geom::{
-    LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
+    AuOrAuto, LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
 };
 use crate::replaced::NaturalSizes;
 use crate::style_ext::{BorderStyleColor, ComputedValuesExt};
@@ -94,6 +96,19 @@ const INSERTION_POINT_LOGICAL_WIDTH: Au = Au(AU_PER_PX);
 /// TODO: This should eventually come from the system theme.
 static UNFOCUSED_SELECTION_COLOR: LazyLock<AbsoluteColor> =
     LazyLock::new(|| AbsoluteColor::srgb_legacy(200, 200, 200, 1.0));
+
+/// The color to use for `outline: auto`.
+///
+/// TODO: We should expose `AccentColor` somehow from stylo and use that instead.
+static OUTLINE_AUTO_COLOR: LazyLock<AbsoluteColor> =
+    LazyLock::new(|| AbsoluteColor::srgb_legacy(0, 96, 223, 1.0));
+
+/// The width of the border to use for `outline: auto`.
+const OUTLINE_AUTO_WIDTH: f32 = 2.0;
+
+/// The width of the border radius to use for `outline: auto` when the element does
+/// not already have a border radius.
+const OUTLINE_AUTO_BORDER_RADIUS: f32 = 2.0;
 
 pub(crate) struct DisplayListBuilder<'a> {
     /// The [`FragmentTree`] that we are building a display list for.
@@ -527,12 +542,11 @@ impl DisplayListBuilder<'_> {
                 }
 
                 // Create the filter pipeline.
-                let current_color = &style.get_inherited_text().color;
                 filters = effects
                     .filter
                     .0
                     .iter()
-                    .map(|filter| FilterToWebRender::to_webrender(filter, current_color))
+                    .map(|filter| FilterToWebRender::to_webrender(filter, &style))
                     .collect();
                 if effects.opacity != 1.0 {
                     filters.push(wr::FilterOp::Opacity(
@@ -691,17 +705,17 @@ impl DisplayListBuilder<'_> {
             paint_highlight(
                 PADDING_BOX_HIGHLIGHT_COLOR,
                 box_fragment.padding_rect(),
-                box_fragment.padding.to_webrender(),
+                box_fragment.padding().to_webrender(),
             );
             paint_highlight(
                 BORDER_BOX_HIGHLIGHT_COLOR,
                 box_fragment.border_rect(),
-                box_fragment.border.to_webrender(),
+                box_fragment.border().to_webrender(),
             );
             paint_highlight(
                 MARGIN_BOX_HIGHLIGHT_COLOR,
                 box_fragment.margin_rect(),
-                box_fragment.margin.to_webrender(),
+                box_fragment.margin().to_webrender(),
             );
         }
     }
@@ -889,16 +903,37 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             return;
         }
 
-        let rect = fragment.base.rect().translate(state.origin.to_vector());
-        let common = self.common_properties(state, rect.to_webrender(), &style);
+        let rect = fragment
+            .base
+            .rect()
+            .translate(state.origin.to_vector())
+            .to_webrender();
+        let pipeline_id = fragment.pipeline_id.into();
+
+        // The scroll tree transforms are calculated for query coordinates (relative
+        // to the document origin), but display list coordinates are relative to the
+        // nearest reference frame. We are accounting for that here.
+        let reference_frame_origin = self
+            .paint_info
+            .scroll_tree
+            .reference_frame_offset(state.spatial_id);
+        self.paint_info.iframes.insert(
+            pipeline_id,
+            (
+                state.spatial_id,
+                rect.translate(reference_frame_origin.to_vector()),
+            ),
+        );
+
+        let common = self.common_properties(state, rect, &style);
         self.wr().push_iframe(
-            rect.to_webrender(),
+            rect,
             common.clip_rect,
             &wr::SpaceAndClipInfo {
                 spatial_id: common.spatial_id,
                 clip_chain_id: common.clip_chain_id,
             },
-            fragment.pipeline_id.into(),
+            pipeline_id,
             true,
         );
         // From <https://www.w3.org/TR/paint-timing/#mark-paint-timing>:
@@ -907,7 +942,7 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         // > contains just iframes will have first paint (due to the enclosing
         // > boxes of the paintable iframes) but no first contentful paint.
         self.paint_timing_handler
-            .check_if_paintable(rect.to_webrender(), state.accumulated_opacity);
+            .check_if_paintable(rect, state.accumulated_opacity);
     }
 
     fn visit_image(
@@ -1173,30 +1208,34 @@ impl Fragment {
         // shadows, underline, overline, text, text-emphasis, and then line-through.
         let rect = fragment.base.rect().translate(state.origin.to_vector());
         let mut baseline_origin = rect.origin;
-        baseline_origin.y += fragment.font_metrics.ascent;
+        baseline_origin.y += fragment.font.horizontal_metrics().ascent;
 
-        let (largest_advance, entirely_white_space) = collect_glyphs(
-            &mut builder.glyph_buffer,
-            &fragment.glyphs,
-            baseline_origin,
-            fragment.justification_adjustment,
-        );
+        let shaped_text_slice = fragment.shaped_text_slice.as_ref();
+        let largest_advance = shaped_text_slice
+            .map(|shaped_text_slice| {
+                collect_glyphs(
+                    &mut builder.glyph_buffer,
+                    shaped_text_slice,
+                    baseline_origin,
+                    fragment.justification_adjustment,
+                )
+            })
+            .unwrap_or_default();
 
-        if builder.glyph_buffer.is_empty() && !fragment.is_empty_for_text_cursor {
+        Self::build_display_list_for_text_selection(fragment, builder, state, line_box_rect);
+
+        let Some(shaped_text_slice) = shaped_text_slice else {
             return;
-        }
+        };
 
         let parent_style = fragment.style();
-        let color = parent_style.slow_clone_color();
         // Gecko gets the text bounding box based on the ink overflow bounds. Since
         // we don't need to calculate this yet (as we do not implement `contain:
         // paint`), we just need to make sure these boundaries are big enough to
         // contain the inked portion of the glyphs. We assume that the descent and
         // ascent are big enough and then just expand the advance-based boundaries by
         // twice the size of the biggest advance in the advance dimention.
-        let glyph_bounds = rect
-            .inflate(largest_advance.scale_by(2.0), Au::zero())
-            .to_webrender();
+        let glyph_bounds = rect.inflate(largest_advance * 2, Au::zero()).to_webrender();
         let common = builder.common_properties(state, glyph_bounds, &parent_style);
 
         // Shadows. According to CSS-BACKGROUNDS, text shadows render in *reverse* order (front to
@@ -1210,14 +1249,12 @@ impl Fragment {
                 },
                 wr::Shadow {
                     offset: LayoutVector2D::new(shadow.horizontal.px(), shadow.vertical.px()),
-                    color: rgba(shadow.color.resolve_to_absolute(&color)),
+                    color: rgba(parent_style.resolve_color(&shadow.color)),
                     blur_radius: shadow.blur.px(),
                 },
                 true, /* should_inflate */
             );
         }
-
-        Self::build_display_list_for_text_selection(fragment, builder, state, line_box_rect);
 
         for decoration in [
             TextDecorationLine::UNDERLINE,
@@ -1230,17 +1267,22 @@ impl Fragment {
                 &parent_style,
                 builder,
                 rect,
-                &fragment.font_metrics,
+                fragment.font.horizontal_metrics(),
                 decoration,
             );
         }
+
+        // For glyphs, we use `-webkit-text-fill-color` resolved against `color`, rather than `color` directly.
+        // See <https://compat.spec.whatwg.org/#the-webkit-text-fill-color>.
+        let glyph_fill_color =
+            parent_style.resolve_color(parent_style.get__webkit_text_fill_color());
 
         builder.webrender_display_list_builder.push_text(
             &common,
             glyph_bounds,
             &builder.glyph_buffer,
             fragment.font_key,
-            rgba(color),
+            rgba(glyph_fill_color),
             None,
         );
 
@@ -1252,7 +1294,7 @@ impl Fragment {
             // An element target is contentful when one or more of the following apply:
             // > target has a text node child, representing non-empty text, and the node’s
             // > used opacity is greater than zero.
-            if !entirely_white_space && *parent_style.get_opacity() > 0. {
+            if !shaped_text_slice.all_white_space() && *parent_style.get_opacity() > 0. {
                 builder.mark_is_contentful();
 
                 builder.collect_container_timing_record(
@@ -1288,7 +1330,7 @@ impl Fragment {
             &parent_style,
             builder,
             rect,
-            &fragment.font_metrics,
+            fragment.font.horizontal_metrics(),
             TextDecorationLine::LINE_THROUGH,
         );
 
@@ -1341,7 +1383,7 @@ impl Fragment {
                 TextDecorationLine::UNDERLINE => (
                     text_decoration.color,
                     text_decoration.style,
-                    font_metrics.ascent - font_metrics.underline_offset,
+                    underline_position(font_metrics, text_decoration.underline_offset),
                     resolve_thickness(&text_decoration.thickness),
                 ),
                 // <https://drafts.csswg.org/css-text-decor-4/#valdef-text-decoration-line-spelling-error>
@@ -1468,8 +1510,6 @@ impl Fragment {
         );
     }
 
-    // TODO: This caret/text selection implementation currently does not account for vertical text
-    // and RTL text properly.
     fn build_display_list_for_text_selection(
         fragment: &TextFragment,
         builder: &mut DisplayListBuilder<'_>,
@@ -1504,122 +1544,17 @@ impl Fragment {
             return;
         }
 
-        let mut current_character_index = fragment.character_range_in_dom_node.start;
-        let mut current_advance = Au::zero();
-        let mut start_advance = None;
-        let mut end_advance = None;
-        for glyph_store in fragment.glyphs.iter() {
-            let glyph_store_character_count = glyph_store.character_count();
-            if current_character_index + glyph_store_character_count <
-                selection_character_range.start
-            {
-                current_advance += glyph_store.total_advance() +
-                    (fragment.justification_adjustment *
-                        glyph_store.total_word_separators() as i32);
-                current_character_index += glyph_store_character_count;
-                continue;
-            }
-
-            if current_character_index >= selection_character_range.end {
-                break;
-            }
-
-            for glyph in glyph_store.glyphs() {
-                if current_character_index >= selection_character_range.start {
-                    start_advance = start_advance.or(Some(current_advance));
-                }
-
-                current_character_index += glyph.character_count();
-                current_advance += glyph.advance();
-                if glyph.char_is_word_separator() {
-                    current_advance += fragment.justification_adjustment;
-                }
-
-                if current_character_index <= selection_character_range.end {
-                    end_advance = Some(current_advance);
-                }
-            }
-        }
-
-        let start_x = start_advance.unwrap_or(current_advance);
-        let end_x = end_advance.unwrap_or(current_advance);
-
-        let fragment_rect = fragment.base.rect();
-        let fragment_origin =
-            (state.origin + fragment_rect.origin.to_vector()) + Vector2D::new(start_x, Au::zero());
-
-        let parent_style = fragment.style();
+        // TODO: This caret/text selection implementation currently does not account for vertical text.
         if !selection_character_range.is_empty() {
-            let selection_rect = Rect::new(
-                Point2D::new(fragment_origin.x, line_box_rect.min_y()),
-                Size2D::new(end_x - start_x, line_box_rect.height()),
-            )
-            .to_webrender();
-
-            let unfocused_color = *UNFOCUSED_SELECTION_COLOR;
-            let selected_style = fragment.selected_style();
-            let selection_color = if builder.frame_focused {
-                selected_style
-                    .get_background_color()
-                    .as_absolute()
-                    .unwrap_or(&unfocused_color)
-            } else {
-                &unfocused_color
-            };
-
-            let selection_common = builder.common_properties(state, selection_rect, &parent_style);
-            builder
-                .wr()
-                .push_rect(&selection_common, selection_rect, rgba(*selection_color));
-
-            return;
-        }
-
-        if !fragment.run_data.paints_caret {
-            return;
-        }
-
-        // Never paint a caret when the WebView does not have system focus. This matches
-        // the behavior of other browsers.
-        if !builder.frame_focused {
-            return;
-        }
-
-        let insertion_point_rect = Rect::new(
-            fragment_origin,
-            Size2D::new(
-                INSERTION_POINT_LOGICAL_WIDTH,
-                fragment.font_metrics.line_gap,
-            ),
-        )
-        .to_webrender();
-
-        let color = parent_style.get_color();
-        let caret_color = match parent_style.get_caret_color().0 {
-            ColorOrAuto::Color(ref caret_color) => caret_color.resolve_to_absolute(color),
-            ColorOrAuto::Auto => *color,
-        };
-        let insertion_point_common =
-            builder.common_properties(state, insertion_point_rect, &parent_style);
-
-        let caret_color = rgba(caret_color);
-        let property_binding = if prefs::get().editing_caret_blink_time().is_some() {
-            // It's okay to always use the same property binding key for this pipeline, as
-            // there is currently only a single thing that animates in this way (the caret).
-            // This code should be updated if we ever add more paint-side animations.
-            let pipeline_id: PipelineId = builder.paint_info.pipeline_id.into();
-            let property_binding_key = PropertyBindingKey::new(pipeline_id.into());
-            builder.paint_info.caret_property_binding = Some((property_binding_key, caret_color));
-            PropertyBinding::Binding(property_binding_key, caret_color)
+            fragment.build_text_selection_rectangle(
+                builder,
+                state,
+                selection_character_range,
+                line_box_rect,
+            );
         } else {
-            PropertyBinding::Value(caret_color)
-        };
-
-        builder.wr().push_rect_with_animation(
-            &insertion_point_common,
-            insertion_point_rect,
-            property_binding,
-        );
+            fragment.build_text_selection_caret(builder, state, selection_character_range.start)
+        }
     }
 }
 
@@ -1721,7 +1656,7 @@ impl<'a> BuilderForBoxFragment<'a> {
             return Some(clip);
         }
 
-        let radii = offset_radii(self.border_radius(), -self.fragment.border.to_webrender());
+        let radii = offset_radii(self.border_radius(), -self.fragment.border().to_webrender());
         let maybe_clip =
             builder.maybe_create_clip(state, radii, *self.padding_rect(), force_clip_creation);
         *self.padding_edge_clip_chain_id.borrow_mut() = maybe_clip;
@@ -1740,7 +1675,7 @@ impl<'a> BuilderForBoxFragment<'a> {
 
         let radii = offset_radii(
             self.border_radius(),
-            -(self.fragment.border + self.fragment.padding).to_webrender(),
+            -(self.fragment.border() + self.fragment.padding()).to_webrender(),
         );
         let maybe_clip =
             builder.maybe_create_clip(state, radii, *self.content_rect(), force_clip_creation);
@@ -1803,10 +1738,7 @@ impl<'a> BuilderForBoxFragment<'a> {
             .paint_info
             .external_scroll_id_for_scroll_tree_node(state.spatial_id);
 
-        let mut common = builder.common_properties(state, rect, self.fragment.style());
-        if let Some(clip_chain_id) = self.border_edge_clip(builder, state, false) {
-            common.clip_chain_id = clip_chain_id;
-        }
+        let common = builder.common_properties(state, rect, self.fragment.style());
         builder.wr().push_hit_test(
             common.clip_rect,
             common.clip_chain_id,
@@ -1865,12 +1797,11 @@ impl<'a> BuilderForBoxFragment<'a> {
             return;
         }
 
-        let current_color = style.get_color();
         let filters: Vec<_> = effects
             .backdrop_filter
             .0
             .iter()
-            .map(|filter| FilterToWebRender::to_webrender(filter, current_color))
+            .map(|filter| FilterToWebRender::to_webrender(filter, style))
             .collect();
 
         let mut common = builder.common_properties(state, self.border_rect, style);
@@ -2244,7 +2175,7 @@ impl<'a> BuilderForBoxFragment<'a> {
 
         let style = self.fragment.style();
         let border = style.get_border();
-        let border_widths = self.fragment.border.to_webrender();
+        let border_widths = self.fragment.border().to_webrender();
 
         if border_widths == SideOffsets2D::zero() {
             return;
@@ -2255,8 +2186,7 @@ impl<'a> BuilderForBoxFragment<'a> {
             return;
         }
 
-        let current_color = style.get_inherited_text().get_color();
-        let style_color = BorderStyleColor::from_border(border, current_color);
+        let style_color = BorderStyleColor::from_style(style);
         let details = wr::BorderDetails::Normal(wr::NormalBorder {
             top: self.build_border_side(style_color.top),
             right: self.build_border_side(style_color.right),
@@ -2395,9 +2325,21 @@ impl<'a> BuilderForBoxFragment<'a> {
             return;
         }
         let width = outline.outline_width.0.to_f32_px();
+        let (width, border_style, color) = match outline.outline_style {
+            // The user agent gets to decide how `outline: auto` is rendered and this code
+            // tries to emulate other browsers.
+            OutlineStyle::Auto => (OUTLINE_AUTO_WIDTH, BorderStyle::Solid, *OUTLINE_AUTO_COLOR),
+            OutlineStyle::BorderStyle(border_style) => (
+                width,
+                border_style,
+                style.resolve_color(&outline.outline_color),
+            ),
+        };
+
         if width == 0.0 {
             return;
         }
+
         // <https://drafts.csswg.org/css-ui-3/#outline-offset>
         // > Negative values must cause the outline to shrink into the border box. Both
         // > the height and the width of outside of the shape drawn by the outline should
@@ -2406,31 +2348,47 @@ impl<'a> BuilderForBoxFragment<'a> {
         // > negative values. User agents should apply this constraint independently in
         // > each dimension. If the outline is drawn as multiple disconnected shapes, this
         // > constraint applies to each shape separately.
-        let offset = outline.outline_offset.to_f32_px() + width;
+        let offset_from_style = outline.outline_offset.to_f32_px();
+        let offset = offset_from_style + width;
         let outline_rect = self.border_rect.inflate(
             offset.max(-self.border_rect.width() / 2.0 + width),
             offset.max(-self.border_rect.height() / 2.0 + width),
         );
         let common = builder.common_properties(state, outline_rect, style);
-        let widths = SideOffsets2D::new_all_same(width);
-        let border_style = match outline.outline_style {
-            // TODO: treating 'auto' as 'solid' is allowed by the spec,
-            // but we should do something better.
-            OutlineStyle::Auto => BorderStyle::Solid,
-            OutlineStyle::BorderStyle(s) => s,
-        };
         let side = self.build_border_side(BorderStyleColor {
             style: border_style,
-            color: style.resolve_color(&outline.outline_color),
+            color,
         });
+
+        let mut radius = offset_radii(self.border_radius(), SideOffsets2D::new_all_same(offset));
+        if matches!(outline.outline_style, OutlineStyle::Auto) &&
+            radius.top_left.is_empty() &&
+            radius.top_right.is_empty() &&
+            radius.bottom_left.is_empty() &&
+            radius.bottom_right.is_empty()
+        {
+            // This is attempting to have a 2px outer radius and a 0px inner radius.
+            let radius_value = if offset_from_style > 0.0 {
+                OUTLINE_AUTO_BORDER_RADIUS
+            } else {
+                (OUTLINE_AUTO_BORDER_RADIUS + offset_from_style).max(0.0)
+            };
+
+            radius.top_left = Size2D::new(radius_value, radius_value);
+            radius.top_right = Size2D::new(radius_value, radius_value);
+            radius.bottom_left = Size2D::new(radius_value, radius_value);
+            radius.bottom_right = Size2D::new(radius_value, radius_value);
+        }
+
         let details = wr::BorderDetails::Normal(wr::NormalBorder {
             top: side,
             right: side,
             bottom: side,
             left: side,
-            radius: offset_radii(self.border_radius(), SideOffsets2D::new_all_same(offset)),
+            radius,
             do_aa: true,
         });
+        let widths = SideOffsets2D::new_all_same(width);
         builder
             .wr()
             .push_border(&common, outline_rect, widths, details)
@@ -2474,7 +2432,7 @@ impl<'a> BuilderForBoxFragment<'a> {
                     // The `border-radius` value applies to the border box, but inset shadows
                     // use the padding box instead. So we need to shrink the `border-radius`
                     // by the border widths.
-                    offset_radii(self.border_radius(), -self.fragment.border.to_webrender())
+                    offset_radii(self.border_radius(), -self.fragment.border().to_webrender())
                 },
                 BoxShadowClipMode::Outset => self.border_radius(),
             };
@@ -2512,44 +2470,51 @@ fn rgba(color: AbsoluteColor) -> wr::ColorF {
 }
 
 /// Clear `glyphs` and fill it with a [`GlyphInstance`] for every glyph in the given
-/// `shaped_text_slices`. Return a tuple that contains:
-///
-/// - The measure of the largest advance
-/// - A boolean which is true if the slices only contained white space.
+/// `shaped_text_slice`. Return the largest advance encountered.
 fn collect_glyphs(
     glyphs: &mut Vec<GlyphInstance>,
-    shaped_text_slices: &[Arc<ShapedTextSlice>],
+    shaped_text_slice: &ShapedTextSlice,
     mut baseline_origin: PhysicalPoint<Au>,
     justification_adjustment: Au,
-) -> (Au, bool) {
+) -> Au {
     glyphs.clear();
     let mut largest_advance = Au::zero();
-    let mut entirely_white_space = true;
+    for glyph in shaped_text_slice.glyphs() {
+        let glyph_offset = glyph.offset().unwrap_or(Point2D::zero());
+        let point = LayoutPoint::new(
+            baseline_origin.x.to_f32_px() + glyph_offset.x.to_f32_px(),
+            baseline_origin.y.to_f32_px() + glyph_offset.y.to_f32_px(),
+        );
+        let glyph_instance = GlyphInstance {
+            index: glyph.id(),
+            point,
+        };
+        glyphs.push(glyph_instance);
 
-    for shaped_text_slice in shaped_text_slices {
-        entirely_white_space &= shaped_text_slice.all_white_space();
-        for glyph in shaped_text_slice.glyphs() {
-            let glyph_offset = glyph.offset().unwrap_or(Point2D::zero());
-            let point = LayoutPoint::new(
-                baseline_origin.x.to_f32_px() + glyph_offset.x.to_f32_px(),
-                baseline_origin.y.to_f32_px() + glyph_offset.y.to_f32_px(),
-            );
-            let glyph_instance = GlyphInstance {
-                index: glyph.id(),
-                point,
-            };
-            glyphs.push(glyph_instance);
-
-            if glyph.char_is_word_separator() {
-                baseline_origin.x += justification_adjustment;
-            }
-
-            let advance = glyph.advance();
-            baseline_origin.x += advance;
-            largest_advance.max_assign(advance);
+        if glyph.char_is_word_separator() {
+            baseline_origin.x += justification_adjustment;
         }
+
+        let advance = glyph.advance();
+        baseline_origin.x += advance;
+        largest_advance.max_assign(advance);
     }
-    (largest_advance, entirely_white_space)
+    largest_advance
+}
+
+/// The position of an underline relative to the top of the text fragment box.
+/// <https://drafts.csswg.org/css-text-decor-4/#text-underline-position-property>
+/// <https://drafts.csswg.org/css-text-decor-4/#underline-offset>
+fn underline_position(font_metrics: &FontMetrics, underline_offset: AuOrAuto) -> Au {
+    // `text-underline-offset` sets the offset of underlines from their "zero position".
+    // TODO: Now we always set the "zero position" at the baseline, this will need refinement
+    // once we support `text-underline-position`.
+    let zero_position = font_metrics.ascent;
+    zero_position +
+        match underline_offset {
+            AuOrAuto::Auto => -font_metrics.underline_offset,
+            AuOrAuto::LengthPercentage(offset) => offset,
+        }
 }
 
 /// Given a set of corner radii for a rectangle, this function returns the corresponding radii
@@ -2792,5 +2757,114 @@ impl BaseFragment {
             },
             FragmentStatus::Clean => {},
         }
+    }
+}
+
+impl TextFragment {
+    fn inline_advance_of_selection_offset(&self, selection_character_offset: Utf32CodeUnits) -> Au {
+        let Some(shaped_text_slice) = &self.shaped_text_slice else {
+            return Au::zero();
+        };
+        let is_rtl = shaped_text_slice.is_rtl();
+        shaped_text_slice
+            .glyph_character_range_and_offsets(
+                self.character_range_in_dom_node.start,
+                self.justification_adjustment,
+            )
+            .filter(|(character_range, _)| match is_rtl {
+                true => character_range.start >= selection_character_offset,
+                false => character_range.end <= selection_character_offset,
+            })
+            .map(|(_, advance)| advance)
+            .sum()
+    }
+
+    fn build_text_selection_rectangle(
+        &self,
+        builder: &mut DisplayListBuilder<'_>,
+        state: &TraversalState,
+        selection_character_range: Range<Utf32CodeUnits>,
+        line_box_rect: &PhysicalRect<Au>,
+    ) {
+        if self.shaped_text_slice.is_none() {
+            return;
+        };
+
+        let inline_start = self.inline_advance_of_selection_offset(selection_character_range.start);
+        let inline_end = self.inline_advance_of_selection_offset(selection_character_range.end);
+        let fragment_rect = self.base.rect().translate(state.origin.to_vector());
+        let selection_rect = Box2D::from_points([
+            Point2D::new(fragment_rect.min_x() + inline_start, line_box_rect.min_y()),
+            Point2D::new(fragment_rect.min_x() + inline_end, line_box_rect.max_y()),
+        ])
+        .to_webrender();
+
+        let unfocused_color = *UNFOCUSED_SELECTION_COLOR;
+        let selected_style = self.selected_style();
+        let selection_color = if builder.frame_focused {
+            selected_style
+                .get_background_color()
+                .as_absolute()
+                .unwrap_or(&unfocused_color)
+        } else {
+            &unfocused_color
+        };
+
+        let style = &self.style();
+        let selection_common = builder.common_properties(state, selection_rect, style);
+        builder
+            .wr()
+            .push_rect(&selection_common, selection_rect, rgba(*selection_color));
+    }
+
+    fn build_text_selection_caret(
+        &self,
+        builder: &mut DisplayListBuilder<'_>,
+        state: &TraversalState,
+        selection_offset: Utf32CodeUnits,
+    ) {
+        // Never paint a caret when the WebView does not have system focus. This matches
+        // the behavior of other browsers.
+        if !self.run_data.paints_caret.load(Ordering::Relaxed) || !builder.frame_focused {
+            return;
+        }
+
+        let fragment_rect = self.base.rect().translate(state.origin.to_vector());
+        let inline_offset = self.inline_advance_of_selection_offset(selection_offset);
+        let origin = fragment_rect.origin + Vector2D::new(inline_offset, Au::zero());
+        let insertion_point_rect = Box2D::from_points([
+            origin,
+            Point2D::new(
+                origin.x + INSERTION_POINT_LOGICAL_WIDTH,
+                fragment_rect.max_y(),
+            ),
+        ])
+        .to_webrender();
+
+        let style = &self.style();
+        let caret_color = match style.get_caret_color().0 {
+            ColorOrAuto::Color(ref caret_color) => style.resolve_color(caret_color),
+            ColorOrAuto::Auto => *style.get_color(),
+        };
+        let insertion_point_common = builder.common_properties(state, insertion_point_rect, style);
+
+        let caret_color = rgba(caret_color);
+        let property_binding = if prefs::get().editing_caret_blink_time().is_some() {
+            // It's okay to always use the same property binding key for this pipeline, as
+            // there is currently only a single thing that animates in this way (the caret).
+            // This code should be updated if we ever add more paint-side animations.
+            let pipeline_id: PipelineId = builder.paint_info.pipeline_id.into();
+            let property_binding_key = PropertyBindingKey::new(pipeline_id.into());
+            builder.paint_info.caret_property_binding = Some((property_binding_key, caret_color));
+            PropertyBinding::Binding(property_binding_key, caret_color)
+        } else {
+            PropertyBinding::Value(caret_color)
+        };
+
+        builder.wr().push_rect_with_animation(
+            &insertion_point_common,
+            insertion_point_rect,
+            property_binding,
+        );
     }
 }

@@ -17,7 +17,7 @@ use js::context::JSContext;
 use js::rust::MutableHandleValue;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::request::{
-    CredentialsMode, Destination, RequestBuilder, RequestId, RequestMode,
+    CredentialsMode, Destination, Initiator, RequestBuilder, RequestId, RequestMode,
     is_cors_safelisted_request_content_type,
 };
 use net_traits::{FetchMetadata, NetworkError, ResourceFetchTiming};
@@ -599,11 +599,12 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
         // Step 7.1. Let req be a new request, initialized as follows:
         let request = RequestBuilder::new(
             None,
-            UrlWithBlobClaim::from_url_without_having_claimed_blob(url.clone()),
+            UrlWithBlobClaim::for_url(url.clone()).expect("blob URLs were checked earlier"),
             global.get_referrer(),
         )
         .mode(cors_mode)
         .destination(Destination::None)
+        .initiator(Initiator::Beacon)
         .with_global_scope(&global)
         .method(http::Method::POST)
         .body(request_body)

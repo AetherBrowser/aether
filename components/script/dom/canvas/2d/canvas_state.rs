@@ -18,7 +18,7 @@ use fonts::{
     FontBaseline, FontContext, FontGroup, FontIdentifier, FontMetrics, FontRef, ShapingFlags,
     ShapingOptions,
 };
-use icu_locale_core::subtags::Language;
+use icu_locale_core::LanguageIdentifier;
 use js::context::{JSContext, NoGC};
 use net_traits::image_cache::{ImageCache, ImageResponse};
 use net_traits::request::CorsSettings;
@@ -33,20 +33,26 @@ use servo_canvas_traits::canvas::{
     LinearGradientStyle, Path, RadialGradientStyle, RangeError, RepetitionStyle, RoundRectRadius,
     ShadowOptions, TextRun,
 };
+use servo_config::pref;
 use servo_constellation_traits::ScriptToConstellationMessage;
 use servo_url::{ImmutableOrigin, ServoUrl};
-use style::Zero;
 use style::color::{AbsoluteColor, ColorFlags, ColorSpace};
 use style::computed_values::font_variant_position::T as FontVariantPosition;
+use style::context::QuirksMode;
 use style::properties::longhands::font_variant_caps::computed_value::T as FontVariantCaps;
+use style::properties::shorthands::font;
 use style::properties::style_structs::Font;
 use style::stylesheets::CssRuleType;
 use style::values::computed::color::Color as ComputedColor;
-use style::values::computed::font::FontStyle;
+use style::values::computed::font::{FontStyle, GenericFontFamily};
 use style::values::computed::{
-    FontFeatureSettings, FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric,
+    CSSPixelLength, FontFeatureSettings, FontVariantEastAsian, FontVariantLigatures,
+    FontVariantNumeric, NonNegativeLength, font as computed_font,
 };
 use style::values::specified::color::Color;
+use style::values::specified::font::{self as specified_font, KeywordInfo};
+use style::values::specified::{LengthPercentage, LengthUnit};
+use style::{Atom, Zero};
 use style_traits::values::ToCss;
 use style_traits::{CssWriter, ParsingMode};
 use unicode_script::Script;
@@ -142,6 +148,8 @@ pub(super) struct CanvasContextState {
 }
 
 impl CanvasContextState {
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-font>
+    const DEFAULT_FONT_SIZE_PX: f32 = 10.0;
     const DEFAULT_FONT_STYLE: &'static str = "10px sans-serif";
 
     pub(super) fn new() -> CanvasContextState {
@@ -570,7 +578,9 @@ impl CanvasState {
             CanvasImageSource::HTMLCanvasElement(ref canvas) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
                 if canvas.get_size().is_empty() {
-                    return Err(Error::InvalidState(None));
+                    return Err(Error::InvalidState(Some(
+                        "Canvas is zero-sized".to_string(),
+                    )));
                 }
 
                 self.draw_html_canvas_element(canvas, htmlcanvas, sx, sy, sw, sh, dx, dy, dw, dh)
@@ -578,7 +588,9 @@ impl CanvasState {
             CanvasImageSource::ImageBitmap(ref bitmap) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
                 if bitmap.is_detached() {
-                    return Err(Error::InvalidState(None));
+                    return Err(Error::InvalidState(Some(
+                        "Image bitmap is detached".to_string(),
+                    )));
                 }
 
                 self.draw_image_bitmap(bitmap, htmlcanvas, sx, sy, sw, sh, dx, dy, dw, dh);
@@ -587,15 +599,17 @@ impl CanvasState {
             CanvasImageSource::OffscreenCanvas(ref canvas) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
                 if canvas.get_size().is_empty() {
-                    return Err(Error::InvalidState(None));
+                    return Err(Error::InvalidState(Some(
+                        "Offscreen canvas is zero-ized".to_string(),
+                    )));
                 }
 
                 self.draw_offscreen_canvas(canvas, htmlcanvas, sx, sy, sw, sh, dx, dy, dw, dh)
             },
             CanvasImageSource::CSSStyleValue(ref value) => {
-                let url = value
-                    .get_url(self.base_url.clone())
-                    .ok_or(Error::InvalidState(None))?;
+                let url = value.get_url(self.base_url.clone()).ok_or_else(|| {
+                    Error::InvalidState(Some("Invalid URL for style value".to_string()))
+                })?;
                 self.fetch_and_draw_image_data(
                     htmlcanvas, url, None, sx, sy, sw, sh, dx, dy, dw, dh,
                 )
@@ -801,7 +815,11 @@ impl CanvasState {
                         self.state.borrow().transform,
                     ));
                 },
-                OffscreenRenderingContext::Detached => return Err(Error::InvalidState(None)),
+                OffscreenRenderingContext::Detached => {
+                    return Err(Error::InvalidState(Some(
+                        "Offscreen canvas is detached".to_string(),
+                    )));
+                },
             }
         } else {
             self.send_canvas_command(CanvasCommand::DrawEmptyImage(
@@ -881,9 +899,41 @@ impl CanvasState {
                         self.state.borrow().transform,
                     ));
                 },
+                #[cfg(feature = "webgl")]
+                RenderingContext::WebGL(ref context) => {
+                    let Some(snapshot) = context.get_image_data() else {
+                        return Ok(());
+                    };
+                    self.send_canvas_command(CanvasCommand::DrawImage(
+                        snapshot.into_shared(),
+                        dest_rect,
+                        source_rect,
+                        smoothing_enabled,
+                        self.state.borrow().shadow_options(),
+                        self.state.borrow().composition_options(),
+                        self.state.borrow().transform,
+                    ));
+                },
+                #[cfg(feature = "webgl")]
+                RenderingContext::WebGL2(ref context) => {
+                    let Some(snapshot) = context.get_image_data() else {
+                        return Ok(());
+                    };
+                    self.send_canvas_command(CanvasCommand::DrawImage(
+                        snapshot.into_shared(),
+                        dest_rect,
+                        source_rect,
+                        smoothing_enabled,
+                        self.state.borrow().shadow_options(),
+                        self.state.borrow().composition_options(),
+                        self.state.borrow().transform,
+                    ));
+                },
                 RenderingContext::Placeholder(ref context) => {
                     let Some(context) = context.context() else {
-                        return Err(Error::InvalidState(None));
+                        return Err(Error::InvalidState(Some(
+                            "Placeholder is missing a context".to_string(),
+                        )));
                     };
                     match *context {
                         OffscreenRenderingContext::Context2d(ref context) => {
@@ -947,11 +997,17 @@ impl CanvasState {
                             ));
                         },
                         OffscreenRenderingContext::Detached => {
-                            return Err(Error::InvalidState(None));
+                            return Err(Error::InvalidState(Some(
+                                "Placeholder context is detached".to_string(),
+                            )));
                         },
                     }
                 },
-                _ => return Err(Error::InvalidState(None)),
+                _ => {
+                    return Err(Error::InvalidState(Some(
+                        "Unsupported rendering context".to_string(),
+                    )));
+                },
             }
         } else {
             self.send_canvas_command(CanvasCommand::DrawEmptyImage(
@@ -986,7 +1042,7 @@ impl CanvasState {
         debug!("Fetching image {}.", url);
         let snapshot = self
             .fetch_image_data(url, cors_setting)
-            .ok_or(Error::InvalidState(None))?;
+            .ok_or_else(|| Error::InvalidState(Some("Invalid URL".to_string())))?;
         let image_size = snapshot.size();
 
         let dw = dw.unwrap_or(image_size.width as f64);
@@ -1235,8 +1291,13 @@ impl CanvasState {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-shadowcolor>
-    pub(super) fn set_shadow_color(&self, canvas: Option<&HTMLCanvasElement>, value: DOMString) {
-        if let Ok(rgba) = parse_color(canvas, &value) {
+    pub(super) fn set_shadow_color(
+        &self,
+        cx: &mut JSContext,
+        canvas: Option<&HTMLCanvasElement>,
+        value: DOMString,
+    ) {
+        if let Ok(rgba) = parse_color(cx, canvas, &value) {
             self.state.borrow_mut().shadow_color = rgba;
         }
     }
@@ -1261,12 +1322,13 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-strokestyle>
     pub(super) fn set_stroke_style(
         &self,
+        cx: &mut JSContext,
         canvas: Option<&HTMLCanvasElement>,
         value: StringOrCanvasGradientOrCanvasPattern,
     ) {
         match value {
             StringOrCanvasGradientOrCanvasPattern::String(string) => {
-                if let Ok(rgba) = parse_color(canvas, &string) {
+                if let Ok(rgba) = parse_color(cx, canvas, &string) {
                     self.state.borrow_mut().stroke_style = CanvasFillOrStrokeStyle::Color(rgba);
                 }
             },
@@ -1304,12 +1366,13 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-strokestyle>
     pub(super) fn set_fill_style(
         &self,
+        cx: &mut JSContext,
         canvas: Option<&HTMLCanvasElement>,
         value: StringOrCanvasGradientOrCanvasPattern,
     ) {
         match value {
             StringOrCanvasGradientOrCanvasPattern::String(string) => {
-                if let Ok(rgba) = parse_color(canvas, &string) {
+                if let Ok(rgba) = parse_color(cx, canvas, &string) {
                     self.state.borrow_mut().fill_style = CanvasFillOrStrokeStyle::Color(rgba);
                 }
             },
@@ -1358,7 +1421,9 @@ impl CanvasState {
         r1: Finite<f64>,
     ) -> Fallible<DomRoot<CanvasGradient>> {
         if *r0 < 0. || *r1 < 0. {
-            return Err(Error::IndexSize(None));
+            return Err(Error::IndexSize(Some(
+                "r0 or r1 is less than 0".to_string(),
+            )));
         }
 
         Ok(CanvasGradient::new(
@@ -1391,9 +1456,9 @@ impl CanvasState {
                     return Ok(None);
                 }
 
-                image
-                    .get_raster_image_data()
-                    .ok_or(Error::InvalidState(None))?
+                image.get_raster_image_data().ok_or_else(|| {
+                    Error::InvalidState(Some("Could not get image pixels".to_string()))
+                })?
             },
             CanvasImageSource::HTMLVideoElement(ref video) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
@@ -1401,41 +1466,50 @@ impl CanvasState {
                     return Ok(None);
                 }
 
-                video
-                    .get_current_frame_data()
-                    .ok_or(Error::InvalidState(None))?
+                video.get_current_frame_data().ok_or_else(|| {
+                    Error::InvalidState(Some("Could not get video pixels".to_string()))
+                })?
             },
             CanvasImageSource::HTMLCanvasElement(ref canvas) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
                 if canvas.get_size().is_empty() {
-                    return Err(Error::InvalidState(None));
+                    return Err(Error::InvalidState(Some(
+                        "Canvas is zero-sized".to_string(),
+                    )));
                 }
 
-                canvas.get_image_data().ok_or(Error::InvalidState(None))?
+                canvas.get_image_data().ok_or_else(|| {
+                    Error::InvalidState(Some("Could not get canvas pixels".to_string()))
+                })?
             },
             CanvasImageSource::ImageBitmap(ref bitmap) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
                 if bitmap.is_detached() {
-                    return Err(Error::InvalidState(None));
+                    return Err(Error::InvalidState(Some("Bitmap is detached".to_string())));
                 }
 
-                bitmap
-                    .bitmap_data()
-                    .clone()
-                    .ok_or(Error::InvalidState(None))?
+                bitmap.bitmap_data().clone().ok_or_else(|| {
+                    Error::InvalidState(Some("Could not get bitmap pixels".to_string()))
+                })?
             },
             CanvasImageSource::OffscreenCanvas(ref canvas) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
                 if canvas.get_size().is_empty() {
-                    return Err(Error::InvalidState(None));
+                    return Err(Error::InvalidState(Some(
+                        "Offscreen canvas is zero-sized".to_string(),
+                    )));
                 }
 
-                canvas.get_image_data().ok_or(Error::InvalidState(None))?
+                canvas.get_image_data().ok_or_else(|| {
+                    Error::InvalidState(Some("Could not get offscreen canvas pixels".to_string()))
+                })?
             },
             CanvasImageSource::CSSStyleValue(ref value) => value
                 .get_url(self.base_url.clone())
                 .and_then(|url| self.fetch_image_data(url, None))
-                .ok_or(Error::InvalidState(None))?,
+                .ok_or_else(|| {
+                    Error::InvalidState(Some("Could not fetch CSS value pixels".to_string()))
+                })?,
         };
 
         if repetition.is_empty() {
@@ -1453,7 +1527,7 @@ impl CanvasState {
                 self.is_origin_clean(image),
             )))
         } else {
-            Err(Error::Syntax(None))
+            Err(Error::Syntax(Some("Invalid repetition value".to_string())))
         }
     }
 
@@ -1537,10 +1611,13 @@ impl CanvasState {
         }
 
         if self.state.borrow().font_style.is_none() {
-            self.set_font(cx, canvas, CanvasContextState::DEFAULT_FONT_STYLE.into())
+            self.set_font(
+                cx,
+                global_scope,
+                canvas,
+                CanvasContextState::DEFAULT_FONT_STYLE.into(),
+            )
         }
-        // This may be `None` if if this is offscreen canvas, in which case just use
-        // the initial values for the text style.
         let size = self.font_style().font_size.computed_size().px() as f64;
 
         let Some((bounds, text_run)) = self.text_with_size(
@@ -1583,10 +1660,13 @@ impl CanvasState {
         }
 
         if self.state.borrow().font_style.is_none() {
-            self.set_font(cx, canvas, CanvasContextState::DEFAULT_FONT_STYLE.into())
+            self.set_font(
+                cx,
+                global_scope,
+                canvas,
+                CanvasContextState::DEFAULT_FONT_STYLE.into(),
+            )
         }
-        // This may be `None` if if this is offscreen canvas, in which case just use
-        // the initial values for the text style.
         let size = self.font_style().font_size.computed_size().px() as f64;
 
         let Some((bounds, text_run)) = self.text_with_size(
@@ -1628,7 +1708,12 @@ impl CanvasState {
         // > Step 3: Let font be the current font of target, as given by that object's font
         // > attribute.
         if self.state.borrow().font_style.is_none() {
-            self.set_font(cx, canvas, CanvasContextState::DEFAULT_FONT_STYLE.into());
+            self.set_font(
+                cx,
+                global,
+                canvas,
+                CanvasContextState::DEFAULT_FONT_STYLE.into(),
+            );
         }
 
         let font_context = &global.font_context();
@@ -1638,8 +1723,8 @@ impl CanvasState {
             warn!("Could not measure canvas text, because there was no first font.");
             return TextMetrics::new(global, cx, 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.);
         };
-        let ascent = font.metrics().ascent.to_f64_px();
-        let descent = font.metrics().descent.to_f64_px();
+        let ascent = font.horizontal_metrics().ascent.to_f64_px();
+        let descent = font.horizontal_metrics().descent.to_f64_px();
         let runs = self.build_unshaped_text_runs(font_context, &text, &font_group);
 
         let mut total_advance = 0.0;
@@ -1705,23 +1790,25 @@ impl CanvasState {
     pub(super) fn set_font(
         &self,
         cx: &mut JSContext,
+        global_scope: &GlobalScope,
         canvas: Option<&HTMLCanvasElement>,
         value: DOMString,
     ) {
-        let canvas = match canvas {
-            Some(element) => element,
-            None => return, // offscreen canvas doesn't have a placeholder canvas
-        };
-        let node = canvas.upcast::<Node>();
-        let window = canvas.owner_window();
+        let resolved_font_style = match canvas {
+            Some(canvas) => {
+                let node = canvas.upcast::<Node>();
+                let window = canvas.owner_window();
 
-        let Some(resolved_font_style) =
-            window.resolved_font_style_query(cx, node, String::from(value))
-        else {
-            // This will happen when there is a syntax error.
+                window.resolved_font_style_query(cx, node, String::from(value))
+            },
+            None => resolve_offscreen_font(global_scope.api_base_url(), &value.str()),
+        };
+
+        let Some(font_style) = resolved_font_style else {
             return;
         };
-        self.state.borrow_mut().font_style = Some(resolved_font_style);
+
+        self.state.borrow_mut().font_style = Some(font_style);
     }
 
     fn font_style(&self) -> ServoArc<Font> {
@@ -1896,7 +1983,7 @@ impl CanvasState {
         sh: i32,
     ) -> Fallible<DomRoot<ImageData>> {
         if sw == 0 || sh == 0 {
-            return Err(Error::IndexSize(None));
+            return Err(Error::IndexSize(Some("sw or sh is 0".to_string())));
         }
         ImageData::new(cx, global, sw.unsigned_abs(), sh.unsigned_abs(), None)
     }
@@ -1927,11 +2014,11 @@ impl CanvasState {
         // overflow or underflow, this should probably be audited.
 
         if sw == 0 || sh == 0 {
-            return Err(Error::IndexSize(None));
+            return Err(Error::IndexSize(Some("sw or sh is 0".to_string())));
         }
 
         if !self.origin_is_clean() {
-            return Err(Error::Security(None));
+            return Err(Error::Security(Some("Origin is not clean".to_string())));
         }
 
         let (origin, size) = adjust_size_sign(Point2D::new(sx, sy), Size2D::new(sw, sh));
@@ -2396,7 +2483,7 @@ impl CanvasState {
         self.current_default_path
             .borrow_mut()
             .arc(x, y, r, start, end, ccw)
-            .map_err(|_| Error::IndexSize(None))
+            .map_err(|_| Error::IndexSize(Some("Invalid arc coordinates".to_string())))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-arcto>
@@ -2404,7 +2491,7 @@ impl CanvasState {
         self.current_default_path
             .borrow_mut()
             .arc_to(cp1x, cp1y, cp2x, cp2y, r)
-            .map_err(|_| Error::IndexSize(None))
+            .map_err(|_| Error::IndexSize(Some("Invalid arcTo coordinates".to_string())))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ellipse>
@@ -2423,7 +2510,7 @@ impl CanvasState {
         self.current_default_path
             .borrow_mut()
             .ellipse(x, y, rx, ry, rotation, start, end, ccw)
-            .map_err(|_| Error::IndexSize(None))
+            .map_err(|_| Error::IndexSize(Some("Invalid ellipse coordinates".to_string())))
     }
 
     fn text_with_size(
@@ -2485,8 +2572,11 @@ impl CanvasState {
         }
 
         // > Step 7: Find the anchor point for the line of text.
-        let start =
-            self.find_anchor_point_for_line_of_text(origin, first_font.metrics(), total_advance);
+        let start = self.find_anchor_point_for_line_of_text(
+            origin,
+            first_font.horizontal_metrics(),
+            total_advance,
+        );
 
         // > Step 8: Let result be an array constructed by iterating over each glyph in the inline box
         // > from left to right (if any), adding to the array, for each glyph, the shape of the glyph
@@ -2519,9 +2609,11 @@ impl CanvasState {
         let mut runs = Vec::new();
         // TODO: canvas also has experimental `lang` attribute (https://developer.mozilla.org/en-US/docs/Web/API/CanvasRenderingContext2D/lang),
         // which Servo doesn't support yet. When this attribute is supported, some changes may be needed here.
-        let x_language = self.font_style()._x_lang.clone();
-        let language = x_language.0.parse().unwrap_or(Language::UNKNOWN);
-        let mut current_text_run = UnshapedTextRun::new(language);
+        let language = self.font_style()._x_lang.0.clone();
+        let language_for_fallback = LanguageIdentifier::try_from_locale_bytes(language.as_bytes())
+            .unwrap_or(LanguageIdentifier::UNKNOWN)
+            .language;
+        let mut current_text_run = UnshapedTextRun::new(language.clone());
         let mut current_text_run_start_index = 0;
 
         // Variation Selectors (U+FE00–U+FE0F) and Variation Selectors Supplement (U+E0100–U+E01EF)
@@ -2535,11 +2627,13 @@ impl CanvasState {
 
         for (index, character) in text.char_indices() {
             let next_char = text[index + character.len_utf8()..].chars().next();
-
             let script = Script::from(character);
-
-            let font = font_group.find_by_codepoint(font_context, character, next_char, language);
-
+            let font = font_group.find_by_codepoint(
+                font_context,
+                character,
+                next_char,
+                language_for_fallback,
+            );
             if !is_variation_selector(character) &&
                 !current_text_run.script_and_font_compatible(script, &font)
             {
@@ -2549,7 +2643,7 @@ impl CanvasState {
                         font: font.clone(),
                         script,
                         string: Default::default(),
-                        language,
+                        language: language.clone(),
                     },
                 );
                 current_text_run_start_index = index;
@@ -2625,11 +2719,11 @@ struct UnshapedTextRun<'a> {
     font: Option<FontRef>,
     script: Script,
     string: &'a str,
-    language: Language,
+    language: Atom,
 }
 
 impl UnshapedTextRun<'_> {
-    fn new(language: Language) -> Self {
+    fn new(language: Atom) -> Self {
         Self {
             font: Default::default(),
             script: Default::default(),
@@ -2659,6 +2753,7 @@ impl UnshapedTextRun<'_> {
             word_spacing: Au::zero(),
             script: self.script,
             language: self.language,
+            language_override: None,
             flags: ShapingFlags::empty(),
             ligatures: FontVariantLigatures::NORMAL,
             numeric: FontVariantNumeric::NORMAL,
@@ -2717,6 +2812,7 @@ impl UnshapedTextRun<'_> {
 
 /// <https://drafts.csswg.org/css-color/#parse-a-css-color-value>
 pub(super) fn parse_color(
+    cx: &mut JSContext,
     canvas: Option<&HTMLCanvasElement>,
     string: &DOMString,
 ) -> Result<AbsoluteColor, ()> {
@@ -2753,8 +2849,8 @@ pub(super) fn parse_color(
             None => AbsoluteColor::BLACK,
             Some(canvas) => {
                 let canvas_element = canvas.upcast::<Element>();
-                match canvas_element.style() {
-                    Some(ref s) if canvas_element.has_css_layout_box() => {
+                match canvas_element.style(cx) {
+                    Some(ref s) if canvas_element.has_css_layout_box_deprecated(cx) => {
                         s.get_inherited_text().color
                     },
                     _ => AbsoluteColor::BLACK,
@@ -2875,4 +2971,153 @@ fn replace_ascii_whitespace(text: &str) -> String {
             _ => c,
         })
         .collect()
+}
+
+/// Same as stylo's private LARGER_FONT_SIZE_RATIO (style/values/specified/font.rs),
+/// the ratio Firefox and Chrome use for larger/smaller.
+const LARGER_FONT_SIZE_RATIO: f32 = 1.2;
+
+/// Resolves the font to use for a offscreen canvas given a font string.
+/// <https://html.spec.whatwg.org/multipage/#dom-context-2d-font>
+fn resolve_offscreen_font(base_url: ServoUrl, font: &str) -> Option<ServoArc<Font>> {
+    let urlextradata = base_url.into_url().into();
+
+    // In an offscreen canvas we have no document or quirks mode
+    let parser_context = parser_context_for_anonymous_content(
+        CssRuleType::FontFace,
+        ParsingMode::DEFAULT,
+        &urlextradata,
+    );
+    let mut parser = Parser::new(font);
+    let Ok(font_shorthand) =
+        parser.parse_entirely(|parser| font::parse_value(&parser_context, parser))
+    else {
+        // This also covers cases like 'inherit' and 'initial' that the spec
+        // explicitly declares are not supported.
+        return None;
+    };
+
+    let font_families = match font_shorthand.font_family {
+        specified_font::FontFamily::Values(family_list) => family_list,
+        specified_font::FontFamily::System(_) => return None,
+    };
+
+    let mut font = Font::initial_values();
+
+    // Monospace has a different default of 13px not 16px.
+    let font_generic = font_families.single_generic();
+
+    font.set_font_family(computed_font::FontFamily {
+        families: font_families,
+        is_system_font: false,
+        is_initial: false,
+    });
+    font.set_font_size(calculate_derived_offscreen_font_size(
+        font_shorthand.font_size,
+        font_generic,
+    )?);
+
+    font.set_font_weight(match font_shorthand.font_weight {
+        specified_font::FontWeight::Absolute(w) => w.compute()?,
+        specified_font::FontWeight::Bolder => computed_font::FontWeight::NORMAL.bolder(),
+        specified_font::FontWeight::Lighter => computed_font::FontWeight::NORMAL.lighter(),
+        specified_font::FontWeight::System(_) => return None,
+    });
+
+    font.set_font_style(match font_shorthand.font_style {
+        specified_font::FontStyle::Specified(font_style) => match font_style {
+            style::values::generics::font::FontStyle::Oblique(angle) => {
+                computed_font::FontStyle::oblique(angle.degrees()?)
+            },
+            style::values::generics::font::FontStyle::Italic => computed_font::FontStyle::ITALIC,
+        },
+        specified_font::FontStyle::System(_) => return None,
+    });
+
+    font.set_font_width(match font_shorthand.font_width {
+        specified_font::FontWidth::Width(non_negative) => {
+            computed_font::FontWidth::from_percentage(non_negative.0.resolve()?)
+        },
+        specified_font::FontWidth::Keyword(font_width_keyword) => font_width_keyword.compute(),
+        specified_font::FontWidth::System(_) => return None,
+    });
+
+    font.set_font_variant_caps(font_shorthand.font_variant_caps);
+
+    Some(ServoArc::new(font))
+}
+
+/// Calculates a font size for an offscreen canvas (respecting `smaller` and
+/// `larger` keywords, percentages, `em`, `ex`, `ch`, `ic`).
+fn calculate_derived_offscreen_font_size(
+    specified: specified_font::FontSize,
+    generic: Option<GenericFontFamily>,
+) -> Option<computed_font::FontSize> {
+    // Font size base for source objects that are not being rendered is 10px,
+    // but still use the pref for generic fonts and keywords.
+    let relative_base = CSSPixelLength::new(CanvasContextState::DEFAULT_FONT_SIZE_PX);
+    // Imitates LayoutFontMetricsProvider::base_size_for_generic as we don't
+    // have a way to get that here (cleanly)
+    let medium_size = CSSPixelLength::new(match generic {
+        Some(GenericFontFamily::Monospace) => pref!(fonts_default_monospace_size) as f32,
+        _ => pref!(fonts_default_size) as f32,
+    })
+    .max(CSSPixelLength::new(0.0));
+
+    let (size, keyword_info) = match specified {
+        specified_font::FontSize::Keyword(info) => {
+            let size = info
+                .kw
+                .to_length_without_context(QuirksMode::NoQuirks, medium_size);
+
+            (size.0, Some(info))
+        },
+        specified_font::FontSize::Larger => (relative_base * LARGER_FONT_SIZE_RATIO, None),
+        specified_font::FontSize::Smaller => (relative_base / LARGER_FONT_SIZE_RATIO, None),
+        specified_font::FontSize::Length(length_percentage) => {
+            // Calculate either based on percentage or fixed unit.
+            let computed_size = length_percentage
+                .compute_without_context()
+                .map(|lp| lp.resolve(relative_base))
+                .or_else(|| {
+                    let LengthPercentage::Length(no_calc_length) = length_percentage else {
+                        return None;
+                    };
+
+                    let unit = no_calc_length.length_unit();
+                    let value = no_calc_length.unitless_value();
+
+                    let computed_value = match unit {
+                        LengthUnit::Em | LengthUnit::Rem => relative_base * value,
+                        // For ex, ch, ic, either sane defaults according to the
+                        // spec, when it is 'impossible or impractical' to calculate,
+                        // or defaults taken from Chromium.
+                        // https://drafts.csswg.org/css-values-4/#font-relative-lengths
+                        LengthUnit::Ex | LengthUnit::Ch | LengthUnit::Rex | LengthUnit::Rch => {
+                            relative_base * value * 0.5
+                        },
+                        LengthUnit::Ic | LengthUnit::Ric => relative_base * value,
+
+                        // Follows Chromium behaviour of resolving vw/vh units
+                        // as 0.
+                        _ if unit.is_viewport_percentage() => CSSPixelLength::zero(),
+                        // TODO: Other units are not yet handled in offscreen
+                        // canvases.
+                        _ => return None,
+                    };
+
+                    Some(computed_value)
+                })?;
+
+            (computed_size, None)
+        },
+        specified_font::FontSize::System(_) => return None,
+    };
+
+    let size = NonNegativeLength::new(size.px());
+    Some(computed_font::FontSize {
+        computed_size: size,
+        used_size: size,
+        keyword_info: keyword_info.unwrap_or_else(KeywordInfo::none),
+    })
 }

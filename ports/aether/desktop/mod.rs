@@ -18,8 +18,8 @@ mod headless_window;
 mod icons;
 mod keyutils;
 mod menu;
-mod protocols;
 pub(crate) mod shortcuts;
 mod tracing;
+mod webview_widget;
 #[cfg(feature = "webxr")]
 mod webxr;

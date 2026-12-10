@@ -43,14 +43,11 @@ pub(crate) struct Gamepad {
     connected: Cell<bool>,
     timestamp: Cell<f64>,
     mapping_type: GamepadMappingType,
-    #[ignore_malloc_size_of = "mozjs"]
     frozen_buttons: CachedFrozenArray,
     buttons: Vec<Dom<GamepadButton>>,
-    #[ignore_malloc_size_of = "mozjs"]
     frozen_axes: CachedFrozenArray,
     axes: RefCell<Vec<f64>>,
     pose: Option<Dom<GamepadPose>>,
-    #[ignore_malloc_size_of = "Defined in rust-webvr"]
     hand: GamepadHand,
     axis_bounds: (f64, f64),
     button_bounds: (f64, f64),
@@ -133,7 +130,7 @@ impl Gamepad {
                 true,
                 0.,
                 mapping_type,
-                buttons.r(),
+                buttons.as_ref_slice(),
                 None,
                 GamepadHand::_empty,
                 axis_bounds,

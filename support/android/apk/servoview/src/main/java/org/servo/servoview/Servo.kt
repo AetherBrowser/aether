@@ -42,7 +42,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.PlatformTextInputModifierNode
 import androidx.compose.ui.platform.establishTextInputSession
-import androidx.lifecycle.compose.LifecycleResumeEffect
 import java.text.BreakIterator
 import java.util.concurrent.Executors
 import kotlin.coroutines.EmptyCoroutineContext
@@ -59,7 +58,10 @@ fun Servo(
     args: String?,
     initialUrl: String?,
     logStr: String?,
-    client: Servo.Client,
+    onLoadingStateChange: (LoadingState) -> Unit,
+    onTitleChange: (String) -> Unit,
+    onUrlChange: (String) -> Unit,
+    onAlert: (String) -> Unit,
     navigator: ServoNavigator,
     modifier: Modifier = Modifier,
 ) {
@@ -73,18 +75,17 @@ fun Servo(
             logStr = logStr,
             experimentalMode = experimentalModeEnabled,
             scope = scope,
-            client = client,
             context = context,
             navigator = navigator,
             onImeShow = { softKeyboardVisible = true },
             onImeHide = { softKeyboardVisible = false },
+            onLoadingStateChange = onLoadingStateChange,
+            onTitleChange = onTitleChange,
+            onUrlChange = onUrlChange,
+            onAlert = onAlert,
         )
     }
 
-    LifecycleResumeEffect(servo) {
-        servo.suspend(false)
-        onPauseOrDispose { servo.suspend(true) }
-    }
     LaunchedEffect(Unit) {
         while (true) {
             withFrameNanos { servo.onDoFrame() }
@@ -143,7 +144,7 @@ fun Servo(
                     }
 
                     true
-                }
+                },
     ) {
         var paused = false
 
@@ -171,6 +172,11 @@ fun Servo(
     }
 }
 
+enum class LoadingState {
+    Loading,
+    Finished,
+}
+
 @Stable
 class ServoNavigator {
     private sealed interface NavigationEvent : Interaction {
@@ -183,6 +189,8 @@ class ServoNavigator {
         data object Reload : NavigationEvent
 
         data object Stop : NavigationEvent
+
+        data object ToggleBookmark : NavigationEvent
     }
 
     private val coroutineScope = CoroutineScope(EmptyCoroutineContext)
@@ -196,6 +204,7 @@ class ServoNavigator {
                 NavigationEvent.Forward -> servo.goForward()
                 NavigationEvent.Reload -> servo.reload()
                 NavigationEvent.Stop -> servo.stop()
+                NavigationEvent.ToggleBookmark -> servo.toggleBookmark()
             }
         }
     }
@@ -204,6 +213,12 @@ class ServoNavigator {
         internal set
 
     var canGoForward by mutableStateOf(false)
+        internal set
+
+    var canBookmark by mutableStateOf(false)
+        internal set
+
+    var isBookmarked by mutableStateOf(false)
         internal set
 
     fun navigate(uri: String) {
@@ -224,6 +239,10 @@ class ServoNavigator {
 
     fun stop() {
         coroutineScope.launch { navigationEvents.emit(NavigationEvent.Stop) }
+    }
+
+    fun toggleBookmark() {
+        coroutineScope.launch { navigationEvents.emit(NavigationEvent.ToggleBookmark) }
     }
 }
 
@@ -381,30 +400,35 @@ private const val COMPOSITION_START = 0
 private const val COMPOSITION_UPDATE = 1
 private const val COMPOSITION_END = 2
 
-class Servo
-internal constructor(
+internal class Servo(
     args: String?,
     url: String?,
     logStr: String?,
     experimentalMode: Boolean,
     private val scope: CoroutineScope,
-    client: Client,
     context: Context,
     navigator: ServoNavigator,
     onImeShow: () -> Unit,
     onImeHide: () -> Unit,
+    onLoadingStateChange: (LoadingState) -> Unit,
+    onTitleChange: (String) -> Unit,
+    onUrlChange: (String) -> Unit,
+    onAlert: (String) -> Unit,
 ) {
     private val jni = JNIServo()
     internal val glDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
     private val servoCallbacks =
         Callbacks(
-            client,
             jni,
             scope,
             glDispatcher,
             navigator,
             onImeShow,
             onImeHide,
+            onLoadingStateChange,
+            onTitleChange,
+            onUrlChange,
+            onAlert,
         )
 
     init {
@@ -458,6 +482,10 @@ internal constructor(
         scope.launch(glDispatcher) { jni.loadUri(uri) }
     }
 
+    fun toggleBookmark() {
+        scope.launch(glDispatcher) { jni.toggleBookmark() }
+    }
+
     fun onKeyDown(keyCode: Int, event: KeyEvent) {
         scope.launch(glDispatcher) { jni.keydown(keyCode, event.unicodeChar) }
     }
@@ -501,10 +529,6 @@ internal constructor(
         scope.launch(glDispatcher) { jni.resumePainting(surface, size) }
     }
 
-    fun suspend(suspended: Boolean) {
-        servoCallbacks.suspended = suspended
-    }
-
     fun setExperimentalMode(enable: Boolean) {
         scope.launch(glDispatcher) { jni.setExperimentalMode(enable) }
     }
@@ -513,37 +537,24 @@ internal constructor(
         scope.launch(glDispatcher) { jni.doFrame() }
     }
 
-    interface Client {
-        fun onAlert(message: String)
-
-        fun onLoadStarted()
-
-        fun onLoadEnded()
-
-        fun onTitleChanged(title: String)
-
-        fun onUrlChanged(url: String)
-    }
-
     private class Callbacks(
-        private var client: Client,
         private val jni: JNIServo,
         private val scope: CoroutineScope,
         private val glDispatcher: CoroutineDispatcher,
         private val navigator: ServoNavigator,
         private val onImeShow: () -> Unit,
         private val onImeHide: () -> Unit,
-    ) : JNIServo.Callbacks, Client {
-        var suspended: Boolean = false
-
+        private val onLoadingStateChange: (LoadingState) -> Unit,
+        private val onTitleChange: (String) -> Unit,
+        private val onUrlChange: (String) -> Unit,
+        private val onAlert: (String) -> Unit,
+    ) : JNIServo.Callbacks {
         override fun wakeup() {
-            if (!suspended) {
-                scope.launch(glDispatcher) { jni.performUpdates() }
-            }
+            scope.launch(glDispatcher) { jni.performUpdates() }
         }
 
         override fun onAlert(message: String) {
-            scope.launch { client.onAlert(message) }
+            scope.launch { onAlert.invoke(message) }
         }
 
         override fun onImeShow() {
@@ -555,24 +566,29 @@ internal constructor(
         }
 
         override fun onLoadStarted() {
-            scope.launch { client.onLoadStarted() }
+            scope.launch { onLoadingStateChange(LoadingState.Loading) }
         }
 
         override fun onLoadEnded() {
-            scope.launch { client.onLoadEnded() }
+            scope.launch { onLoadingStateChange(LoadingState.Finished) }
         }
 
         override fun onTitleChanged(title: String) {
-            scope.launch { client.onTitleChanged(title) }
+            scope.launch { onTitleChange(title) }
         }
 
         override fun onUrlChanged(url: String) {
-            scope.launch { client.onUrlChanged(url) }
+            scope.launch { onUrlChange(url) }
         }
 
         override fun onHistoryChanged(canGoBack: Boolean, canGoForward: Boolean) {
             navigator.canGoBack = canGoBack
             navigator.canGoForward = canGoForward
+        }
+
+        override fun onBookmarkStateChanged(canBookmark: Boolean, bookmarked: Boolean) {
+            navigator.canBookmark = canBookmark
+            navigator.isBookmarked = bookmarked
         }
     }
 }

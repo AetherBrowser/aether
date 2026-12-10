@@ -9,10 +9,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aether_history::{CleanerReply, HistoryCleaner, HistoryService};
+use aether_places::{CleanerReply, HistoryCleaner, HistoryVisit, PlacesService};
 use log::warn;
 use serde_json::Value;
-use servo::{NavigationType, Opts};
+use servo::{EventLoopWaker, NavigationType, Opts};
 use url::Url;
 
 const HISTORY_SETTINGS_FILE: &str = "history.json";
@@ -95,24 +95,30 @@ pub(crate) fn history_update(
     }
 }
 
-/// Opens the history of the profile directory and its settings. Both are kept in memory when
-/// storage is temporary or when there is no profile directory.
-pub(crate) fn open_history(opts: &Opts) -> (HistoryService, HistoryPage) {
-    let config_dir = opts.config_dir.clone().filter(|_| !opts.temporary_storage);
+/// Opens the places database of the profile directory and the history settings. Both are kept
+/// in memory when storage is temporary or when there is no profile directory.
+pub(crate) fn open_places(
+    opts: &Opts,
+    waker: Box<dyn EventLoopWaker>,
+) -> (PlacesService, HistoryPage) {
+    let config_dir = opts.storage_directory.clone();
     let retention_days = config_dir
         .as_deref()
         .map_or(DEFAULT_RETENTION_DAYS, load_retention_days);
     let retention = retention_period(retention_days);
-    let history = match &config_dir {
-        Some(config_dir) => HistoryService::open(config_dir.join("places.sqlite"), retention),
-        None => HistoryService::open_in_memory(retention),
+    let notify = move || waker.wake();
+    let places = match &config_dir {
+        Some(config_dir) => {
+            PlacesService::open(config_dir.join("places.sqlite"), retention, notify)
+        },
+        None => PlacesService::open_in_memory(retention, notify),
     };
     let page = HistoryPage {
         config_dir,
         retention_days,
-        cleaner: history.cleaner(),
+        cleaner: places.cleaner(),
     };
-    (history, page)
+    (places, page)
 }
 
 /// The settings and actions of the `about:history` page.
@@ -145,11 +151,16 @@ impl HistoryPage {
             }
         }
         let retention_days = self.retention_days;
+        let visits = self.cleaner.list_visits();
         async move {
             for deletion in deletions {
                 error = error.or(deletion.await.err());
             }
             let mut response = serde_json::json!({ "retentionDays": retention_days });
+            match visits.await {
+                Ok(visits) => response["visits"] = visits_json(&visits),
+                Err(read_error) => error = error.or(Some(read_error)),
+            }
             if let Some(error) = error {
                 response["error"] = Value::String(error);
             }
@@ -174,6 +185,21 @@ impl HistoryPage {
         };
         Ok(self.cleaner.delete_visits_since(start))
     }
+}
+
+fn visits_json(visits: &[HistoryVisit]) -> Value {
+    Value::Array(
+        visits
+            .iter()
+            .map(|visit| {
+                serde_json::json!({
+                    "url": visit.url,
+                    "title": visit.title,
+                    "visitDate": visit.visit_date,
+                })
+            })
+            .collect(),
+    )
 }
 
 fn retention_period(days: u32) -> Duration {
@@ -237,7 +263,7 @@ mod tests {
     use std::fs;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use aether_history::HistoryService;
+    use aether_places::PlacesService;
     use futures::executor::block_on;
     use serde_json::{Value, json};
     use servo::NavigationType;
@@ -431,29 +457,32 @@ mod tests {
     #[test]
     fn a_new_retention_period_is_saved() {
         let directory = tempfile::tempdir().unwrap();
-        let history = HistoryService::open_in_memory(Duration::MAX);
+        let places = PlacesService::open_in_memory(Duration::MAX, || {});
         let mut page = HistoryPage {
             config_dir: Some(directory.path().to_owned()),
             retention_days: 90,
-            cleaner: history.cleaner(),
+            cleaner: places.cleaner(),
         };
 
         assert_eq!(
             response(&mut page, Some("retentionDays=7")),
-            json!({ "retentionDays": 7 })
+            json!({ "retentionDays": 7, "visits": [] })
         );
-        assert_eq!(response(&mut page, None), json!({ "retentionDays": 7 }));
+        assert_eq!(
+            response(&mut page, None),
+            json!({ "retentionDays": 7, "visits": [] })
+        );
         assert_eq!(load_retention_days(directory.path()), 7);
     }
 
     #[test]
     fn an_invalid_retention_period_is_rejected() {
         let directory = tempfile::tempdir().unwrap();
-        let history = HistoryService::open_in_memory(Duration::MAX);
+        let places = PlacesService::open_in_memory(Duration::MAX, || {});
         let mut page = HistoryPage {
             config_dir: Some(directory.path().to_owned()),
             retention_days: 90,
-            cleaner: history.cleaner(),
+            cleaner: places.cleaner(),
         };
 
         for days in ["0", "-7", "seven", ""] {
@@ -484,29 +513,51 @@ mod tests {
 
     #[test]
     fn an_invalid_deletion_is_rejected() {
-        let history = HistoryService::open_in_memory(Duration::MAX);
+        let places = PlacesService::open_in_memory(Duration::MAX, || {});
         let mut page = HistoryPage {
             config_dir: None,
             retention_days: 90,
-            cleaner: history.cleaner(),
+            cleaner: places.cleaner(),
         };
 
         assert!(response(&mut page, Some("delete=hour"))["error"].is_string());
         assert_eq!(
             response(&mut page, Some("delete=60")),
-            json!({ "retentionDays": 90 })
+            json!({ "retentionDays": 90, "visits": [] })
+        );
+    }
+
+    #[test]
+    fn the_history_page_lists_stored_visits_newest_first() {
+        let places = PlacesService::open_in_memory(Duration::MAX, || {});
+        let earlier = Url::parse("https://example.com/earlier").unwrap();
+        let later = Url::parse("https://example.com/later").unwrap();
+        places.record_visit(earlier, date(10), Some("Earlier".to_owned()));
+        places.record_visit(later, date(20), None);
+        let mut page = HistoryPage {
+            config_dir: None,
+            retention_days: 90,
+            cleaner: places.cleaner(),
+        };
+
+        assert_eq!(
+            response(&mut page, None)["visits"],
+            json!([
+                { "url": "https://example.com/later", "title": null, "visitDate": 20_000_000 },
+                { "url": "https://example.com/earlier", "title": "Earlier", "visitDate": 10_000_000 }
+            ])
         );
     }
 
     #[test]
     fn a_failed_deletion_is_reported() {
-        let history = HistoryService::open_in_memory(Duration::MAX);
+        let places = PlacesService::open_in_memory(Duration::MAX, || {});
         let mut page = HistoryPage {
             config_dir: None,
             retention_days: 90,
-            cleaner: history.cleaner(),
+            cleaner: places.cleaner(),
         };
-        drop(history);
+        drop(places);
 
         assert!(response(&mut page, Some("delete=60"))["error"].is_string());
         assert!(response(&mut page, Some("retentionDays=7"))["error"].is_string());

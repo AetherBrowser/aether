@@ -24,7 +24,7 @@ use crate::dom_traversal::{
     BoxTreeString, Contents, NodeAndStyleInfo, NonReplacedContents, TraversalHandler,
 };
 use crate::flow::inline::SharedInlineStyles;
-use crate::flow::{BlockContainerBuilder, BlockFormattingContext};
+use crate::flow::{BlockContainerBuilder, BlockFormattingContext, BlockFormattingContextKind};
 use crate::formatting_contexts::{
     IndependentFormattingContext, IndependentFormattingContextContents,
 };
@@ -932,6 +932,7 @@ impl<'dom> TraversalHandler<'dom> for TableBuilderTraversal<'_, 'dom> {
                                 non_replaced_contents,
                                 self.current_propagated_data,
                                 false, /* is_list_item */
+                                BlockFormattingContextKind::new(info),
                             ),
                         );
                         let base = LayoutBoxBase::new(info.into(), info.style.clone());
@@ -1207,7 +1208,10 @@ impl<'style, 'builder, 'dom, 'a> TableRowBuilder<'style, 'builder, 'dom, 'a> {
             context: IndependentFormattingContext::new(
                 LayoutBoxBase::new(BaseFragmentInfo::anonymous(), anonymous_info.style),
                 IndependentFormattingContextContents::Flow(
-                    BlockFormattingContext::from_block_container(block_container),
+                    BlockFormattingContext::from_block_container(
+                        block_container,
+                        BlockFormattingContextKind::table_cell(),
+                    ),
                 ),
                 propagated_data,
             ),
@@ -1291,6 +1295,7 @@ impl<'dom> TraversalHandler<'dom> for TableRowBuilder<'_, '_, 'dom, '_> {
                             non_replaced_contents,
                             propagated_data,
                             false, /* is_list_item */
+                            BlockFormattingContextKind::table_cell(),
                         );
 
                         ArcRefCell::new(TableSlotCell {

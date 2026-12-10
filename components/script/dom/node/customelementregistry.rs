@@ -37,6 +37,7 @@ use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::conversions::{ConversionResult, StringificationBehavior, get_property};
+use crate::dom::bindings::domname::is_valid_element_local_name;
 use crate::dom::bindings::error::{
     Error, ErrorResult, Fallible, report_pending_exception, throw_dom_exception,
 };
@@ -268,8 +269,7 @@ impl CustomElementRegistry {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-customelementregistry-define>
     /// Step 14.13: Add form associated callbacks to LifecycleCallbacks
-    #[expect(unsafe_code)]
-    unsafe fn add_form_associated_callbacks(
+    fn add_form_associated_callbacks(
         &self,
         cx: &mut JSContext,
         prototype: HandleObject,
@@ -508,16 +508,20 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
 
         // Step 14.5: Handle the case where with `attributeChangedCallback` on `lifecycleCallbacks`
         // is not null.
-        let observed_attributes: Vec<DOMString> = if callbacks.attribute_changed_callback.is_some()
+        let observed_attributes: Vec<LocalName> = if callbacks.attribute_changed_callback.is_some()
         {
             let mut realm = AutoRealm::new_from_handle(cx, constructor.handle());
-            match get_property(
+            match get_property::<Vec<DOMString>>(
                 &mut realm,
                 constructor.handle(),
                 c"observedAttributes",
                 StringificationBehavior::Default,
             ) {
-                Ok(attributes) => attributes.unwrap_or_default(),
+                Ok(attributes) => attributes
+                    .unwrap_or_default()
+                    .iter()
+                    .map(LocalName::from)
+                    .collect(),
                 Err(error) => {
                     self.element_definition_is_running.set(false);
                     return Err(error);
@@ -565,15 +569,13 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
         // Steps 14.13: Add the `formAssociated` callbacks.
         if form_associated {
             let mut realm = AutoRealm::new_from_handle(cx, proto_object.handle());
-            unsafe {
-                if let Err(error) = self.add_form_associated_callbacks(
-                    &mut realm,
-                    proto_object.handle(),
-                    &mut callbacks,
-                ) {
-                    self.element_definition_is_running.set(false);
-                    return Err(error);
-                }
+            if let Err(error) = self.add_form_associated_callbacks(
+                &mut realm,
+                proto_object.handle(),
+                &mut callbacks,
+            ) {
+                self.element_definition_is_running.set(false);
+                return Err(error);
             }
         }
 
@@ -597,7 +599,7 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
 
         // Step 16: Append definition to this's custom element definition set.
         self.definitions
-            .borrow_mut()
+            .safe_borrow_mut(cx.no_gc())
             .insert(name.clone(), definition.clone());
 
         // Step 17: If this's is scoped is true, then for each document of
@@ -630,7 +632,7 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
         // Step 19.2: Remove this's when-defined promise map[name].
         let promise = self
             .when_defined
-            .borrow_mut()
+            .safe_borrow_mut(cx.no_gc())
             .remove(&name)
             .map(|promise| promise.root(cx));
         if let Some(promise) = promise {
@@ -698,7 +700,7 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
         existing_promise.unwrap_or_else(|| {
             let promise = Promise::new_in_realm(realm);
             self.when_defined
-                .borrow_mut()
+                .safe_borrow_mut(realm.no_gc())
                 .insert(name, promise.to_traced());
             promise
         })
@@ -781,7 +783,7 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
                 if self.is_scoped.get() {
                     let document = element.upcast::<Node>().owner_doc();
                     self.scoped_document_set
-                        .borrow_mut()
+                        .safe_borrow_mut(cx.no_gc())
                         .insert(Dom::from_ref(&document));
                 }
             // Step 4.3. If inclusiveDescendant's custom element registry is not this, then continue.
@@ -886,7 +888,8 @@ pub(crate) struct CustomElementDefinition {
     pub(crate) constructor: TracedCallback<CustomElementConstructor>,
 
     /// <https://html.spec.whatwg.org/multipage/#concept-custom-element-definition-observed-attributes>
-    pub(crate) observed_attributes: Vec<DOMString>,
+    #[no_trace]
+    pub(crate) observed_attributes: Vec<LocalName>,
 
     /// <https://html.spec.whatwg.org/multipage/#concept-custom-element-definition-lifecycle-callbacks>
     pub(crate) callbacks: LifecycleCallbacks,
@@ -910,7 +913,7 @@ impl CustomElementDefinition {
         name: LocalName,
         local_name: LocalName,
         constructor: RootedCallback<CustomElementConstructor>,
-        observed_attributes: Vec<DOMString>,
+        observed_attributes: Vec<LocalName>,
         callbacks: RootedLifecycleCallbacks,
         form_associated: bool,
         disable_internals: bool,
@@ -1066,14 +1069,17 @@ pub(crate) fn upgrade_element(
     // Step 6. Add element to the end of definition's construction stack.
     definition
         .construction_stack
-        .borrow_mut()
+        .safe_borrow_mut(cx.no_gc())
         .push(ConstructionStackEntry::Element(Dom::from_ref(element)));
 
     // Steps 7-8, successful case
     let result = run_upgrade_constructor(cx, &definition, element);
 
     // "regardless of whether the above steps threw an exception" step
-    definition.construction_stack.borrow_mut().pop();
+    definition
+        .construction_stack
+        .safe_borrow_mut(cx.no_gc())
+        .pop();
 
     // Step 8 exception handling
     if let Err(error) = result {
@@ -1103,35 +1109,20 @@ pub(crate) fn upgrade_element(
         // `FormControl` for HTMLElement, which makes that assumption.
         // Step 9.1: Reset the form owner of element
         html_element.reset_form_owner(cx);
-        if let Some(form) = html_element.form_owner() {
-            // Even though the tree hasn't structurally mutated,
-            // HTMLCollections need to be invalidated.
-            form.upcast::<Node>().rev_version(cx.no_gc());
-            // The spec tells us specifically to enqueue a formAssociated reaction
-            // here, but it also says to do that for resetting form owner in general,
-            // and we don't need two reactions.
-        }
+        // Even though the tree hasn't structurally mutated,
+        // HTMLCollections need to be invalidated.
+        element.upcast::<Node>().rev_version(cx.no_gc());
+        // The spec tells us specifically to enqueue a formAssociated reaction
+        // here, but it also says to do that for resetting form owner in general,
+        // and we don't need two reactions.
 
-        // Either enabled_state or disabled_state needs to be set,
-        // and the possibility of a disabled fieldset ancestor needs
-        // to be accounted for. (In the spec, being disabled is
-        // a fact that's true or false about a node at a given time,
-        // not a flag that belongs to the node and is updated,
-        // so it doesn't describe this check as an action.)
-        element.check_disabled_attribute(cx.no_gc());
-        element.check_ancestors_disabled_state_for_form_control(cx.no_gc());
         element.update_read_write_state_from_readonly_attribute(cx.no_gc());
 
         // Step 9.2: If element is disabled, then enqueue a custom element callback reaction
         // with element.
-        if element.disabled_state() {
-            custom_element_reaction_stack.enqueue_callback_reaction(
-                cx,
-                element,
-                CallbackReaction::FormDisabled(true),
-                Some(definition),
-            )
-        }
+        //
+        // The element couldn't have been disabled before, so if it is now, this will enqueue the reaction.
+        element.invalidate_disabled_state(cx);
     }
 
     // Step 10
@@ -1326,15 +1317,15 @@ impl CustomElementReactionStack {
 
     pub(crate) fn pop_current_element_queue(&self, cx: &mut JSContext) {
         rooted_vec!(let mut stack);
-        mem::swap(&mut *stack, &mut *self.stack.borrow_mut());
+        mem::swap(&mut *stack, &mut *self.stack.safe_borrow_mut(cx.no_gc()));
 
         if let Some(current_queue) = stack.last() {
             current_queue.invoke_reactions(cx);
         }
         stack.pop();
 
-        mem::swap(&mut *self.stack.borrow_mut(), &mut *stack);
-        self.stack.borrow_mut().append(&mut *stack);
+        mem::swap(&mut *self.stack.safe_borrow_mut(cx.no_gc()), &mut *stack);
+        self.stack.safe_borrow_mut(cx.no_gc()).append(&mut *stack);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#enqueue-an-element-on-the-appropriate-element-queue>
@@ -1404,11 +1395,7 @@ impl CustomElementReactionStack {
             },
             CallbackReaction::AttributeChanged(local_name, old_val, val, namespace) => {
                 // Step 5.
-                if !definition
-                    .observed_attributes
-                    .iter()
-                    .any(|attr| *attr == *local_name)
-                {
+                if !definition.observed_attributes.contains(&local_name) {
                     return;
                 }
 
@@ -1568,7 +1555,7 @@ impl ElementQueue {
         while let Some(element) = self.next_element() {
             element.invoke_reactions(cx)
         }
-        self.queue.borrow_mut().clear();
+        self.queue.safe_borrow_mut(cx.no_gc()).clear();
     }
 
     fn next_element(&self) -> Option<DomRoot<Element>> {
@@ -1586,66 +1573,27 @@ impl ElementQueue {
 
 /// <https://html.spec.whatwg.org/multipage/#valid-custom-element-name>
 pub(crate) fn is_valid_custom_element_name(name: &str) -> bool {
-    // Custom elment names must match:
-    // PotentialCustomElementName ::= [a-z] (PCENChar)* '-' (PCENChar)*
-    let mut chars = name.chars();
-    if !chars.next().is_some_and(|c| c.is_ascii_lowercase()) {
-        return false;
-    }
-
-    let mut has_dash = false;
-
-    for c in chars {
-        if c == '-' {
-            has_dash = true;
-            continue;
-        }
-
-        if !is_potential_custom_element_char(c) {
-            return false;
-        }
-    }
-
-    if !has_dash {
-        return false;
-    }
-
-    if name == "annotation-xml" ||
-        name == "color-profile" ||
-        name == "font-face" ||
-        name == "font-face-src" ||
-        name == "font-face-uri" ||
-        name == "font-face-format" ||
-        name == "font-face-name" ||
-        name == "missing-glyph"
-    {
-        return false;
-    }
-
-    true
-}
-
-/// Check if this character is a PCENChar
-/// <https://html.spec.whatwg.org/multipage/#prod-pcenchar>
-fn is_potential_custom_element_char(c: char) -> bool {
-    c == '-' ||
-        c == '.' ||
-        c == '_' ||
-        c == '\u{B7}' ||
-        c.is_ascii_digit() ||
-        c.is_ascii_lowercase() ||
-        ('\u{C0}'..='\u{D6}').contains(&c) ||
-        ('\u{D8}'..='\u{F6}').contains(&c) ||
-        ('\u{F8}'..='\u{37D}').contains(&c) ||
-        ('\u{37F}'..='\u{1FFF}').contains(&c) ||
-        ('\u{200C}'..='\u{200D}').contains(&c) ||
-        ('\u{203F}'..='\u{2040}').contains(&c) ||
-        ('\u{2070}'..='\u{218F}').contains(&c) ||
-        ('\u{2C00}'..='\u{2FEF}').contains(&c) ||
-        ('\u{3001}'..='\u{D7FF}').contains(&c) ||
-        ('\u{F900}'..='\u{FDCF}').contains(&c) ||
-        ('\u{FDF0}'..='\u{FFFD}').contains(&c) ||
-        ('\u{10000}'..='\u{EFFFF}').contains(&c)
+    // A string name is a valid custom element name if all of the following are true:
+    // - name is a valid element local name;
+    // - name's 0th code point is an ASCII lower alpha;
+    // - name does not contain any ASCII upper alphas;
+    // - name contains a U+002D (-); and
+    // - name is not one of the following: [see list below]
+    is_valid_element_local_name(name) &&
+        name.starts_with(|c: char| c.is_ascii_lowercase()) &&
+        !name.contains(|c: char| c.is_ascii_uppercase()) &&
+        name.contains('-') &&
+        !matches!(
+            name,
+            "annotation-xml" |
+                "color-profile" |
+                "font-face" |
+                "font-face-src" |
+                "font-face-uri" |
+                "font-face-format" |
+                "font-face-name" |
+                "missing-glyph"
+        )
 }
 
 fn is_extendable_element_interface(element: &str) -> bool {

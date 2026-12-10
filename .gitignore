@@ -63,8 +63,7 @@ Sessionx.vim
 # NeoVim
 .nvim.lua
 
-/unminified-js
-/unminified-css
+/unminified
 
 # Layout debugger trace files
 layout_trace*
@@ -80,3 +79,9 @@ justfile
 
 # devcontainer
 devcontainer-lock.json
+
+# WPT Manifest files (cached and generated)
+tests/wpt/meta/MANIFEST.json
+tests/wpt/webgpu/meta/MANIFEST.json
+tests/wpt/webgl/meta/MANIFEST.json
+tests/wpt/mozilla/meta/MANIFEST.json

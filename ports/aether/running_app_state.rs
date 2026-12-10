@@ -6,10 +6,10 @@
 
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::rc::Rc;
+use std::time::SystemTime;
 
-use aether_history::HistoryService;
+use aether_places::PlacesService;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use euclid::Rect;
 #[cfg(all(
@@ -34,12 +34,13 @@ use servo::{
     ConsoleLogLevel, CreateNewWebViewRequest, DeviceIntPoint, DeviceIntSize, EmbedderControl,
     EmbedderControlId, EventLoopWaker, GenericSender, InputEvent, InputEventId, InputEventResult,
     JSValue, LoadStatus, NavigationType, PermissionRequest, PrefValue, Preferences,
-    ScreenshotCaptureError, Servo, ServoDelegate, ServoError, TraversalId, UserContentManager,
-    WebDriverCommandMsg, WebDriverJSResult, WebDriverLoadStatus, WebDriverScriptCommand,
-    WebDriverSenders, WebView, WebViewDelegate, WebViewId,
+    ScreenshotCaptureError, Servo, ServoDelegate, ServoError, UserContentManager,
+    WebDriverCommandMsg, WebDriverJSResult, WebDriverLoadStatus, WebDriverLoadStatusMessage,
+    WebDriverScriptCommand, WebDriverSenders, WebView, WebViewDelegate, WebViewId,
 };
 use url::Url;
 
+use crate::bookmarks::{Bookmarks, can_bookmark, icon_png};
 #[cfg(all(
     feature = "gamepad",
     not(any(target_os = "android", target_env = "ohos"))
@@ -153,11 +154,6 @@ impl WebViewCollection {
         self.webviews.values()
     }
 
-    /// Returns true if the collection contains no webviews.
-    pub fn is_empty(&self) -> bool {
-        self.webviews.is_empty()
-    }
-
     pub(crate) fn activate_webview(&mut self, id_to_activate: WebViewId) {
         assert!(self.creation_order.contains(&id_to_activate));
 
@@ -249,8 +245,11 @@ pub(crate) struct RunningAppState {
     /// The [`UserContentManager`] for all `WebView`s created.
     pub(crate) user_content_manager: Rc<UserContentManager>,
 
-    /// The browsing history of the profile.
-    history: HistoryService,
+    /// The places database of the profile.
+    places: PlacesService,
+
+    /// The bookmarks of the profile, once the places database has sent them.
+    bookmarks: RefCell<Option<Bookmarks>>,
 
     /// Whether or not program exit has been triggered. This means that all windows
     /// will be destroyed and shutdown will start at the end of the current event loop.
@@ -278,6 +277,30 @@ pub(crate) struct RunningAppState {
     accessibility_active: Cell<bool>,
 }
 
+/// Stack slot for the platform-window factory borrowed by [`RunningAppState::spin_event_loop`].
+struct ScopedPlatformWindowFactory<'a> {
+    factory: &'a dyn Fn(Url) -> Rc<dyn PlatformWindow>,
+}
+
+thread_local! {
+    /// Pointer to the [`ScopedPlatformWindowFactory`] of the active `spin_event_loop` call.
+    static PLATFORM_WINDOW_FACTORY: Cell<*const ()> = const { Cell::new(std::ptr::null()) };
+}
+
+/// Create a platform window with the factory installed by the current `spin_event_loop`.
+fn current_platform_window(url: Url) -> Option<Rc<dyn PlatformWindow>> {
+    PLATFORM_WINDOW_FACTORY.with(|slot| {
+        let ptr = slot.get();
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `spin_event_loop` sets this to a `ScopedPlatformWindowFactory` that stays
+        // on its stack until that call returns. This runs on the same thread, before it returns.
+        let scoped = unsafe { &*(ptr as *const ScopedPlatformWindowFactory<'_>) };
+        Some((scoped.factory)(url))
+    })
+}
+
 impl RunningAppState {
     pub(crate) fn new(
         servo: Servo,
@@ -285,7 +308,7 @@ impl RunningAppState {
         event_loop_waker: Box<dyn EventLoopWaker>,
         user_content_manager: Rc<UserContentManager>,
         default_preferences: Preferences,
-        history: HistoryService,
+        places: PlacesService,
         #[cfg(all(
             feature = "gamepad",
             not(any(target_os = "android", target_env = "ohos"))
@@ -325,7 +348,8 @@ impl RunningAppState {
             achieved_stable_image: Default::default(),
             exit_scheduled: Default::default(),
             user_content_manager,
-            history,
+            places,
+            bookmarks: Default::default(),
             experimental_preferences_enabled,
             accessibility_active: Cell::new(false),
         }
@@ -337,6 +361,10 @@ impl RunningAppState {
         creation_request: TopLevelWebViewCreationRequest,
     ) -> Rc<ServoShellWindow> {
         let window = Rc::new(ServoShellWindow::new(platform_window.clone()));
+        // A spin can run before the Android surface exists and mark the app as
+        // exiting because no window is open yet. The surface is the real start.
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
+        self.exit_scheduled.set(false);
         self.windows.borrow_mut().push(window.clone());
         window.create_and_activate_toplevel_webview(self.clone(), creation_request);
 
@@ -366,15 +394,11 @@ impl RunningAppState {
             has_focus
         {
             previously_focused_window
-                .webview_collection
-                .borrow_mut()
+                .webview_collection_mut()
                 .set_focused(false);
         }
 
-        window
-            .webview_collection
-            .borrow_mut()
-            .set_focused(has_focus);
+        window.webview_collection_mut().set_focused(has_focus);
 
         if let Some(previously_focused_window) = &*focused_window &&
             Rc::ptr_eq(previously_focused_window, &window) &&
@@ -386,7 +410,6 @@ impl RunningAppState {
         }
     }
 
-    #[cfg_attr(target_os = "android", expect(dead_code))]
     pub(crate) fn window(&self, id: ServoShellWindowId) -> Option<Rc<ServoShellWindow>> {
         self.windows
             .borrow()
@@ -433,9 +456,9 @@ impl RunningAppState {
         {
             use std::ffi::CString;
 
-            use crate::prefs::default_config_dir;
+            use crate::prefs::default_config_directory;
 
-            let mut profile_path = default_config_dir().expect("Need a config dir");
+            let mut profile_path = default_config_directory().expect("Need a config dir");
             profile_path.push("profiles/");
             let filename = format!(
                 "{}/profile-%h-%p.profraw",
@@ -465,11 +488,124 @@ impl RunningAppState {
         }
     }
 
+    /// Whether `url` is bookmarked, or `None` when its bookmark star should not be shown.
+    pub(crate) fn bookmark_state(&self, url: &Url) -> Option<bool> {
+        self.bookmarks
+            .borrow()
+            .as_ref()
+            .filter(|_| can_bookmark(url))
+            .map(|bookmarks| bookmarks.contains(url))
+    }
+
+    #[cfg_attr(target_env = "ohos", expect(dead_code))]
+    pub(crate) fn toggle_bookmark(&self, webview: &WebView) {
+        let Some(url) = webview.url().filter(can_bookmark) else {
+            return;
+        };
+        let mut bookmarks = self.bookmarks.borrow_mut();
+        let Some(bookmarks) = bookmarks.as_mut() else {
+            return;
+        };
+        let (added, revision) = bookmarks.toggle(&url);
+        if added {
+            self.places.add_bookmark(
+                url.clone(),
+                webview.page_title(),
+                SystemTime::now(),
+                revision,
+            );
+            if let Some(icon) = webview.favicon().and_then(|favicon| icon_png(&favicon)) {
+                self.places.set_bookmark_icon(url, icon);
+            }
+        } else {
+            self.places.remove_bookmark(url, revision);
+        }
+        self.refresh_bookmark_stars();
+    }
+
+    /// Saves the icon of the page shown in `webview`, unless that page is known not to be
+    /// bookmarked.
+    fn save_bookmark_icon(&self, webview: &WebView) {
+        if let Some(url) = webview.url().filter(can_bookmark) &&
+            self.bookmark_state(&url) != Some(false) &&
+            let Some(icon) = webview.favicon().and_then(|favicon| icon_png(&favicon))
+        {
+            self.places.set_bookmark_icon(url, icon);
+        }
+    }
+
+    fn update_bookmarks(&self) {
+        if let Some(saved) = self.places.take_bookmarks() {
+            // The icon of a page known not to be bookmarked was not saved: save it if it now is.
+            let not_bookmarked: Vec<WebView> = self
+                .windows()
+                .iter()
+                .flat_map(|window| window.webviews())
+                .map(|(_, webview)| webview)
+                .filter(|webview| {
+                    webview
+                        .url()
+                        .is_some_and(|url| self.bookmark_state(&url) == Some(false))
+                })
+                .collect();
+            {
+                let mut bookmarks = self.bookmarks.borrow_mut();
+                match bookmarks.as_mut() {
+                    Some(bookmarks) => bookmarks.reconcile(&saved.urls, saved.revision),
+                    None => *bookmarks = Some(Bookmarks::new(&saved.urls)),
+                }
+            }
+            for webview in &not_bookmarked {
+                self.save_bookmark_icon(webview);
+            }
+            self.refresh_bookmark_stars();
+        }
+    }
+
+    fn refresh_bookmark_stars(&self) {
+        for window in self.windows().iter() {
+            window.set_needs_update();
+            window.set_needs_repaint();
+        }
+    }
+
     /// Close any [`ServoShellWindow`] that doesn't have an open [`WebView`].
-    fn close_empty_windows(&self) {
+    ///
+    /// On Android and OpenHarmony, a window whose webview disappeared without a
+    /// close request gets a new startup page. Those platforms have a single
+    /// surface: dropping it makes the next vsync panic in `App::window()`.
+    /// Desktop still closes the window, so `window.close()` (the smoketest)
+    /// can exit the process.
+    fn close_empty_windows(self: &Rc<Self>) {
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
+        {
+            let url = crate::window::new_window_url();
+            let windows_to_restore: Vec<_> = self
+                .windows()
+                .iter()
+                .filter(|window| window.webviews().is_empty() && !window.is_close_scheduled())
+                .cloned()
+                .collect();
+            for window in windows_to_restore {
+                window.create_and_activate_toplevel_webview(
+                    self.clone(),
+                    TopLevelWebViewCreationRequest::WithUrl(url.clone()),
+                );
+                if self.focused_window().is_none() {
+                    self.set_window_has_focus(window, true);
+                }
+            }
+        }
+
         let mut move_focus = false;
         self.windows.borrow_mut().retain(|window| {
-            if !self.exit_scheduled.get() && !window.should_close() {
+            // An empty webview is not a request to destroy the Android or
+            // OpenHarmony surface. Desktop treats it as a close.
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
+            let keep_open = !self.exit_scheduled.get() && !window.is_close_scheduled();
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            let keep_open = !self.exit_scheduled.get() && !window.should_close();
+            if keep_open {
                 return true;
             }
 
@@ -507,6 +643,24 @@ impl RunningAppState {
         self: &Rc<Self>,
         create_platform_window: Option<&dyn Fn(Url) -> Rc<dyn PlatformWindow>>,
     ) -> bool {
+        // The factory borrows the active event loop, so it cannot be stored as a `'static`
+        // callback. Keep it in a stack slot for this call. `request_create_new` runs on this
+        // thread, inside `servo.spin_event_loop`, and reads that slot.
+        let scoped = create_platform_window.map(|factory| ScopedPlatformWindowFactory { factory });
+        let ptr = scoped
+            .as_ref()
+            .map(|scoped| scoped as *const ScopedPlatformWindowFactory<'_> as *const ())
+            .unwrap_or(std::ptr::null());
+        let previous = PLATFORM_WINDOW_FACTORY.with(|slot| slot.replace(ptr));
+        let keep_running = self.spin_event_loop_with_factory(create_platform_window);
+        PLATFORM_WINDOW_FACTORY.with(|slot| slot.set(previous));
+        keep_running
+    }
+
+    fn spin_event_loop_with_factory(
+        self: &Rc<Self>,
+        create_platform_window: Option<&dyn Fn(Url) -> Rc<dyn PlatformWindow>>,
+    ) -> bool {
         self.handle_webdriver_messages(create_platform_window);
 
         /* #[cfg(all(
@@ -518,6 +672,7 @@ impl RunningAppState {
         } */
 
         self.servo.spin_event_loop();
+        self.update_bookmarks();
 
         for window in self.windows.borrow().iter() {
             window.update_and_request_repaint_if_necessary(self);
@@ -537,6 +692,9 @@ impl RunningAppState {
 
         // When no more windows are open, exit the application. Do not do this when
         // running WebDriver, which expects to keep running with no WebView open.
+        // On Android and OpenHarmony the surface is attached after the first spins,
+        // so an empty list is not a shutdown.
+        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
         if self.servoshell_preferences.webdriver_port.get().is_none() &&
             self.windows.borrow().is_empty()
         {
@@ -609,21 +767,10 @@ impl RunningAppState {
         });
     }
 
-    pub(crate) fn set_pending_traversal(
-        &self,
-        traversal_id: TraversalId,
-        sender: GenericSender<WebDriverLoadStatus>,
-    ) {
-        self.webdriver_senders
-            .borrow_mut()
-            .pending_traversals
-            .insert(traversal_id, sender);
-    }
-
     pub(crate) fn set_load_status_sender(
         &self,
         webview_id: WebViewId,
-        sender: GenericSender<WebDriverLoadStatus>,
+        sender: GenericSender<WebDriverLoadStatusMessage>,
     ) {
         self.webdriver_senders
             .borrow_mut()
@@ -631,7 +778,7 @@ impl RunningAppState {
             .insert(webview_id, sender);
     }
 
-    fn remove_load_status_sender(&self, webview_id: WebViewId) {
+    pub(crate) fn remove_load_status_sender(&self, webview_id: WebViewId) {
         self.webdriver_senders
             .borrow_mut()
             .load_status_senders
@@ -693,24 +840,13 @@ impl RunningAppState {
                 // safely set a new interrupt sender and remove the previous one here.
                 self.set_script_command_interrupt_sender(Some(response_sender.clone()));
             },
-            WebDriverScriptCommand::AddLoadStatusSender(webview_id, load_status_sender) => {
-                self.set_load_status_sender(*webview_id, load_status_sender.clone());
-            },
-            WebDriverScriptCommand::RemoveLoadStatusSender(webview_id) => {
-                self.remove_load_status_sender(*webview_id);
-            },
             _ => {
                 self.set_script_command_interrupt_sender(None);
             },
         }
     }
 
-    pub(crate) fn handle_webdriver_load_url(
-        &self,
-        webview_id: WebViewId,
-        url: Url,
-        load_status_sender: GenericSender<WebDriverLoadStatus>,
-    ) {
+    pub(crate) fn handle_webdriver_load_url(&self, webview_id: WebViewId, url: Url) {
         let Some(webview) = self.webview_by_id(webview_id) else {
             return;
         };
@@ -719,7 +855,6 @@ impl RunningAppState {
             .dismiss_embedder_controls_for_webview(webview_id);
 
         info!("Loading URL in webview {}: {}", webview_id, url);
-        self.set_load_status_sender(webview_id, load_status_sender);
         webview.load(url);
     }
 
@@ -776,11 +911,7 @@ impl RunningAppState {
         }
 
         for window in self.windows().iter() {
-            for (_, webview) in window.webviews() {
-                // Activate accessibility in the WebView.
-                // There are two sites like this; this is the a11y activation site.
-                webview.set_accessibility_active(active);
-            }
+            window.set_accessibility_active(active);
         }
     }
 
@@ -814,7 +945,7 @@ impl WebViewDelegate for RunningAppState {
             navigation_type,
         ) {
             Some(HistoryUpdate::RecordVisit { url, visit_date }) => {
-                self.history
+                self.places
                     .record_visit(url, visit_date, webview.page_title())
             },
             Some(HistoryUpdate::ReplaceVisit {
@@ -822,7 +953,7 @@ impl WebViewDelegate for RunningAppState {
                 visit_date,
                 new_url,
             }) => self
-                .history
+                .places
                 .replace_visit(old_url, visit_date, new_url, webview.page_title()),
             None => {},
         }
@@ -834,15 +965,7 @@ impl WebViewDelegate for RunningAppState {
             let Some(url) = webview.url() &&
             should_record(&url)
         {
-            self.history.set_title(url, title);
-        }
-    }
-
-    fn notify_traversal_complete(&self, _webview: WebView, traversal_id: TraversalId) {
-        let mut webdriver_state = self.webdriver_senders.borrow_mut();
-        if let Entry::Occupied(entry) = webdriver_state.pending_traversals.entry(traversal_id) {
-            let sender = entry.remove();
-            let _ = sender.send(WebDriverLoadStatus::Complete);
+            self.places.set_title(url, title);
         }
     }
 
@@ -875,6 +998,23 @@ impl WebViewDelegate for RunningAppState {
             window.queue_user_interface_command(UserInterfaceCommand::NewWindow(
                 TopLevelWebViewCreationRequest::WithCreateRequest(request),
             ));
+            return;
+        }
+
+        if request.in_new_window &&
+            let Some(platform_window) = current_platform_window(crate::window::new_window_url())
+        {
+            let shell_window = Rc::new(ServoShellWindow::new(platform_window.clone()));
+            // Register the window before building. Construction asks for screen geometry,
+            // which looks the window up by its rendering context.
+            self.windows.borrow_mut().push(shell_window.clone());
+            let webview = request
+                .builder(platform_window.rendering_context())
+                .hidpi_scale_factor(platform_window.hidpi_scale_factor())
+                .delegate(parent_webview.delegate())
+                .build();
+            shell_window.add_webview(webview.clone());
+            shell_window.activate_webview(webview.id());
             return;
         }
 
@@ -917,21 +1057,9 @@ impl WebViewDelegate for RunningAppState {
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
         self.window_for_webview(&webview).set_needs_update();
 
-        let webdriver_status = match status {
-            LoadStatus::Complete => WebDriverLoadStatus::Complete,
-            LoadStatus::Stopped => WebDriverLoadStatus::NavigationStop,
-            _ => return,
-        };
-
-        if let Some(sender) = self
-            .webdriver_senders
-            .borrow_mut()
-            .load_status_senders
-            .remove(&webview.id())
-        {
-            let _ = sender.send(webdriver_status);
+        if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {
+            self.maybe_request_screenshot(webview);
         }
-        self.maybe_request_screenshot(webview);
     }
 
     fn notify_fullscreen_state_changed(&self, webview: WebView, fullscreen_state: bool) {
@@ -969,7 +1097,10 @@ impl WebViewDelegate for RunningAppState {
                     .load_status_senders
                     .get(&webview.id())
                 {
-                    let _ = sender.send(WebDriverLoadStatus::Blocked);
+                    let _ = sender.send(WebDriverLoadStatusMessage {
+                        webview_id: webview.id(),
+                        status: WebDriverLoadStatus::Blocked,
+                    });
                 };
             }
 
@@ -994,6 +1125,7 @@ impl WebViewDelegate for RunningAppState {
     }
 
     fn notify_favicon_changed(&self, webview: WebView) {
+        self.save_bookmark_icon(&webview);
         self.window_for_webview(&webview)
             .notify_favicon_changed(webview);
     }

@@ -12,7 +12,7 @@ use accesskit::ActionRequest;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 pub use embedder_traits::*;
 use env_logger::Builder as EnvLoggerBuilder;
-use fonts::SystemFontService;
+use fonts::{SystemFontService, SystemFontServiceProxy};
 #[cfg(all(
     feature = "multiprocess",
     not(target_os = "windows"),
@@ -54,7 +54,9 @@ use script::JSEngineSetup;
 use script::ServiceWorkerManager;
 #[cfg(feature = "multiprocess")]
 use servo_background_hang_monitor::HangMonitorRegister;
-use servo_base::generic_channel::{GenericCallback, GenericSender, RoutedReceiver, SendError};
+#[cfg(feature = "bluetooth")]
+use servo_base::generic_channel::GenericSender;
+use servo_base::generic_channel::{GenericCallback, RoutedReceiver, SendError};
 pub use servo_base::id::WebViewId;
 use servo_base::id::{EMBEDDER_PIPELINE_NAMESPACE_ID, PipelineId, PipelineNamespace};
 #[cfg(feature = "bluetooth")]
@@ -92,7 +94,7 @@ use servo_geometry::{
 use servo_media::ServoMedia;
 use servo_media::player::context::GlContext;
 use servo_wakelock::DefaultWakeLockDelegate;
-use storage::new_storage_threads;
+use storage::{DataDirectory, new_storage_threads};
 use storage_traits::StorageThreads;
 #[cfg(feature = "multiprocess")]
 use style::global_style_data::StyleThreadPool;
@@ -276,6 +278,15 @@ struct ServoInner {
     constellation_embedder_receiver: Receiver<ConstellationToEmbedderMsg>,
     network_manager: Rc<RefCell<NetworkManager>>,
     site_data_manager: SiteDataManager,
+    /// The [`DataDirectory`] that tracks the target of persistent storage. This serves to keep
+    /// temporary directories alive in the case that storage is not meant to persist.
+    _storage_directory: DataDirectory,
+    /// The [`DataDirectory`] that tracks the target caches. This serves to keep temporary
+    /// directories alive in the case that caches are not meant to persist.
+    _cache_directory: DataDirectory,
+    /// The [`DataDirectory`] that refers to a temporary directory to use for private data, when
+    /// it is *impossible* to avoid writing that data to disk.
+    _private_storage_directory: DataDirectory,
     /// A struct that tracks ongoing JavaScript evaluations and is responsible for
     /// calling the callback when the evaluation is complete.
     javascript_evaluator: Rc<RefCell<JavaScriptEvaluator>>,
@@ -652,7 +663,7 @@ impl ServoInner {
                     webview.set_cursor(cursor);
                 }
             },
-            EmbedderMsg::NewFavicon(webview_id, image) => {
+            EmbedderMsg::SetFavicon(webview_id, image) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.set_favicon(image);
                 }
@@ -803,9 +814,18 @@ impl ServoInner {
                     None => self.delegate.borrow().show_console_message(level, message),
                 }
             },
-            EmbedderMsg::ShowEmbedderControl(control_id, position, embedder_control_request) => {
+            EmbedderMsg::ShowEmbedderControl(control_id, rect, embedder_control_request) => {
                 if let Some(webview) = self.get_webview_handle(control_id.webview_id) {
-                    webview.show_embedder_control(control_id, position, embedder_control_request);
+                    let device_rect = self
+                        .paint
+                        .borrow()
+                        .map_pipeline_rect_to_device_rect(control_id.webview_id, rect)
+                        .unwrap_or_default();
+                    webview.show_embedder_control(
+                        control_id,
+                        device_rect.to_i32(),
+                        embedder_control_request,
+                    );
                 }
             },
             EmbedderMsg::HideEmbedderControl(control_id) => {
@@ -883,9 +903,13 @@ impl ServoInner {
                     webview.delegate().request_navigation(webview, request);
                 }
             },
-            ConstellationToEmbedderMsg::AllowOpeningWebView(webview_id, response_sender) => {
+            ConstellationToEmbedderMsg::AllowOpeningWebView(
+                webview_id,
+                in_new_window,
+                response_sender,
+            ) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview.request_create_new(response_sender);
+                    webview.request_create_new(in_new_window, response_sender);
                 }
             },
             ConstellationToEmbedderMsg::WebViewClosed(webview_id) => {
@@ -1090,13 +1114,25 @@ impl Servo {
         });
 
         let protocols = Arc::new(protocols);
+        let storage_directory = match &opts.storage_directory {
+            Some(storage_directory) => DataDirectory::from_path(storage_directory.clone()),
+            None => DataDirectory::temporary_with_fallback(opts.cache_directory.as_deref()),
+        };
+        let cache_directory = match &opts.cache_directory {
+            Some(cache_directory) => DataDirectory::from_path(cache_directory.clone()),
+            None => DataDirectory::temporary_with_fallback(None),
+        };
+        let private_storage_directory =
+            DataDirectory::temporary_with_fallback(opts.cache_directory.as_deref());
+
         let (public_resource_threads, private_resource_threads, async_runtime) =
             new_resource_threads(
                 devtools_sender.clone(),
                 time_profiler_chan.clone(),
                 mem_profiler_chan.clone(),
                 net_embedder_proxy,
-                opts.config_dir.clone(),
+                storage_directory.path(),
+                cache_directory.path(),
                 opts.certificate_path.clone(),
                 opts.ignore_certificate_errors,
                 protocols.clone(),
@@ -1104,8 +1140,8 @@ impl Servo {
 
         let (private_storage_threads, public_storage_threads) = new_storage_threads(
             mem_profiler_chan.clone(),
-            opts.config_dir.clone(),
-            opts.temporary_storage,
+            &storage_directory,
+            &private_storage_directory,
         );
 
         create_constellation(
@@ -1147,6 +1183,9 @@ impl Servo {
                 public_storage_threads,
                 private_storage_threads,
             ),
+            _storage_directory: storage_directory,
+            _cache_directory: cache_directory,
+            _private_storage_directory: private_storage_directory,
             javascript_evaluator: Rc::new(RefCell::new(JavaScriptEvaluator::new(
                 constellation_proxy.clone(),
             ))),
@@ -1359,13 +1398,10 @@ fn create_constellation(
 
     let privileged_urls = protocols.privileged_urls();
 
-    let system_font_service = Arc::new(
-        SystemFontService::spawn(
-            paint_proxy.cross_process_paint_api.clone(),
-            mem_profiler_chan.clone(),
-        )
-        .to_proxy(),
-    );
+    let system_font_service = SystemFontServiceProxy::new(&SystemFontService::spawn(
+        paint_proxy.cross_process_paint_api.clone(),
+        mem_profiler_chan.clone(),
+    ));
 
     let initial_state = InitialConstellationState {
         paint_proxy,
@@ -1511,6 +1547,16 @@ pub fn run_content_process(token: String) {
         },
         UnprivilegedContent::ServiceWorker(content) => {
             content.start::<ServiceWorkerManager>();
+        },
+        UnprivilegedContent::SharedWorker(content) => {
+            media_platform::init();
+            content
+                .start::<script::ScriptThread>(Arc::new(ImageCacheFactoryImpl::new(
+                    resources::read_bytes(resources::Resource::BrokenImageIcon),
+                )))
+                .join()
+                .expect("Failed to join on the shared worker manager thread.");
+            FetchThread::exit();
         },
     }
 }

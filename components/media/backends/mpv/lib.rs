@@ -13,6 +13,7 @@ mod events;
 mod ffi;
 mod handle;
 mod player;
+mod render;
 mod stream;
 
 use std::collections::HashMap;
@@ -46,6 +47,13 @@ const BASE_OPTIONS: &[(&str, &str)] = &[
     ("ytdl", "no"),
     ("load-auto-profiles", "no"),
     ("audio-display", "no"),
+    ("load-stats-overlay", "no"),
+    ("load-console", "no"),
+    ("load-select", "no"),
+    ("load-positioning", "no"),
+    ("load-context-menu", "no"),
+    ("load-commands", "no"),
+    ("clipboard-backends", ""),
 ];
 
 /// Options of the libmpv instance of each player, on top of `BASE_OPTIONS`.
@@ -53,6 +61,10 @@ const BASE_OPTIONS: &[(&str, &str)] = &[
 ///   starts playing as soon as a file is loaded.
 /// - `vid=no`: video is not rendered yet, so do not spend CPU decoding it. The audio of a
 ///   video file still plays.
+/// - `vo=libmpv`: video is only rendered into memory, through a render context. Without
+///   one, mpv gives up on video, and still plays the audio, instead of opening a window.
+/// - `sid=no` and `osd-level=0`: mpv would draw the subtitles it selects and its
+///   on-screen display, such as the seek bar, into the video frames a page shows.
 /// - `keep-open=yes`: pause at the end of the file instead of unloading it, so it can be
 ///   played again: the stream bridge does not keep the bytes mpv already read.
 /// - `cache=yes`: keep what was read, so that seeking back, `stop()` included, does not
@@ -68,6 +80,13 @@ const BASE_OPTIONS: &[(&str, &str)] = &[
 const PLAYER_OPTIONS: &[(&str, &str)] = &[
     ("pause", "yes"),
     ("vid", "no"),
+    ("vo", "libmpv"),
+    ("sid", "no"),
+    ("osd-level", "0"),
+    ("sws-allow-zimg", "no"),
+    ("sws-fast", "yes"),
+    ("sws-scaler", "bilinear"),
+    ("vd-lavc-threads", "4"),
     ("keep-open", "yes"),
     ("cache", "yes"),
     ("demuxer-max-bytes", "32MiB"),
@@ -160,7 +179,7 @@ impl Backend for MpvBackend {
         id: &ClientContextId,
         _stream_type: StreamType,
         sender: GenericCallback<PlayerEvent>,
-        _video_renderer: Option<Arc<Mutex<dyn VideoFrameRenderer>>>,
+        video_renderer: Option<Arc<Mutex<dyn VideoFrameRenderer>>>,
         _audio_renderer: Option<Arc<Mutex<dyn AudioRenderer>>>,
         _gl_context: Box<dyn PlayerGLContext>,
     ) -> Arc<Mutex<dyn Player>> {
@@ -171,6 +190,7 @@ impl Backend for MpvBackend {
             Arc::downgrade(&self.instances),
             self.player_options.clone(),
             sender,
+            video_renderer.as_ref().map(Arc::downgrade),
         )));
         let instance: Arc<Mutex<dyn MediaInstance>> = player.clone();
         self.instances

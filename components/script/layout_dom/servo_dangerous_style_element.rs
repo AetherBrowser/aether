@@ -299,11 +299,12 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     }
 
     /// Whether this element should match user and content rules.
-    /// We would like to match rules from the same tree in all cases and optimize computation.
-    /// UA Widget is an exception since we could have a pseudo element selector inside it.
+    /// Always true since servo does not have Native Anonymous Content like Firefox.
+    /// All UA widget is encapsulated in shadow tree.
+    /// TODO: Revisit this if we implement NAC like scrollbar.
     #[inline]
     fn matches_user_and_content_rules(&self) -> bool {
-        !self.as_node().node.is_in_ua_widget()
+        true
     }
 
     /// Returns the pseudo-element implemented by this element, if any. In other words,
@@ -431,12 +432,12 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         self.element.is_body_element_of_html_element_root()
     }
 
-    fn synthesize_presentational_hints_for_legacy_attributes<V>(
+    fn synthesize_presentational_hints_for_legacy_attributes<'a, V>(
         &self,
         _visited_handling: VisitedHandlingMode,
         hints: &mut V,
     ) where
-        V: Push<ApplicableDeclarationBlock>,
+        V: Push<ApplicableDeclarationBlock<'a>>,
     {
         self.element
             .synthesize_presentational_hints_for_legacy_attributes(hints);
@@ -623,7 +624,11 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         };
 
         let text_shaping_needs_recollect = || {
-            if !old.direction_equals(new) || !old.unicode_bidi_equals(new) {
+            if !old.writing_mode_equals(new) ||
+                !old.direction_equals(new) ||
+                !old.unicode_bidi_equals(new) ||
+                !old.text_orientation_equals(new)
+            {
                 return true;
             }
 
@@ -700,7 +705,8 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
     #[inline]
     fn pseudo_element_originating_element(&self) -> Option<Self> {
         debug_assert!(self.is_pseudo_element());
-        debug_assert!(!self.matches_user_and_content_rules());
+        // Implemented pseudo-elements only exist inside UA widget shadow trees.
+        debug_assert!(self.as_node().node.is_in_ua_widget());
         self.containing_shadow_host()
     }
 
@@ -856,14 +862,11 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
         match self.as_node().node.type_id_for_layout() {
             // https://html.spec.whatwg.org/multipage/#selector-link
             NodeTypeId::Element(ElementTypeId::HTMLElement(
-                HTMLElementTypeId::HTMLAnchorElement,
-            )) |
-            NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLAreaElement)) |
-            NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLLinkElement)) => {
-                self.element
-                    .get_attr_val_for_layout(&ns!(), &local_name!("href"))
-                    .is_some()
-            },
+                HTMLElementTypeId::HTMLAnchorElement | HTMLElementTypeId::HTMLAreaElement,
+            )) => self
+                .element
+                .get_attr_val_for_layout(&ns!(), &local_name!("href"))
+                .is_some(),
             _ => false,
         }
     }

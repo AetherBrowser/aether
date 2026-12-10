@@ -9,6 +9,8 @@ mod test;
 
 #[cfg(not(target_os = "android"))]
 mod backtrace;
+mod bookmarks;
+mod content_filter;
 #[cfg(not(target_env = "ohos"))]
 mod crash_handler;
 #[cfg(not(any(target_os = "android", target_env = "ohos")))]
@@ -21,7 +23,7 @@ mod home;
 mod panic_hook;
 mod parser;
 mod prefs;
-#[cfg(not(any(target_os = "android", target_env = "ohos")))]
+mod protocols;
 mod resources;
 mod running_app_state;
 mod search;

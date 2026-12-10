@@ -25,8 +25,8 @@ use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
     BodyChunkRequest, BodyChunkResponse, CredentialsMode, Destination, Initiator,
     InsecureRequestsPolicy, InternalRequest, Origin, ParserMetadata, RedirectMode, Referrer,
-    Request, RequestBody, RequestId, RequestMode, ResponseTainting, is_cors_safelisted_method,
-    is_cors_safelisted_request_header,
+    Request, RequestBody, RequestId, RequestMode, ResponseTainting, UpgradeInsecureNavigations,
+    is_cors_safelisted_method, is_cors_safelisted_request_header,
 };
 use net_traits::response::{Response, ResponseBody, ResponseType, TerminationReason};
 use net_traits::{
@@ -41,11 +41,14 @@ use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::CallbackSetter;
 use servo_base::id::PipelineId;
-use servo_url::{Host, ServoUrl};
-use tokio::sync::Mutex as TokioMutex;
+use servo_url::{Host, ImmutableOrigin, ServoUrl};
+use tokio::sync::futures::OwnedNotified;
 use tokio::sync::mpsc::{UnboundedReceiver as TokioReceiver, UnboundedSender as TokioSender};
+use tokio::sync::{Mutex as TokioMutex, Notify, watch};
 
 use crate::connector::CACertificates;
+#[cfg(feature = "devtools")]
+use crate::devtools::{DevtoolsBodyBuffer, body_for_devtools};
 use crate::devtools::{
     send_early_httprequest_to_devtools, send_response_to_devtools, send_security_info_to_devtools,
 };
@@ -53,16 +56,18 @@ use crate::fetch::fetch_params::{
     ConsumePreloadedResources, FetchParams, SharedPreloadedResources,
 };
 use crate::filemanager_thread::FileManager;
-use crate::http_loader::{HttpState, determine_requests_referrer, http_fetch, set_default_accept};
+use crate::http_loader::{
+    BackpressureGuard, HttpState, determine_requests_referrer, http_fetch, set_default_accept,
+};
 use crate::protocols::{ProtocolRegistry, is_url_potentially_trustworthy};
 use crate::request_interceptor::RequestInterceptor;
 use crate::subresource_integrity::is_response_integrity_valid;
 
 pub type Target<'a> = &'a mut (dyn FetchTaskTarget + Send);
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone)]
 pub enum Data {
-    Payload(bytes::Bytes),
+    Payload(bytes::Bytes, Option<BackpressureGuard>),
     ContentLength(usize),
     Done,
     Cancelled,
@@ -104,6 +109,7 @@ pub struct FetchContext {
     pub file_token: FileTokenCheck,
     pub request_interceptor: Arc<TokioMutex<RequestInterceptor>>,
     pub cancellation_listener: Arc<CancellationListener>,
+    pub backpressure_listener: Option<BackpressureListener>,
     pub protocols: Arc<ProtocolRegistry>,
     pub websocket_chan: Option<Arc<Mutex<WebSocketChannel>>>,
     pub ca_certificates: CACertificates<'static>,
@@ -112,9 +118,12 @@ pub struct FetchContext {
     pub in_flight_keep_alive_records: SharedInflightKeepAliveRecords,
 }
 
+pub type BackpressureListener = watch::Receiver<u64>;
+
 #[derive(Default)]
 pub struct CancellationListener {
     cancelled: AtomicBool,
+    notify: Arc<Notify>,
 }
 
 impl CancellationListener {
@@ -122,8 +131,22 @@ impl CancellationListener {
         self.cancelled.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed)
+    /// Returns a Tokio OwnedNotified which completes after cancellation.
+    /// The OwnedNotified is guaranteed to complete immediately if this listener
+    /// has already been cancelled.
+    pub(crate) fn cancellation_notified(self: Arc<Self>) -> OwnedNotified {
+        let future = self.notify.clone().notified_owned();
+        // If this CancellationListener is already cancelled, immediately notify the
+        // newly created OwnedNotified
+        if self.cancelled() {
+            self.notify.notify_waiters();
+        }
+        future
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.notify.notify_waiters();
     }
 }
 
@@ -520,21 +543,24 @@ pub async fn main_fetch(
             .get_referrer_policy();
     }
 
+    // Keep the page that started the request even when the referrer policy
+    // is `no-referrer`. The filter uses this for `$third-party` and `$domain=`.
+    // The referrer sent on the wire is still decided below.
+    let internal_document = matches!(
+        &request.referrer,
+        Referrer::Client(url) | Referrer::ReferrerUrl(url) if is_internal_page(url)
+    );
+    if request.source_document_url.is_none() &&
+        let Referrer::Client(url) | Referrer::ReferrerUrl(url) = &request.referrer
+    {
+        request.source_document_url = Some(url.clone());
+    }
+
     // Internal pages (`servo:` and `about:` other than `about:blank` /
-    // `about:srcdoc`) have an opaque origin. Script passes their document URL
-    // as the referrer so protocol handlers can recognize `about:settings`.
-    // Record it, then drop the referrer so no `Referer` header is sent.
-    if request.source_document_url.is_none() {
-        let servo_document = match &request.referrer {
-            Referrer::Client(url) | Referrer::ReferrerUrl(url) if is_internal_page(url) => {
-                Some(url.clone())
-            },
-            _ => None,
-        };
-        if let Some(url) = servo_document {
-            request.source_document_url = Some(url);
-            request.referrer = Referrer::NoReferrer;
-        }
+    // `about:srcdoc`) have an opaque origin. Their URL stays on the request
+    // for protocol checks, and no `Referer` header is sent.
+    if internal_document {
+        request.referrer = Referrer::NoReferrer;
     }
 
     // Step 9, If request’s referrer is not "no-referrer", then set request’s referrer to the result
@@ -929,18 +955,24 @@ async fn wait_for_response(
 ) {
     if let Some(ref mut ch) = *done_chan {
         #[cfg(feature = "devtools")]
-        let mut devtools_body = context.devtools_chan.as_ref().map(|_| Vec::new());
-        #[cfg(not(feature = "devtools"))]
-        let devtools_body = None;
+        let mut devtools_body = context
+            .devtools_chan
+            .as_ref()
+            .map(|_| DevtoolsBodyBuffer::default());
         loop {
             match ch.1.recv().await {
                 Some(Data::ContentLength(length)) => {
                     target.process_response_length_hint(request, length);
                 },
-                Some(Data::Payload(bytes)) => {
+                Some(Data::Payload(bytes, backpressure_guard)) => {
+                    if let Some(guard) = backpressure_guard &&
+                        target.accept_backpressure()
+                    {
+                        guard.disarm();
+                    }
                     #[cfg(feature = "devtools")]
                     if let Some(body) = devtools_body.as_mut() {
-                        body.extend(&bytes);
+                        body.append_chunk(&bytes);
                     }
                     target.process_response_chunk(request, bytes);
                 },
@@ -953,7 +985,11 @@ async fn wait_for_response(
                     break;
                 },
                 Some(Data::Done) => {
-                    send_response_to_devtools(request, context, response, devtools_body);
+                    #[cfg(feature = "devtools")]
+                    let devtools_response_body =
+                        devtools_body.map(DevtoolsBodyBuffer::into_response_body);
+                    #[cfg(feature = "devtools")]
+                    send_response_to_devtools(request, context, response, devtools_response_body);
                     break;
                 },
                 Some(Data::Cancelled) => {
@@ -977,7 +1013,17 @@ async fn wait_for_response(
                 if context.devtools_chan.is_some() {
                     // Now that we've replayed the entire cached body,
                     // notify the DevTools server with the full Response.
-                    send_response_to_devtools(request, context, response, Some(vec.clone()));
+                    let (data, truncated, content_size) = body_for_devtools(vec);
+                    send_response_to_devtools(
+                        request,
+                        context,
+                        response,
+                        Some(devtools_traits::HttpResponseBody {
+                            data: Bytes::from(data),
+                            truncated,
+                            content_size,
+                        }),
+                    );
                 }
             },
             ResponseBody::Done(_) | ResponseBody::Empty => {},
@@ -1033,7 +1079,8 @@ fn create_about_memory(url: ServoUrl, timing_type: ResourceTimingType) -> Respon
     response
         .headers
         .typed_insert(ContentType::from(mime::TEXT_HTML_UTF_8));
-    *response.body.lock() = ResponseBody::Done(resources::read_bytes(Resource::AboutMemoryHTML));
+    *response.body.lock() =
+        ResponseBody::Done(resources::read_bytes(Resource::AboutMemoryHTML).into_vec());
     response.status = HttpStatus::default();
     response
 }
@@ -1375,8 +1422,25 @@ fn should_upgrade_request_to_potentially_trustworthy(
             return true;
         }
 
-        // Step 2.4
-        // TODO : check for insecure navigation set after its implemention
+        // Step 2.3  Let tuple be a tuple of request’s URL's host and port.
+        let tuple = match request.url().origin() {
+            ImmutableOrigin::Opaque(_) => None,
+            ImmutableOrigin::Tuple(_, host, port) => Some(UpgradeInsecureNavigations {
+                host: host.to_string(),
+                port,
+            }),
+        };
+
+        // Step 2.4 If tuple is contained in client's upgrade insecure navigations set,
+        // then skip the remaining substeps, and continue upgrading request.
+        if let Some(tuple) = tuple &&
+            request
+                .client
+                .as_ref()
+                .is_some_and(|client| client.upgrade_insecure_navigations_set.contains(&tuple))
+        {
+            return true;
+        }
 
         // Step 2.5 Return without further modifying request
         false
