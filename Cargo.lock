@@ -271,8 +271,10 @@ version = "0.9.0"
 dependencies = [
  "data-url",
  "log",
+ "malloc_size_of_derive",
  "pkg-config",
  "servo-base",
+ "servo-malloc-size-of",
  "servo-media",
  "servo-media-audio",
  "servo-media-dummy",

@@ -2213,6 +2213,29 @@ impl HTMLMediaElement {
         // Step 17. Queue a media element task given the media element to fire an event named seeked
         // at the element.
         self.queue_media_element_task_to_fire_event(atom!("seeked"));
+
+        // Reaching the end of the media resource leaves the ready state at HAVE_CURRENT_DATA, and
+        // the media engine only raises it from HAVE_METADATA, by changing its playback state. Once a
+        // seek leaves the end, the media data of the new position is available again: without
+        // raising the ready state, the element would stay blocked, and `play()` after `ended` would
+        // never reach the player.
+        if self.ready_state.get() == ReadyState::HaveCurrentData &&
+            !self.ended_playback(LoopCondition::Included)
+        {
+            self.change_ready_state(cx, ReadyState::HaveEnoughData);
+        }
+
+        // The MPV backend pauses at the end: resume it when looping.
+        if self.is_potentially_playing() &&
+            let Some(ref player) = *self.player.borrow()
+        {
+            let player = player.lock().unwrap();
+            if player.paused() &&
+                let Err(error) = player.play()
+            {
+                error!("Could not resume media after seeking: {error:?}");
+            }
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#poster-frame>
