@@ -5,7 +5,6 @@
  */
 package org.servo.servoview
 
-import android.content.Context
 import android.util.Size
 import android.view.KeyEvent as AndroidKeyEvent
 import android.view.KeyEvent
@@ -75,7 +74,7 @@ fun Servo(
             logStr = logStr,
             experimentalMode = experimentalModeEnabled,
             scope = scope,
-            context = context,
+            filesDirAbsolutePath = context.filesDir.absolutePath,
             navigator = navigator,
             onImeShow = { softKeyboardVisible = true },
             onImeHide = { softKeyboardVisible = false },
@@ -406,7 +405,7 @@ internal class Servo(
     logStr: String?,
     experimentalMode: Boolean,
     private val scope: CoroutineScope,
-    context: Context,
+    filesDirAbsolutePath: String,
     navigator: ServoNavigator,
     onImeShow: () -> Unit,
     onImeHide: () -> Unit,
@@ -434,7 +433,7 @@ internal class Servo(
     init {
         scope.launch(glDispatcher) {
             jni.init(
-                context,
+                filesDirAbsolutePath,
                 args,
                 url,
                 logStr,
