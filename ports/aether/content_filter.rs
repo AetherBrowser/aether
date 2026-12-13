@@ -9,6 +9,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,6 +27,8 @@ const UPDATE_STATE_FILE: &str = "list-update.json";
 const UPDATE_INTERVAL_SECS: u64 = 6 * 60 * 60;
 const RETRY_SECS: u64 = 15 * 60;
 const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_CHUNK_LINE: usize = 256;
 
 const PREF_ENABLED: &str = "privacy.trackingprotection.enabled";
 const PREF_WHITELIST: &str = "urlclassifier.trackingWhitelistTable";
@@ -95,10 +98,14 @@ struct FilterState {
 }
 
 /// Starts the content-filter thread for `config_dir` and the page that talks to it.
+///
+/// No profile (temporary storage) does not download lists. Those files would
+/// otherwise land in the normal cache and survive the session.
 pub(crate) fn open_content_filter(
     config_dir: Option<PathBuf>,
 ) -> (ContentFilterService, ContentFilterPage) {
-    start_service(config_dir, None, true)
+    let updates = config_dir.is_some();
+    start_service(config_dir, None, updates)
 }
 
 fn start_service(
@@ -143,36 +150,49 @@ impl Drop for ContentFilterService {
         // Closing this sender ends the thread once every page handle is gone and the current
         // request has been answered.
         self.requests.take();
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
+        if let Some(thread) = self.thread.take() &&
+            thread.join().is_err()
         {
             log::error!("The content filter thread panicked");
         }
     }
 }
 
+struct FetchedLists {
+    url: String,
+    manifest: String,
+    files: Vec<RemoteFile>,
+    /// Bodies that still need to replace the cached file. Hash-matching
+    /// readable files are omitted.
+    replacements: Vec<(String, Vec<u8>)>,
+}
+
 fn run(mut state: FilterState, requests: Receiver<FilterRequest>) {
     if let Some(config_dir) = &state.config_dir {
         ensure_update_url_in_config(config_dir);
     }
-    if state.load_catalog {
+    if state.load_catalog && state.updates {
         state.catalog = read_saved_catalog();
     }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (done_send, done_recv) = unbounded::<Result<FetchedLists, String>>();
     let mut next_check = Instant::now();
+    let mut scheduled_for = configured_update_url(state.config_dir.as_deref());
+    let mut inflight = false;
     if state.updates {
         next_check = next_list_check(state.config_dir.as_deref());
     }
     loop {
-        // A download can take a while. Answer what is already waiting before starting one.
         match requests.try_recv() {
             Ok(request) => {
                 answer_ready(&state, request, &requests);
-                if state.updates && list_url_changed(state.config_dir.as_deref()) {
-                    next_check = Instant::now();
-                }
+                note_url_change(&state, &mut scheduled_for, &mut next_check);
                 continue;
             },
-            Err(TryRecvError::Disconnected) => return,
+            Err(TryRecvError::Disconnected) => {
+                finish_download(&cancel, inflight, &done_recv);
+                return;
+            },
             Err(TryRecvError::Empty) => {},
         }
         if !state.updates {
@@ -182,27 +202,90 @@ fn run(mut state: FilterState, requests: Receiver<FilterRequest>) {
             answer_ready(&state, request, &requests);
             continue;
         }
-        let wait = next_check.saturating_duration_since(Instant::now());
+        let wait = if inflight {
+            Duration::from_secs(3600)
+        } else {
+            next_check.saturating_duration_since(Instant::now())
+        };
         select! {
             recv(requests) -> request => {
                 let Ok(request) = request else {
+                    finish_download(&cancel, inflight, &done_recv);
                     return;
                 };
                 answer_ready(&state, request, &requests);
-                if list_url_changed(state.config_dir.as_deref()) {
-                    next_check = Instant::now();
+                note_url_change(&state, &mut scheduled_for, &mut next_check);
+            },
+            recv(done_recv) -> fetched => {
+                inflight = false;
+                match fetched {
+                    Ok(Ok(fetched)) => {
+                        let configured = configured_update_url(state.config_dir.as_deref());
+                        if fetched.url != configured {
+                            scheduled_for = configured;
+                            next_check = Instant::now();
+                        } else {
+                            match publish_fetched(&fetched) {
+                                Ok(catalog) => {
+                                    state.catalog = catalog;
+                                    scheduled_for = fetched.url;
+                                    next_check = next_list_check(state.config_dir.as_deref());
+                                },
+                                Err(error) => {
+                                    log::warn!("Filter lists: {error}");
+                                    scheduled_for = fetched.url;
+                                    next_check = Instant::now() + Duration::from_secs(RETRY_SECS);
+                                },
+                            }
+                        }
+                    },
+                    Ok(Err(error)) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        log::warn!("Filter lists: {error}");
+                        scheduled_for = configured_update_url(state.config_dir.as_deref());
+                        next_check = Instant::now() + Duration::from_secs(RETRY_SECS);
+                    },
+                    Err(_) => return,
                 }
             },
             default(wait) => {
-                match refresh_filter_lists(&mut state) {
-                    Ok(()) => next_check = next_list_check(state.config_dir.as_deref()),
-                    Err(error) => {
-                        log::warn!("Filter lists: {error}");
-                        next_check = Instant::now() + Duration::from_secs(RETRY_SECS);
-                    },
+                if inflight || cancel.load(Ordering::Relaxed) {
+                    continue;
                 }
+                inflight = true;
+                let url = scheduled_for.clone();
+                let sender = done_send.clone();
+                let cancel = Arc::clone(&cancel);
+                thread::Builder::new()
+                    .name("content-filter-fetch".to_owned())
+                    .spawn(move || {
+                        let _ = sender.send(fetch_filter_lists(&url, &cancel));
+                    })
+                    .expect("Thread spawning failed");
             },
         }
+    }
+}
+
+/// A failed URL keeps its retry deadline. A different saved URL still runs immediately.
+fn note_url_change(state: &FilterState, scheduled_for: &mut String, next_check: &mut Instant) {
+    let configured = configured_update_url(state.config_dir.as_deref());
+    if configured != *scheduled_for {
+        *scheduled_for = configured;
+        *next_check = Instant::now();
+    }
+}
+
+fn finish_download(
+    cancel: &AtomicBool,
+    inflight: bool,
+    done: &Receiver<Result<FetchedLists, String>>,
+) {
+    cancel.store(true, Ordering::Relaxed);
+    if inflight {
+        let _ = done.recv_timeout(Duration::from_secs(20));
     }
 }
 
@@ -242,13 +325,30 @@ fn answer(state: &FilterState, request: FilterRequest) {
             .find(|(name, _)| name == "blocklist")
             .map(|(_, value)| value.clone())
             .unwrap_or_else(|| current.blocklist.clone());
-        let lists = params.iter().any(|(name, _)| name == "lists").then(|| {
-            params
+        let menu = menu_catalog(&state.catalog, config_dir);
+        let lists = if params.iter().any(|(name, _)| name == "lists") {
+            let value = params
                 .iter()
                 .find(|(name, _)| name == "lists")
-                .map(|(_, value)| selected_lists(value, &state.catalog))
-                .unwrap_or_default()
-        });
+                .map(|(_, value)| value.as_str())
+                .unwrap_or("");
+            match selected_lists(value, &menu) {
+                Ok(lists) => Some(lists),
+                Err(error) => {
+                    let _ = request.reply.send(json_settings(
+                        config_dir,
+                        current.enabled,
+                        &current.blocklist,
+                        &current.update_url,
+                        Some(&error),
+                        &menu,
+                    ));
+                    return;
+                },
+            }
+        } else {
+            None
+        };
         let update_url = params
             .iter()
             .find(|(name, _)| name == "updateUrl")
@@ -259,28 +359,32 @@ fn answer(state: &FilterState, request: FilterRequest) {
             &blocklist,
             lists.as_deref(),
             update_url,
-            &state.catalog,
+            &menu,
         ) {
+            // Report what is on disk. A URL write can succeed before a later
+            // blocklist write fails, and the worker will use the stored URL.
+            let saved = load_settings(config_dir);
             let _ = request.reply.send(json_settings(
                 config_dir,
-                current.enabled,
-                &current.blocklist,
-                &current.update_url,
+                saved.enabled,
+                &saved.blocklist,
+                &saved.update_url,
                 Some(&error),
-                &state.catalog,
+                &menu,
             ));
             return;
         }
     }
 
     let settings = load_settings(config_dir);
+    let menu = menu_catalog(&state.catalog, config_dir);
     let _ = request.reply.send(json_settings(
         config_dir,
         settings.enabled,
         &settings.blocklist,
         &settings.update_url,
         None,
-        &state.catalog,
+        &menu,
     ));
 }
 
@@ -300,13 +404,6 @@ fn next_list_check(config_dir: Option<&Path>) -> Instant {
     }
 }
 
-fn list_url_changed(config_dir: Option<&Path>) -> bool {
-    let Some(recorded) = read_state_url(&filter_lists_dir()) else {
-        return false;
-    };
-    recorded != configured_update_url(config_dir)
-}
-
 struct RemoteFile {
     name: String,
     sha256: String,
@@ -318,17 +415,21 @@ struct FilterSettings {
     update_url: String,
 }
 
-fn selected_lists(value: &str, catalog: &[PublishedList]) -> Vec<String> {
-    value
-        .split(',')
-        .filter(|name| catalog.iter().any(|list| list.id == name.trim()))
-        .map(|name| {
-            filter_lists_dir()
-                .join(name.trim())
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect()
+fn selected_lists(value: &str, catalog: &[PublishedList]) -> Result<Vec<String>, String> {
+    let mut lists = Vec::new();
+    for name in value.split(',') {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if !catalog.iter().any(|list| list.id == name) {
+            return Err(
+                "The list catalog changed. Reload the page and choose the lists again.".to_owned(),
+            );
+        }
+        lists.push(filter_lists_dir().join(name).to_string_lossy().into_owned());
+    }
+    Ok(lists)
 }
 
 fn load_settings(config_dir: &Path) -> FilterSettings {
@@ -462,10 +563,14 @@ fn save_settings(
     }
     let list_path = config_dir.join(BLOCKLIST_FILE);
     let config_path = config_dir.join(CONFIG_FILE);
+    let list_unchanged = fs::read(&list_path).is_ok_and(|bytes| bytes == list.as_bytes());
     // Enabling must not become visible before the list it belongs with. A
     // failed second write then leaves the filter off, or already off, instead
-    // of matching the previous list under the new flag.
-    if enabled {
+    // of matching the previous list under the new flag. An unchanged blocklist
+    // is left alone so a URL save does not depend on rewriting it.
+    if list_unchanged {
+        write_atomic(&config_path, config_bytes.as_bytes())
+    } else if enabled {
         write_atomic(&list_path, list.as_bytes())?;
         write_atomic(&config_path, config_bytes.as_bytes())
     } else {
@@ -524,12 +629,48 @@ fn cache_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/data/local/tmp"))
 }
 
+/// A managed entry is the cache file for that list, or a legacy bare filename.
+/// Another path that merely ends with the same filename stays custom.
+fn is_managed_path(path: &str, list_id: &str) -> bool {
+    path == list_id || Path::new(path) == filter_lists_dir().join(list_id)
+}
+
 fn is_menu_list(path: &str, catalog: &[PublishedList]) -> bool {
-    let name = Path::new(path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(path);
-    catalog.iter().any(|list| list.id == name)
+    catalog.iter().any(|list| is_managed_path(path, &list.id))
+}
+
+/// Lists the manifest dropped, while the profile still has them enabled, stay
+/// in the menu so a later save can turn them off.
+fn menu_catalog(catalog: &[PublishedList], config_dir: &Path) -> Vec<PublishedList> {
+    let mut menu = catalog.to_vec();
+    let enabled = fs::read_to_string(config_dir.join(CONFIG_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|value| {
+            string_list(
+                value
+                    .get(PREF_FILTER_LISTS)
+                    .or_else(|| value.get("filter_lists")),
+            )
+        })
+        .unwrap_or_default();
+    for path in enabled {
+        let Some(name) = Path::new(&path).file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !safe_list_name(name) || menu.iter().any(|list| list.id == name) {
+            continue;
+        }
+        if is_managed_path(&path, name) {
+            let mut label = label_for(name);
+            label.push_str(" (removed)");
+            menu.push(PublishedList {
+                id: name.to_owned(),
+                label,
+            });
+        }
+    }
+    menu
 }
 
 fn list_entries(config_dir: &Path, catalog: &[PublishedList]) -> Value {
@@ -546,14 +687,13 @@ fn list_entries(config_dir: &Path, catalog: &[PublishedList]) -> Value {
         .unwrap_or_default();
     let cache = filter_lists_dir();
     Value::Array(
-        catalog.iter()
+        catalog
+            .iter()
             .map(|list| {
                 json!({
                     "id": list.id,
                     "name": list.label,
-                    "enabled": enabled.iter().any(|item| {
-                        Path::new(item).file_name().and_then(|name| name.to_str()) == Some(list.id.as_str())
-                    }),
+                    "enabled": enabled.iter().any(|item| is_managed_path(item, &list.id)),
                     "present": cache.join(&list.id).is_file(),
                 })
             })
@@ -645,10 +785,10 @@ fn display_rank(name: &str) -> usize {
 }
 
 fn safe_list_name(name: &str) -> bool {
-    name.ends_with(".txt")
-        && name != MANIFEST_FILE
-        && !name.starts_with('.')
-        && name.chars().all(|character| {
+    name.ends_with(".txt") &&
+        name != MANIFEST_FILE &&
+        !name.starts_with('.') &&
+        name.chars().all(|character| {
             character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
         })
 }
@@ -748,7 +888,7 @@ fn saved_manifest_matches_files(dir: &Path) -> bool {
     };
     files
         .iter()
-        .all(|file| hash_matches(&dir.join(&file.name), &file.sha256))
+        .all(|file| cached_list_ok(&dir.join(&file.name), &file.sha256))
 }
 
 /// `None` means a refresh should run now. `Some` is how long the files are still fresh.
@@ -768,37 +908,73 @@ fn wait_before_check(config_dir: Option<&Path>) -> Option<Duration> {
     ))
 }
 
-fn refresh_filter_lists(state: &mut FilterState) -> Result<(), String> {
+fn fetch_filter_lists(manifest_url: &str, cancel: &AtomicBool) -> Result<FetchedLists, String> {
     let dir = filter_lists_dir();
     fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    let manifest_url = configured_update_url(state.config_dir.as_deref());
-    let body = https_get(&manifest_url)?;
+    let body = https_get(manifest_url, cancel)?;
     let text = String::from_utf8(body).map_err(|_| "manifest is not utf-8".to_owned())?;
     let files = parse_manifest(&text)?;
+    let mut replacements = Vec::new();
     for file in &files {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("update cancelled".to_owned());
+        }
         let path = dir.join(&file.name);
-        if hash_matches(&path, &file.sha256) {
+        if cached_list_ok(&path, &file.sha256) {
             continue;
         }
-        let bytes = https_get(&list_url(&manifest_url, &file.name)?)?;
+        let bytes = https_get(&list_url(manifest_url, &file.name)?, cancel)?;
         if !sha256_hex(&bytes).eq_ignore_ascii_case(&file.sha256) {
             return Err(format!("{} hash does not match the manifest", file.name));
         }
-        write_atomic(&path, &bytes)?;
+        if std::str::from_utf8(&bytes).is_err() {
+            return Err(format!("{} is not utf-8", file.name));
+        }
+        replacements.push((file.name.clone(), bytes));
     }
-    write_atomic(&dir.join(MANIFEST_FILE), text.as_bytes())?;
+    Ok(FetchedLists {
+        url: manifest_url.to_owned(),
+        manifest: text,
+        files,
+        replacements,
+    })
+}
+
+/// Write every verified body, then the manifest. A failed download never
+/// reaches this, so the live set stays the previous complete generation.
+fn publish_fetched(fetched: &FetchedLists) -> Result<Vec<PublishedList>, String> {
+    let dir = filter_lists_dir();
+    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    for (name, bytes) in &fetched.replacements {
+        let part = dir.join(format!("{name}.part"));
+        write_atomic(&part, bytes)?;
+    }
+    for (name, _) in &fetched.replacements {
+        let part = dir.join(format!("{name}.part"));
+        fs::rename(&part, dir.join(name)).map_err(|error| error.to_string())?;
+    }
+    write_atomic(&dir.join(MANIFEST_FILE), fetched.manifest.as_bytes())?;
     let recorded = json!({
         "checked_at": unix_now(),
-        "url": manifest_url,
+        "url": fetched.url,
     });
     let recorded = serde_json::to_string_pretty(&recorded).map_err(|error| error.to_string())?;
     write_atomic(
         &dir.join(UPDATE_STATE_FILE),
         format!("{recorded}\n").as_bytes(),
     )?;
-    state.catalog = catalog_from(&files);
-    log::info!("Filter lists are up to date ({} files)", files.len());
-    Ok(())
+    log::info!(
+        "Filter lists are up to date ({} files)",
+        fetched.files.len()
+    );
+    Ok(catalog_from(&fetched.files))
+}
+
+fn cached_list_ok(path: &Path, expected: &str) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    std::str::from_utf8(&bytes).is_ok() && sha256_hex(&bytes).eq_ignore_ascii_case(expected)
 }
 
 /// A list file lives next to the manifest named in the user config.
@@ -816,9 +992,12 @@ fn list_url(manifest: &str, name: &str) -> Result<String, String> {
     Ok(url.to_string())
 }
 
-fn https_get(url: &str) -> Result<Vec<u8>, String> {
+fn https_get(url: &str, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
     let mut current = url.to_owned();
     for _ in 0..5 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("update cancelled".to_owned());
+        }
         let parsed = url::Url::parse(&current).map_err(|error| error.to_string())?;
         if parsed.scheme() != "https" {
             return Err(format!("refusing non-https url {current}"));
@@ -836,20 +1015,12 @@ fn https_get(url: &str) -> Result<Vec<u8>, String> {
             path.push('?');
             path.push_str(query);
         }
-        let response = https_exchange(&host, port, &path)?;
+        let response = https_exchange(&host, port, &path, cancel)?;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             let location = response
                 .location
                 .ok_or_else(|| "redirect had no location".to_owned())?;
-            current = if location.starts_with("https://") || location.starts_with("http://") {
-                location
-            } else if let Some(rest) = location.strip_prefix("//") {
-                format!("https://{rest}")
-            } else if location.starts_with('/') {
-                format!("https://{host}{location}")
-            } else {
-                return Err(format!("cannot follow redirect to {location}"));
-            };
+            current = follow_redirect(&parsed, &location)?;
             continue;
         }
         if response.status != 200 {
@@ -860,13 +1031,38 @@ fn https_get(url: &str) -> Result<Vec<u8>, String> {
     Err("too many redirects".to_owned())
 }
 
+/// Resolve `Location` against the URL that returned it, keeping the port.
+/// The next request still refuses anything that is not https.
+fn follow_redirect(current: &url::Url, location: &str) -> Result<String, String> {
+    current
+        .join(location)
+        .map(|url| url.to_string())
+        .map_err(|_| format!("cannot follow redirect to {location}"))
+}
+
+fn host_header(host: &str, port: u16) -> String {
+    if port == 443 {
+        return host.to_owned();
+    }
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 struct HttpResponse {
     status: u16,
     location: Option<String>,
     body: Vec<u8>,
 }
 
-fn https_exchange(host: &str, port: u16, path: &str) -> Result<HttpResponse, String> {
+fn https_exchange(
+    host: &str,
+    port: u16,
+    path: &str,
+    cancel: &AtomicBool,
+) -> Result<HttpResponse, String> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = rustls::ClientConfig::builder()
@@ -883,32 +1079,39 @@ fn https_exchange(host: &str, port: u16, path: &str) -> Result<HttpResponse, Str
         .ok_or_else(|| format!("no address for {host}"))?;
     let mut tcp = TcpStream::connect_timeout(&address, Duration::from_secs(20))
         .map_err(|error| error.to_string())?;
-    tcp.set_read_timeout(Some(Duration::from_secs(60))).ok();
-    tcp.set_write_timeout(Some(Duration::from_secs(30))).ok();
+    tcp.set_read_timeout(Some(Duration::from_secs(15))).ok();
+    tcp.set_write_timeout(Some(Duration::from_secs(15))).ok();
     let mut tls = rustls::Stream::new(&mut connection, &mut tcp);
+    let authority = host_header(host, port);
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Aether\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: Aether\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
     tls.write_all(request.as_bytes())
         .map_err(|error| error.to_string())?;
-    read_http_message(&mut tls)
+    read_http_message(&mut tls, cancel)
 }
 
-fn read_http_message(stream: &mut impl Read) -> Result<HttpResponse, String> {
+fn read_http_message(stream: &mut impl Read, cancel: &AtomicBool) -> Result<HttpResponse, String> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
+    let mut scan_from = 0usize;
     let header_end = loop {
-        if buffer.len() > MAX_DOWNLOAD_BYTES {
-            return Err("response is too large".to_owned());
+        if buffer.len() > MAX_HEADER_BYTES {
+            return Err("response headers are too large".to_owned());
         }
-        let read = read_some(stream, &mut chunk)?;
+        let read = read_some(stream, &mut chunk, cancel)?;
         if read == 0 {
             return Err("connection closed before the response headers".to_owned());
         }
         buffer.extend_from_slice(&chunk[..read]);
-        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-            break position;
+        let start = scan_from;
+        if let Some(position) = buffer[start..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            break start + position;
         }
+        scan_from = buffer.len().saturating_sub(3);
     };
     let header_text = std::str::from_utf8(&buffer[..header_end])
         .map_err(|_| "response headers are not utf-8".to_owned())?;
@@ -928,8 +1131,8 @@ fn read_http_message(stream: &mut impl Read) -> Result<HttpResponse, String> {
         let value = value.trim();
         if name.eq_ignore_ascii_case("content-length") {
             content_length = value.parse().ok();
-        } else if name.eq_ignore_ascii_case("transfer-encoding")
-            && value.to_ascii_lowercase().contains("chunked")
+        } else if name.eq_ignore_ascii_case("transfer-encoding") &&
+            value.to_ascii_lowercase().contains("chunked")
         {
             chunked = true;
         } else if name.eq_ignore_ascii_case("location") {
@@ -938,13 +1141,13 @@ fn read_http_message(stream: &mut impl Read) -> Result<HttpResponse, String> {
     }
     let mut body = buffer[header_end + 4..].to_vec();
     if chunked {
-        body = read_chunked(stream, body)?;
+        body = read_chunked(stream, body, cancel)?;
     } else if let Some(length) = content_length {
         if length > MAX_DOWNLOAD_BYTES {
             return Err("response is too large".to_owned());
         }
         while body.len() < length {
-            let read = read_some(stream, &mut chunk)?;
+            let read = read_some(stream, &mut chunk, cancel)?;
             if read == 0 {
                 return Err("connection closed before the body finished".to_owned());
             }
@@ -956,7 +1159,7 @@ fn read_http_message(stream: &mut impl Read) -> Result<HttpResponse, String> {
         body.truncate(length);
     } else {
         loop {
-            let read = read_some(stream, &mut chunk)?;
+            let read = read_some(stream, &mut chunk, cancel)?;
             if read == 0 {
                 break;
             }
@@ -973,19 +1176,32 @@ fn read_http_message(stream: &mut impl Read) -> Result<HttpResponse, String> {
     })
 }
 
-fn read_some(stream: &mut impl Read, buffer: &mut [u8]) -> Result<usize, String> {
+fn read_some(
+    stream: &mut impl Read,
+    buffer: &mut [u8],
+    cancel: &AtomicBool,
+) -> Result<usize, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("update cancelled".to_owned());
+    }
     match stream.read(buffer) {
         Ok(read) => Ok(read),
-        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => read_some(stream, buffer),
+        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+            read_some(stream, buffer, cancel)
+        },
         Err(error) => Err(error.to_string()),
     }
 }
 
-fn read_chunked(stream: &mut impl Read, mut pending: Vec<u8>) -> Result<Vec<u8>, String> {
+fn read_chunked(
+    stream: &mut impl Read,
+    mut pending: Vec<u8>,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     let mut scratch = [0u8; 8192];
     loop {
-        let line = read_chunk_line(stream, &mut pending, &mut scratch)?;
+        let line = read_chunk_line(stream, &mut pending, &mut scratch, cancel)?;
         let size_text = line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_text, 16).map_err(|_| "bad chunk size".to_owned())?;
         if size == 0 {
@@ -995,7 +1211,7 @@ fn read_chunked(stream: &mut impl Read, mut pending: Vec<u8>) -> Result<Vec<u8>,
             return Err("response is too large".to_owned());
         }
         while pending.len() < size + 2 {
-            let read = read_some(stream, &mut scratch)?;
+            let read = read_some(stream, &mut scratch, cancel)?;
             if read == 0 {
                 return Err("connection closed inside a chunk".to_owned());
             }
@@ -1010,16 +1226,26 @@ fn read_chunk_line(
     stream: &mut impl Read,
     pending: &mut Vec<u8>,
     scratch: &mut [u8],
+    cancel: &AtomicBool,
 ) -> Result<String, String> {
     loop {
         if let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+            if end > MAX_CHUNK_LINE {
+                return Err("chunk line is too long".to_owned());
+            }
             let line = String::from_utf8_lossy(&pending[..end]).trim().to_owned();
             pending.drain(..=end);
             return Ok(line);
         }
-        let read = read_some(stream, scratch)?;
+        if pending.len() > MAX_CHUNK_LINE {
+            return Err("chunk line is too long".to_owned());
+        }
+        let read = read_some(stream, scratch, cancel)?;
         if read == 0 {
             return Err("connection closed inside a chunk header".to_owned());
+        }
+        if pending.len() + read > MAX_CHUNK_LINE && !scratch[..read].contains(&b'\n') {
+            return Err("chunk line is too long".to_owned());
         }
         pending.extend_from_slice(&scratch[..read]);
     }
@@ -1145,7 +1371,7 @@ mod tests {
             &dir,
             true,
             "",
-            Some(&selected_lists("ads.txt,nope.txt", &catalog)),
+            Some(&selected_lists("ads.txt", &catalog).unwrap()),
             None,
             &catalog,
         )
@@ -1212,6 +1438,20 @@ mod tests {
     fn list_files_are_fetched_next_to_the_configured_manifest() {
         let url = list_url("https://lists.example/dist/manifest.json", "ads.txt").unwrap();
         assert_eq!(url, "https://lists.example/dist/ads.txt");
+        let with_port = url::Url::parse("https://lists.example:8443/dist/manifest.json").unwrap();
+        assert_eq!(
+            follow_redirect(&with_port, "/new/manifest.json").unwrap(),
+            "https://lists.example:8443/new/manifest.json"
+        );
+        assert_eq!(host_header("lists.example", 8443), "lists.example:8443");
+        assert_eq!(host_header("lists.example", 443), "lists.example");
+        assert!(selected_lists("missing.txt", &fixed_catalog(&["ads.txt"])).is_err());
+        assert!(is_managed_path("ads.txt", "ads.txt"));
+        assert!(is_managed_path(
+            &filter_lists_dir().join("ads.txt").to_string_lossy(),
+            "ads.txt"
+        ));
+        assert!(!is_managed_path("/home/user/ads.txt", "ads.txt"));
         assert!(accept_update_url("http://lists.example/manifest.json").is_err());
         assert_eq!(
             accept_update_url("  https://lists.example/manifest.json  ").unwrap(),

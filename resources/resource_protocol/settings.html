@@ -638,12 +638,37 @@
           if (includeList && !editedSince) {
             savedBlocklist = data.blocklist || "";
           }
+          if (includeUrl && !urlEditedSince) {
+            refreshListsAfterManifest(8, listsAtStart, urlAtStart);
+          }
         } catch (error) {
           networkError.textContent = "Could not save the network filter.";
           if (!includeList) {
             reloadCheckbox(generation);
           }
         }
+      }
+
+      function refreshListsAfterManifest(left, listsAtStart, urlAtStart) {
+        if (left === 0) {
+          return;
+        }
+        setTimeout(async function () {
+          try {
+            const response = await fetch("about:content-filter");
+            const data = await response.json();
+            if (!data.error) {
+              renderNetwork(
+                data,
+                false,
+                checkedLists() === listsAtStart,
+                false,
+                updateUrl.value === urlAtStart,
+              );
+            }
+          } catch (error) {}
+          refreshListsAfterManifest(left - 1, listsAtStart, urlAtStart);
+        }, 3000);
       }
 
       filterEnabled.addEventListener("change", function () {

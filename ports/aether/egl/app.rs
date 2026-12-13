@@ -144,8 +144,8 @@ impl PlatformWindow for EmbeddedPlatformWindow {
         let load_status_changed = Some(new_load_status) != self.current_load_status.get();
         if load_status_changed {
             self.host.notify_load_status_changed(new_load_status);
-            if state.servoshell_preferences.memory_output
-                && matches!(new_load_status, LoadStatus::Complete | LoadStatus::Stopped)
+            if state.servoshell_preferences.memory_output &&
+                matches!(new_load_status, LoadStatus::Complete | LoadStatus::Stopped)
             {
                 #[cfg(all(feature = "tracing", feature = "tracing-hitrace"))]
                 {
@@ -175,11 +175,11 @@ impl PlatformWindow for EmbeddedPlatformWindow {
             }
         }
 
-        title_changed
-            || url_changed
-            || back_forward_changed
-            || bookmark_state_changed
-            || load_status_changed
+        title_changed ||
+            url_changed ||
+            back_forward_changed ||
+            bookmark_state_changed ||
+            load_status_changed
     }
 
     fn request_repaint(&self, window: &ServoShellWindow) {
