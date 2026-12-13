@@ -408,6 +408,7 @@
       const editName = byId("edit-name");
       const editAddress = byId("edit-address");
       const editError = byId("edit-error");
+      const editSave = byId("edit-save");
       const moveDialog = byId("move-dialog");
       const moveFolder = byId("move-folder");
       const deleteDialog = byId("delete-dialog");
@@ -423,6 +424,7 @@
       // Whether the click that ends a drag or a held touch must not open its row.
       let ignoreClick = false;
       let saveEdit = null;
+      let editSession = 0;
       let confirmMove = null;
       let confirmDelete = null;
 
@@ -733,8 +735,7 @@
           const parameters = { action: "update", id: node.id, title: editName.value };
           return request(isFolder(node) ? parameters : { ...parameters, url: editAddress.value });
         };
-        openDialog(editDialog);
-        editName.focus();
+        openEditDialog();
       }
 
       function showNewFolderDialog() {
@@ -748,12 +749,27 @@
             parent: currentFolder ?? "",
             title: editName.value,
           });
+        openEditDialog();
+      }
+
+      function openEditDialog() {
+        editSession += 1;
+        editSave.disabled = false;
         openDialog(editDialog);
         editName.focus();
       }
 
       async function submitEdit() {
+        if (editSave.disabled) {
+          return;
+        }
+        const session = editSession;
+        editSave.disabled = true;
         const error = await saveEdit();
+        if (session !== editSession) {
+          return;
+        }
+        editSave.disabled = false;
         if (error) {
           editError.textContent = error;
         } else {
@@ -935,7 +951,7 @@
       }
 
       byId("new-folder").addEventListener("click", showNewFolderDialog);
-      byId("edit-save").addEventListener("click", submitEdit);
+      editSave.addEventListener("click", submitEdit);
       byId("move-save").addEventListener("click", () => confirmMove());
       byId("delete-confirm").addEventListener("click", () => confirmDelete());
       search.addEventListener("input", render);
