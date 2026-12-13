@@ -568,9 +568,8 @@
         });
         row.append(more);
         row.addEventListener("contextmenu", (event) => {
-          event.preventDefault();
-          if (!press?.touch) {
-            openMenu(itemActions(node), pointRect(event), "left");
+          if (press?.touch) {
+            event.preventDefault();
           }
         });
         if (canDrag) {
