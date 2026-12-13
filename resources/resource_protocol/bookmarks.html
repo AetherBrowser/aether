@@ -419,6 +419,7 @@
       let currentFolder = ROOT;
       // A press on a row, which becomes a drag once it moves.
       let press = null;
+      let renderAfterPress = false;
       // Whether the click that ends a drag or a held touch must not open its row.
       let ignoreClick = false;
       let saveEdit = null;
@@ -594,9 +595,6 @@
         });
         if (canDrag) {
           row.addEventListener("pointerdown", (event) => startPress(event, node, row));
-          row.addEventListener("pointermove", movePress);
-          row.addEventListener("pointerup", endPress);
-          row.addEventListener("pointercancel", cancelPress);
           // Once a touch is held, its moves drag the row instead of scrolling the list.
           row.addEventListener(
             "touchmove",
@@ -612,6 +610,10 @@
       }
 
       function render() {
+        if (press) {
+          renderAfterPress = true;
+          return;
+        }
         if (currentFolder !== ROOT && !findNode(currentFolder)) {
           currentFolder = ROOT;
         }
@@ -817,7 +819,7 @@
 
       // A mouse press drags its row as soon as it moves, a touch only once it is held.
       function startPress(event, node, row) {
-        if (event.button !== 0 || event.target.closest(".more")) {
+        if (press || event.button !== 0 || event.target.closest(".more")) {
           return;
         }
         const touch = event.pointerType === "touch";
@@ -892,6 +894,10 @@
         dragLabel.hidden = true;
         clearDropMarks();
         press = null;
+        if (renderAfterPress) {
+          renderAfterPress = false;
+          render();
+        }
       }
 
       // A folder cannot be dropped on itself or on one of its subfolders.
@@ -933,6 +939,13 @@
       byId("move-save").addEventListener("click", () => confirmMove());
       byId("delete-confirm").addEventListener("click", () => confirmDelete());
       search.addEventListener("input", render);
+      document.addEventListener("pointermove", movePress);
+      document.addEventListener("pointerup", endPress);
+      document.addEventListener("pointercancel", (event) => {
+        if (event.pointerId === press?.pointerId) {
+          cancelPress();
+        }
+      });
       document.addEventListener("click", closeMenu);
       document.addEventListener("contextmenu", (event) => {
         if (!event.defaultPrevented) {
