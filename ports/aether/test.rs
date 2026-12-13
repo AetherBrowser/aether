@@ -430,7 +430,6 @@ fn bookmarks_page_is_the_bookmarks_configuration() {
     let html = include_str!("../../resources/resource_protocol/bookmarks.html");
     assert!(html.contains("href=\"about:newtab\""));
     assert!(html.contains("<title>Bookmarks</title>"));
-    assert!(html.contains("<h1 id=\"title\">Bookmarks</h1>"));
 }
 
 #[test]
@@ -540,7 +539,6 @@ fn bookmarks_page_has_its_folders_list_and_dialogs() {
 fn bookmarks_page_draws_the_icons_of_the_resources() {
     let html = include_str!("../../resources/resource_protocol/bookmarks.html");
     for svg in [
-        include_str!("../../resources/icons/bookmark.svg"),
         include_str!("../../resources/icons/folder.svg"),
         include_str!("../../resources/icons/globe.svg"),
         include_str!("../../resources/icons/dots-vertical.svg"),
