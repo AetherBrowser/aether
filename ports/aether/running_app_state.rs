@@ -307,6 +307,7 @@ fn current_platform_window(url: Url) -> Option<Rc<dyn PlatformWindow>> {
 }
 
 impl RunningAppState {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         servo: Servo,
         servoshell_preferences: ServoShellPreferences,

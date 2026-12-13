@@ -489,7 +489,7 @@ fn ensure_update_url_in_config(config_dir: &Path) {
     let Ok(text) = serde_json::to_string_pretty(&value) else {
         return;
     };
-    let _ = fs::create_dir_all(&config_dir);
+    let _ = fs::create_dir_all(config_dir);
     let _ = write_atomic(&path, format!("{text}\n").as_bytes());
 }
 
@@ -971,10 +971,7 @@ fn publish_fetched(fetched: &FetchedLists) -> Result<Vec<PublishedList>, String>
 }
 
 fn cached_list_ok(path: &Path, expected: &str) -> bool {
-    let Ok(bytes) = fs::read(path) else {
-        return false;
-    };
-    std::str::from_utf8(&bytes).is_ok() && sha256_hex(&bytes).eq_ignore_ascii_case(expected)
+    fs::read_to_string(path).is_ok() && hash_matches(path, expected)
 }
 
 /// A list file lives next to the manifest named in the user config.
