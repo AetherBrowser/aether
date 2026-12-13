@@ -32,6 +32,7 @@ use servo::protocol_handler::{
     ResourceFetchTiming, Response, ResponseBody,
 };
 
+use crate::content_filter::ContentFilterPage;
 use crate::history::HistoryPage;
 use crate::prefs::EXPERIMENTAL_PREFS;
 use crate::protocols::processes::ProcessSampler;
@@ -40,13 +41,15 @@ use crate::protocols::resource::ResourceProtocolHandler;
 pub struct ServoProtocolHandler {
     process_sampler: Mutex<ProcessSampler>,
     history_page: Mutex<HistoryPage>,
+    content_filter: ContentFilterPage,
 }
 
 impl ServoProtocolHandler {
-    pub fn new(history_page: HistoryPage) -> Self {
+    pub fn new(history_page: HistoryPage, content_filter: ContentFilterPage) -> Self {
         Self {
             process_sampler: Mutex::new(ProcessSampler::default()),
             history_page: Mutex::new(history_page),
+            content_filter,
         }
     }
 }
@@ -115,10 +118,7 @@ impl ProtocolHandler for ServoProtocolHandler {
                 if !internal_json_request_is_allowed(request, url.query()) {
                     return forbidden_response();
                 }
-                json_response(
-                    request,
-                    crate::content_filter::handle_content_filter_request(url.query()),
-                )
+                json_response_when_ready(request, self.content_filter.handle_request(url.query()))
             },
 
             "history-data" => {

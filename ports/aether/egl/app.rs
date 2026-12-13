@@ -144,8 +144,8 @@ impl PlatformWindow for EmbeddedPlatformWindow {
         let load_status_changed = Some(new_load_status) != self.current_load_status.get();
         if load_status_changed {
             self.host.notify_load_status_changed(new_load_status);
-            if state.servoshell_preferences.memory_output &&
-                matches!(new_load_status, LoadStatus::Complete | LoadStatus::Stopped)
+            if state.servoshell_preferences.memory_output
+                && matches!(new_load_status, LoadStatus::Complete | LoadStatus::Stopped)
             {
                 #[cfg(all(feature = "tracing", feature = "tracing-hitrace"))]
                 {
@@ -175,11 +175,11 @@ impl PlatformWindow for EmbeddedPlatformWindow {
             }
         }
 
-        title_changed ||
-            url_changed ||
-            back_forward_changed ||
-            bookmark_state_changed ||
-            load_status_changed
+        title_changed
+            || url_changed
+            || back_forward_changed
+            || bookmark_state_changed
+            || load_status_changed
     }
 
     fn request_repaint(&self, window: &ServoShellWindow) {
@@ -323,12 +323,16 @@ impl App {
             init.servoshell_preferences.config_directory.clone(),
             init.servoshell_preferences.search_engines.clone(),
         );
-        crate::content_filter::install_content_filter(init.opts.storage_directory.clone());
+        let (content_filter, content_filter_page) =
+            crate::content_filter::open_content_filter(init.opts.storage_directory.clone());
         let (places, history_page) = open_places(&init.opts, init.event_loop_waker.clone());
         let mut servo_builder = ServoBuilder::default()
             .opts(init.opts)
             .preferences(init.preferences.clone())
-            .protocol_registry(crate::protocols::protocol_registry(history_page))
+            .protocol_registry(crate::protocols::protocol_registry(
+                history_page,
+                content_filter_page,
+            ))
             .event_loop_waker(init.event_loop_waker.clone());
         let servo = servo_builder.build();
         #[cfg(feature = "webxr")]
@@ -348,6 +352,7 @@ impl App {
             user_content_manager,
             init.preferences,
             places,
+            content_filter,
         ));
 
         Rc::new(Self {

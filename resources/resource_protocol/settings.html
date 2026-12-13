@@ -27,7 +27,8 @@
       #add-name,
       #add-url,
       #homepage-url,
-      #blocklist {
+      #blocklist,
+      #filter-update-url {
         width: 100%;
         box-sizing: border-box;
         margin-bottom: 8px;
@@ -226,9 +227,13 @@
             <button type="button" class="primary" id="save-blocklist" disabled>Save</button>
             <h3>Filter lists</h3>
             <p class="hint">
-              Copy the list files into <code id="filter-list-dir">~/.cache/aether/safebrowsing/</code>.
-              A checked list is applied when that file is there.
+              The manifest address is kept in your profile. Lists from it are saved in
+              <code id="filter-list-dir">~/.cache/aether/safebrowsing/</code>
+              and checked for updates every 6 hours.
+              A checked list applies on the next request.
             </p>
+            <label for="filter-update-url">List update URL</label>
+            <input id="filter-update-url" type="url" spellcheck="false" disabled />
             <div id="filter-lists"></div>
           </div>
         </section>
@@ -458,17 +463,19 @@
       let checkboxGeneration = 0;
 
       const filterLists = document.getElementById("filter-lists");
+      const updateUrl = document.getElementById("filter-update-url");
 
       function setNetworkEditable(editable) {
         filterEnabled.disabled = !editable;
         blocklist.disabled = !editable;
+        updateUrl.disabled = !editable;
         saveBlocklist.disabled = !editable;
         for (const box of filterLists.querySelectorAll("input")) {
           box.disabled = !editable;
         }
       }
 
-      function renderNetwork(data, replaceBlocklist, replaceLists, replaceEnabled) {
+      function renderNetwork(data, replaceBlocklist, replaceLists, replaceEnabled, replaceUrl) {
         if (data.directory) {
           document.getElementById("filter-list-dir").textContent = data.directory + "/";
         }
@@ -479,6 +486,9 @@
         if (replaceBlocklist) {
           savedBlocklist = data.blocklist || "";
           blocklist.value = savedBlocklist;
+        }
+        if (replaceUrl) {
+          updateUrl.value = data.updateUrl || "";
         }
         if (replaceLists) {
           filterLists.replaceChildren();
@@ -491,7 +501,7 @@
             box.checked = !!list.enabled;
             box.disabled = !networkReady;
             box.addEventListener("change", function () {
-              saveNetwork(false, true);
+              saveNetwork(false, true, false);
             });
             label.append(box, document.createTextNode(" " + list.name));
             if (!list.present) {
@@ -512,14 +522,41 @@
             return;
           }
           networkError.textContent = "";
-          renderNetwork(data, true, true, checkboxGeneration === 0);
+          renderNetwork(data, true, true, checkboxGeneration === 0, true);
           networkReady = true;
           setNetworkEditable(true);
+          if ((data.lists || []).length === 0) {
+            scheduleListRefresh(1);
+          }
         } catch (error) {
           networkError.textContent = "Could not load the network filter.";
           networkPane.dataset.loaded = "";
           setNetworkEditable(false);
         }
+      }
+
+      function scheduleListRefresh(attempt) {
+        const delay = attempt === 1 ? 3000 : attempt === 2 ? 8000 : 20000;
+        setTimeout(async function () {
+          if (filterLists.childElementCount > 0) {
+            return;
+          }
+          try {
+            const response = await fetch("about:content-filter");
+            const again = await response.json();
+            if (again.error) {
+              return;
+            }
+            renderNetwork(again, false, true, false, false);
+            if ((again.lists || []).length === 0 && attempt < 3) {
+              scheduleListRefresh(attempt + 1);
+            }
+          } catch (error) {
+            if (attempt < 3) {
+              scheduleListRefresh(attempt + 1);
+            }
+          }
+        }, delay);
       }
 
       async function reloadCheckbox(generation) {
@@ -532,7 +569,7 @@
             }
             return;
           }
-          renderNetwork(data, false, false, true);
+          renderNetwork(data, false, false, true, false);
         } catch (error) {
           if (generation === checkboxGeneration) {
             filterEnabled.indeterminate = true;
@@ -549,11 +586,12 @@
 
       let networkSaveQueue = Promise.resolve();
 
-      function saveNetwork(includeList, includeLists) {
+      function saveNetwork(includeList, includeLists, includeUrl) {
         if (!networkReady) {
           return;
         }
         const listAtStart = blocklist.value;
+        const urlAtStart = updateUrl.value;
         const generation = checkboxGeneration;
         const enabledAtStart = filterEnabled.checked;
         const listsAtStart = checkedLists();
@@ -564,14 +602,17 @@
         if (includeLists) {
           query += "&lists=" + encodeURIComponent(listsAtStart);
         }
+        if (includeUrl) {
+          query += "&updateUrl=" + encodeURIComponent(urlAtStart.trim());
+        }
         // Each change is its own request. Running them in order keeps the last
         // click as the stored selection when two boxes change close together.
         networkSaveQueue = networkSaveQueue
-          .then(() => sendNetworkSave(query, includeList, includeLists, listAtStart, listsAtStart, generation, enabledAtStart))
+          .then(() => sendNetworkSave(query, includeList, includeLists, includeUrl, listAtStart, urlAtStart, listsAtStart, generation, enabledAtStart))
           .catch(function () {});
       }
 
-      async function sendNetworkSave(query, includeList, includeLists, listAtStart, listsAtStart, generation, enabledAtStart) {
+      async function sendNetworkSave(query, includeList, includeLists, includeUrl, listAtStart, urlAtStart, listsAtStart, generation, enabledAtStart) {
         try {
           const response = await fetch("about:content-filter?" + query);
           const data = await response.json();
@@ -584,6 +625,7 @@
           }
           networkError.textContent = "";
           const editedSince = blocklist.value !== listAtStart;
+          const urlEditedSince = updateUrl.value !== urlAtStart;
           const listsMoved = includeLists && checkedLists() !== listsAtStart;
           const checkboxMoved = generation !== checkboxGeneration;
           renderNetwork(
@@ -591,6 +633,7 @@
             includeList && !editedSince,
             includeLists && !listsMoved,
             !checkboxMoved && filterEnabled.checked === enabledAtStart,
+            includeUrl && !urlEditedSince,
           );
           if (includeList && !editedSince) {
             savedBlocklist = data.blocklist || "";
@@ -606,10 +649,13 @@
       filterEnabled.addEventListener("change", function () {
         checkboxGeneration += 1;
         filterEnabled.indeterminate = false;
-        saveNetwork(false, false);
+        saveNetwork(false, false, false);
+      });
+      updateUrl.addEventListener("change", function () {
+        saveNetwork(false, false, true);
       });
       document.getElementById("save-blocklist").addEventListener("click", function () {
-        saveNetwork(true, false);
+        saveNetwork(true, false, true);
       });
 
       async function loadAbout() {
