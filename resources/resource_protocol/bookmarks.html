@@ -462,8 +462,15 @@
         message.classList.toggle("error", Boolean(isError));
       }
 
+      let lastRequest = Promise.resolve();
+
       // Returns the error of the request, if any, and shows the tree it answers with.
-      async function request(parameters) {
+      function request(parameters) {
+        lastRequest = lastRequest.then(() => send(parameters));
+        return lastRequest;
+      }
+
+      async function send(parameters) {
         const query = parameters ? `?${new URLSearchParams(parameters)}` : "";
         try {
           const response = await fetch(`about:bookmarks-data${query}`);
