@@ -19,7 +19,7 @@ use servo::{
 };
 use url::Url;
 
-use crate::bookmarks_page::BookmarksPage;
+use crate::bookmarks::BookmarksPage;
 use crate::egl::host_trait::HostTrait;
 use crate::history::open_places;
 use crate::prefs::ServoShellPreferences;

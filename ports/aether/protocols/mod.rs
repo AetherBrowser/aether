@@ -4,7 +4,7 @@
 
 use ::servo::protocol_handler::ProtocolRegistry;
 
-use crate::bookmarks_page::BookmarksPage;
+use crate::bookmarks::BookmarksPage;
 use crate::content_filter::ContentFilterPage;
 use crate::history::HistoryPage;
 
