@@ -5,11 +5,11 @@
 use std::fs;
 use std::future::Future;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -162,9 +162,36 @@ struct FetchedLists {
     url: String,
     manifest: String,
     files: Vec<RemoteFile>,
-    /// Bodies that still need to replace the cached file. Hash-matching
-    /// readable files are omitted.
-    replacements: Vec<(String, Vec<u8>)>,
+    /// Names staged on disk. Bodies are not kept in memory.
+    staged: Vec<String>,
+    stage_dir: PathBuf,
+}
+
+struct FetchError {
+    url: String,
+    message: String,
+}
+
+/// Bumping the generation closes the socket the active download is blocked on.
+struct FetchSlot {
+    generation: AtomicU64,
+    socket: Mutex<Option<TcpStream>>,
+}
+
+impl FetchSlot {
+    fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            socket: Mutex::new(None),
+        }
+    }
+
+    fn bump(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        if let Some(socket) = self.socket.lock().expect("fetch socket").take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
 }
 
 fn run(mut state: FilterState, requests: Receiver<FilterRequest>) {
@@ -174,8 +201,9 @@ fn run(mut state: FilterState, requests: Receiver<FilterRequest>) {
     if state.load_catalog && state.updates {
         state.catalog = read_saved_catalog();
     }
-    let cancel = Arc::new(AtomicBool::new(false));
-    let (done_send, done_recv) = unbounded::<Result<FetchedLists, String>>();
+    let stopping = Arc::new(AtomicBool::new(false));
+    let slot = Arc::new(FetchSlot::new());
+    let (done_send, done_recv) = unbounded::<Result<FetchedLists, FetchError>>();
     let mut next_check = Instant::now();
     let mut scheduled_for = configured_update_url(state.config_dir.as_deref());
     let mut inflight = false;
@@ -186,11 +214,11 @@ fn run(mut state: FilterState, requests: Receiver<FilterRequest>) {
         match requests.try_recv() {
             Ok(request) => {
                 answer_ready(&state, request, &requests);
-                note_url_change(&state, &mut scheduled_for, &mut next_check);
+                supersede_download(&state, &mut scheduled_for, &mut next_check, inflight, &slot);
                 continue;
             },
             Err(TryRecvError::Disconnected) => {
-                finish_download(&cancel, inflight, &done_recv);
+                finish_download(&stopping, &slot, inflight, &done_recv);
                 return;
             },
             Err(TryRecvError::Empty) => {},
@@ -210,18 +238,25 @@ fn run(mut state: FilterState, requests: Receiver<FilterRequest>) {
         select! {
             recv(requests) -> request => {
                 let Ok(request) = request else {
-                    finish_download(&cancel, inflight, &done_recv);
+                    finish_download(&stopping, &slot, inflight, &done_recv);
                     return;
                 };
                 answer_ready(&state, request, &requests);
-                note_url_change(&state, &mut scheduled_for, &mut next_check);
+                supersede_download(&state, &mut scheduled_for, &mut next_check, inflight, &slot);
             },
             recv(done_recv) -> fetched => {
                 inflight = false;
+                if stopping.load(Ordering::Relaxed) {
+                    if let Ok(Ok(fetched)) = &fetched {
+                        discard_stage(fetched);
+                    }
+                    return;
+                }
                 match fetched {
                     Ok(Ok(fetched)) => {
                         let configured = configured_update_url(state.config_dir.as_deref());
                         if fetched.url != configured {
+                            discard_stage(&fetched);
                             scheduled_for = configured;
                             next_check = Instant::now();
                         } else {
@@ -232,6 +267,7 @@ fn run(mut state: FilterState, requests: Receiver<FilterRequest>) {
                                     next_check = next_list_check(state.config_dir.as_deref());
                                 },
                                 Err(error) => {
+                                    discard_stage(&fetched);
                                     log::warn!("Filter lists: {error}");
                                     scheduled_for = fetched.url;
                                     next_check = Instant::now() + Duration::from_secs(RETRY_SECS);
@@ -240,28 +276,32 @@ fn run(mut state: FilterState, requests: Receiver<FilterRequest>) {
                         }
                     },
                     Ok(Err(error)) => {
-                        if cancel.load(Ordering::Relaxed) {
-                            return;
+                        let configured = configured_update_url(state.config_dir.as_deref());
+                        if error.url != configured {
+                            scheduled_for = configured;
+                            next_check = Instant::now();
+                        } else {
+                            log::warn!("Filter lists: {}", error.message);
+                            scheduled_for = error.url;
+                            next_check = Instant::now() + Duration::from_secs(RETRY_SECS);
                         }
-                        log::warn!("Filter lists: {error}");
-                        scheduled_for = configured_update_url(state.config_dir.as_deref());
-                        next_check = Instant::now() + Duration::from_secs(RETRY_SECS);
                     },
                     Err(_) => return,
                 }
             },
             default(wait) => {
-                if inflight || cancel.load(Ordering::Relaxed) {
+                if inflight || stopping.load(Ordering::Relaxed) {
                     continue;
                 }
                 inflight = true;
                 let url = scheduled_for.clone();
                 let sender = done_send.clone();
-                let cancel = Arc::clone(&cancel);
+                let slot = Arc::clone(&slot);
+                let generation = slot.generation.load(Ordering::Relaxed);
                 thread::Builder::new()
                     .name("content-filter-fetch".to_owned())
                     .spawn(move || {
-                        let _ = sender.send(fetch_filter_lists(&url, &cancel));
+                        let _ = sender.send(fetch_filter_lists(&url, &slot, generation));
                     })
                     .expect("Thread spawning failed");
             },
@@ -269,23 +309,35 @@ fn run(mut state: FilterState, requests: Receiver<FilterRequest>) {
     }
 }
 
-/// A failed URL keeps its retry deadline. A different saved URL still runs immediately.
-fn note_url_change(state: &FilterState, scheduled_for: &mut String, next_check: &mut Instant) {
+/// A failed URL keeps its retry deadline. A different saved URL cancels the
+/// download in progress and runs as soon as that socket closes.
+fn supersede_download(
+    state: &FilterState,
+    scheduled_for: &mut String,
+    next_check: &mut Instant,
+    inflight: bool,
+    slot: &FetchSlot,
+) {
     let configured = configured_update_url(state.config_dir.as_deref());
     if configured != *scheduled_for {
         *scheduled_for = configured;
         *next_check = Instant::now();
+        if inflight {
+            slot.bump();
+        }
     }
 }
 
 fn finish_download(
-    cancel: &AtomicBool,
+    stopping: &AtomicBool,
+    slot: &FetchSlot,
     inflight: bool,
-    done: &Receiver<Result<FetchedLists, String>>,
+    done: &Receiver<Result<FetchedLists, FetchError>>,
 ) {
-    cancel.store(true, Ordering::Relaxed);
+    stopping.store(true, Ordering::Relaxed);
+    slot.bump();
     if inflight {
-        let _ = done.recv_timeout(Duration::from_secs(20));
+        let _ = done.recv_timeout(Duration::from_secs(5));
     }
 }
 
@@ -323,8 +375,7 @@ fn answer(state: &FilterState, request: FilterRequest) {
         let blocklist = params
             .iter()
             .find(|(name, _)| name == "blocklist")
-            .map(|(_, value)| value.clone())
-            .unwrap_or_else(|| current.blocklist.clone());
+            .map(|(_, value)| value.clone());
         let menu = menu_catalog(&state.catalog, config_dir);
         let lists = if params.iter().any(|(name, _)| name == "lists") {
             let value = params
@@ -356,7 +407,7 @@ fn answer(state: &FilterState, request: FilterRequest) {
         if let Err(error) = save_settings(
             config_dir,
             enabled,
-            &blocklist,
+            blocklist.as_deref(),
             lists.as_deref(),
             update_url,
             &menu,
@@ -511,7 +562,7 @@ fn https_url(value: &str) -> Result<(), ()> {
 fn save_settings(
     config_dir: &Path,
     enabled: bool,
-    blocklist: &str,
+    blocklist: Option<&str>,
     lists: Option<&[String]>,
     update_url: Option<&str>,
     catalog: &[PublishedList],
@@ -557,12 +608,15 @@ fn save_settings(
     });
     let config_text = serde_json::to_string_pretty(&config).map_err(|error| error.to_string())?;
     let config_bytes = format!("{config_text}\n");
+    let config_path = config_dir.join(CONFIG_FILE);
+    let Some(blocklist) = blocklist else {
+        return write_atomic(&config_path, config_bytes.as_bytes());
+    };
     let mut list = blocklist.replace("\r\n", "\n");
     if !list.is_empty() && !list.ends_with('\n') {
         list.push('\n');
     }
     let list_path = config_dir.join(BLOCKLIST_FILE);
-    let config_path = config_dir.join(CONFIG_FILE);
     let list_unchanged = fs::read(&list_path).is_ok_and(|bytes| bytes == list.as_bytes());
     // Enabling must not become visible before the list it belongs with. A
     // failed second write then leaves the filter off, or already off, instead
@@ -629,10 +683,20 @@ fn cache_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/data/local/tmp"))
 }
 
-/// A managed entry is the cache file for that list, or a legacy bare filename.
+/// The four names the menu used before manifests. A bare `custom.txt` is a
+/// profile-relative file, not one of these.
+fn is_legacy_list_id(name: &str) -> bool {
+    matches!(
+        name,
+        "ads.txt" | "privacy.txt" | "hosts.txt" | "exceptions.txt"
+    )
+}
+
+/// A managed entry is the cache file for that list, or a legacy bare id.
 /// Another path that merely ends with the same filename stays custom.
 fn is_managed_path(path: &str, list_id: &str) -> bool {
-    path == list_id || Path::new(path) == filter_lists_dir().join(list_id)
+    Path::new(path) == filter_lists_dir().join(list_id) ||
+        (path == list_id && is_legacy_list_id(list_id))
 }
 
 fn is_menu_list(path: &str, catalog: &[PublishedList]) -> bool {
@@ -661,7 +725,8 @@ fn menu_catalog(catalog: &[PublishedList], config_dir: &Path) -> Vec<PublishedLi
         if !safe_list_name(name) || menu.iter().any(|list| list.id == name) {
             continue;
         }
-        if is_managed_path(&path, name) {
+        let in_cache = Path::new(&path) == filter_lists_dir().join(name);
+        if in_cache || is_legacy_list_id(&path) {
             let mut label = label_for(name);
             label.push_str(" (removed)");
             menu.push(PublishedList {
@@ -908,51 +973,85 @@ fn wait_before_check(config_dir: Option<&Path>) -> Option<Duration> {
     ))
 }
 
-fn fetch_filter_lists(manifest_url: &str, cancel: &AtomicBool) -> Result<FetchedLists, String> {
+fn fetch_filter_lists(
+    manifest_url: &str,
+    slot: &FetchSlot,
+    generation: u64,
+) -> Result<FetchedLists, FetchError> {
+    let fail = |message: String| FetchError {
+        url: manifest_url.to_owned(),
+        message,
+    };
     let dir = filter_lists_dir();
-    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    let body = https_get(manifest_url, cancel)?;
+    if let Err(error) = fs::create_dir_all(&dir) {
+        return Err(fail(error.to_string()));
+    }
+    let stage_dir = dir.join(format!(".incoming-{generation}"));
+    if let Err(error) = fs::create_dir_all(&stage_dir) {
+        return Err(fail(error.to_string()));
+    }
+    let fetched = fetch_into_stage(manifest_url, slot, generation, &dir, &stage_dir);
+    if fetched.is_err() {
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
+    fetched.map_err(fail)
+}
+
+fn fetch_into_stage(
+    manifest_url: &str,
+    slot: &FetchSlot,
+    generation: u64,
+    dir: &Path,
+    stage_dir: &Path,
+) -> Result<FetchedLists, String> {
+    if slot.generation.load(Ordering::Relaxed) != generation {
+        return Err("update cancelled".to_owned());
+    }
+    let body = https_get(manifest_url, slot, generation)?;
     let text = String::from_utf8(body).map_err(|_| "manifest is not utf-8".to_owned())?;
     let files = parse_manifest(&text)?;
-    let mut replacements = Vec::new();
+    let mut staged = Vec::new();
     for file in &files {
-        if cancel.load(Ordering::Relaxed) {
+        if slot.generation.load(Ordering::Relaxed) != generation {
             return Err("update cancelled".to_owned());
         }
         let path = dir.join(&file.name);
         if cached_list_ok(&path, &file.sha256) {
             continue;
         }
-        let bytes = https_get(&list_url(manifest_url, &file.name)?, cancel)?;
+        let bytes = https_get(&list_url(manifest_url, &file.name)?, slot, generation)?;
         if !sha256_hex(&bytes).eq_ignore_ascii_case(&file.sha256) {
             return Err(format!("{} hash does not match the manifest", file.name));
         }
         if std::str::from_utf8(&bytes).is_err() {
             return Err(format!("{} is not utf-8", file.name));
         }
-        replacements.push((file.name.clone(), bytes));
+        write_atomic(&stage_dir.join(&file.name), &bytes)?;
+        staged.push(file.name.clone());
     }
     Ok(FetchedLists {
         url: manifest_url.to_owned(),
         manifest: text,
         files,
-        replacements,
+        staged,
+        stage_dir: stage_dir.to_owned(),
     })
 }
 
-/// Write every verified body, then the manifest. A failed download never
-/// reaches this, so the live set stays the previous complete generation.
+fn discard_stage(fetched: &FetchedLists) {
+    let _ = fs::remove_dir_all(&fetched.stage_dir);
+}
+
+/// Move every staged file into place, then the manifest. A failed download
+/// never reaches this, so the live set stays the previous complete generation.
 fn publish_fetched(fetched: &FetchedLists) -> Result<Vec<PublishedList>, String> {
     let dir = filter_lists_dir();
     fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    for (name, bytes) in &fetched.replacements {
-        let part = dir.join(format!("{name}.part"));
-        write_atomic(&part, bytes)?;
+    for name in &fetched.staged {
+        fs::rename(fetched.stage_dir.join(name), dir.join(name))
+            .map_err(|error| error.to_string())?;
     }
-    for (name, _) in &fetched.replacements {
-        let part = dir.join(format!("{name}.part"));
-        fs::rename(&part, dir.join(name)).map_err(|error| error.to_string())?;
-    }
+    let _ = fs::remove_dir_all(&fetched.stage_dir);
     write_atomic(&dir.join(MANIFEST_FILE), fetched.manifest.as_bytes())?;
     let recorded = json!({
         "checked_at": unix_now(),
@@ -989,10 +1088,10 @@ fn list_url(manifest: &str, name: &str) -> Result<String, String> {
     Ok(url.to_string())
 }
 
-fn https_get(url: &str, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+fn https_get(url: &str, slot: &FetchSlot, generation: u64) -> Result<Vec<u8>, String> {
     let mut current = url.to_owned();
     for _ in 0..5 {
-        if cancel.load(Ordering::Relaxed) {
+        if slot.generation.load(Ordering::Relaxed) != generation {
             return Err("update cancelled".to_owned());
         }
         let parsed = url::Url::parse(&current).map_err(|error| error.to_string())?;
@@ -1012,7 +1111,7 @@ fn https_get(url: &str, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
             path.push('?');
             path.push_str(query);
         }
-        let response = https_exchange(&host, port, &path, cancel)?;
+        let response = https_exchange(&host, port, &path, slot, generation)?;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             let location = response
                 .location
@@ -1058,7 +1157,8 @@ fn https_exchange(
     host: &str,
     port: u16,
     path: &str,
-    cancel: &AtomicBool,
+    slot: &FetchSlot,
+    generation: u64,
 ) -> Result<HttpResponse, String> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -1078,17 +1178,33 @@ fn https_exchange(
         .map_err(|error| error.to_string())?;
     tcp.set_read_timeout(Some(Duration::from_secs(15))).ok();
     tcp.set_write_timeout(Some(Duration::from_secs(15))).ok();
+    {
+        let mut active = slot.socket.lock().expect("fetch socket");
+        if slot.generation.load(Ordering::Relaxed) != generation {
+            return Err("update cancelled".to_owned());
+        }
+        *active = tcp.try_clone().ok();
+    }
     let mut tls = rustls::Stream::new(&mut connection, &mut tcp);
     let authority = host_header(host, port);
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: Aether\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
-    tls.write_all(request.as_bytes())
-        .map_err(|error| error.to_string())?;
-    read_http_message(&mut tls, cancel)
+    let written = tls.write_all(request.as_bytes());
+    if written.is_err() {
+        let _ = slot.socket.lock().expect("fetch socket").take();
+    }
+    written.map_err(|error| error.to_string())?;
+    let message = read_http_message(&mut tls, slot, generation);
+    let _ = slot.socket.lock().expect("fetch socket").take();
+    message
 }
 
-fn read_http_message(stream: &mut impl Read, cancel: &AtomicBool) -> Result<HttpResponse, String> {
+fn read_http_message(
+    stream: &mut impl Read,
+    slot: &FetchSlot,
+    generation: u64,
+) -> Result<HttpResponse, String> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut scan_from = 0usize;
@@ -1096,7 +1212,7 @@ fn read_http_message(stream: &mut impl Read, cancel: &AtomicBool) -> Result<Http
         if buffer.len() > MAX_HEADER_BYTES {
             return Err("response headers are too large".to_owned());
         }
-        let read = read_some(stream, &mut chunk, cancel)?;
+        let read = read_some(stream, &mut chunk, slot, generation)?;
         if read == 0 {
             return Err("connection closed before the response headers".to_owned());
         }
@@ -1106,7 +1222,11 @@ fn read_http_message(stream: &mut impl Read, cancel: &AtomicBool) -> Result<Http
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
         {
-            break start + position;
+            let header_end = start + position;
+            if header_end + 4 > MAX_HEADER_BYTES {
+                return Err("response headers are too large".to_owned());
+            }
+            break header_end;
         }
         scan_from = buffer.len().saturating_sub(3);
     };
@@ -1138,13 +1258,13 @@ fn read_http_message(stream: &mut impl Read, cancel: &AtomicBool) -> Result<Http
     }
     let mut body = buffer[header_end + 4..].to_vec();
     if chunked {
-        body = read_chunked(stream, body, cancel)?;
+        body = read_chunked(stream, body, slot, generation)?;
     } else if let Some(length) = content_length {
         if length > MAX_DOWNLOAD_BYTES {
             return Err("response is too large".to_owned());
         }
         while body.len() < length {
-            let read = read_some(stream, &mut chunk, cancel)?;
+            let read = read_some(stream, &mut chunk, slot, generation)?;
             if read == 0 {
                 return Err("connection closed before the body finished".to_owned());
             }
@@ -1156,7 +1276,7 @@ fn read_http_message(stream: &mut impl Read, cancel: &AtomicBool) -> Result<Http
         body.truncate(length);
     } else {
         loop {
-            let read = read_some(stream, &mut chunk, cancel)?;
+            let read = read_some(stream, &mut chunk, slot, generation)?;
             if read == 0 {
                 break;
             }
@@ -1176,15 +1296,16 @@ fn read_http_message(stream: &mut impl Read, cancel: &AtomicBool) -> Result<Http
 fn read_some(
     stream: &mut impl Read,
     buffer: &mut [u8],
-    cancel: &AtomicBool,
+    slot: &FetchSlot,
+    generation: u64,
 ) -> Result<usize, String> {
-    if cancel.load(Ordering::Relaxed) {
+    if slot.generation.load(Ordering::Relaxed) != generation {
         return Err("update cancelled".to_owned());
     }
     match stream.read(buffer) {
         Ok(read) => Ok(read),
         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-            read_some(stream, buffer, cancel)
+            read_some(stream, buffer, slot, generation)
         },
         Err(error) => Err(error.to_string()),
     }
@@ -1193,12 +1314,13 @@ fn read_some(
 fn read_chunked(
     stream: &mut impl Read,
     mut pending: Vec<u8>,
-    cancel: &AtomicBool,
+    slot: &FetchSlot,
+    generation: u64,
 ) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     let mut scratch = [0u8; 8192];
     loop {
-        let line = read_chunk_line(stream, &mut pending, &mut scratch, cancel)?;
+        let line = read_chunk_line(stream, &mut pending, &mut scratch, slot, generation)?;
         let size_text = line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_text, 16).map_err(|_| "bad chunk size".to_owned())?;
         if size == 0 {
@@ -1208,7 +1330,7 @@ fn read_chunked(
             return Err("response is too large".to_owned());
         }
         while pending.len() < size + 2 {
-            let read = read_some(stream, &mut scratch, cancel)?;
+            let read = read_some(stream, &mut scratch, slot, generation)?;
             if read == 0 {
                 return Err("connection closed inside a chunk".to_owned());
             }
@@ -1223,7 +1345,8 @@ fn read_chunk_line(
     stream: &mut impl Read,
     pending: &mut Vec<u8>,
     scratch: &mut [u8],
-    cancel: &AtomicBool,
+    slot: &FetchSlot,
+    generation: u64,
 ) -> Result<String, String> {
     loop {
         if let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
@@ -1237,7 +1360,7 @@ fn read_chunk_line(
         if pending.len() > MAX_CHUNK_LINE {
             return Err("chunk line is too long".to_owned());
         }
-        let read = read_some(stream, scratch, cancel)?;
+        let read = read_some(stream, scratch, slot, generation)?;
         if read == 0 {
             return Err("connection closed inside a chunk header".to_owned());
         }
@@ -1292,7 +1415,7 @@ mod tests {
         save_settings(
             &dir,
             true,
-            "ads.example\nhttps://tracker.example/pixel\n",
+            Some("ads.example\nhttps://tracker.example/pixel\n"),
             None,
             None,
             &[],
@@ -1321,7 +1444,7 @@ mod tests {
             ),
         )
         .unwrap();
-        save_settings(&dir, true, "ads.example\n", None, None, &[]).unwrap();
+        save_settings(&dir, true, Some("ads.example\n"), None, None, &[]).unwrap();
         let kept: Value =
             serde_json::from_str(&fs::read_to_string(dir.join(CONFIG_FILE)).unwrap()).unwrap();
         assert_eq!(
@@ -1367,7 +1490,7 @@ mod tests {
         save_settings(
             &dir,
             true,
-            "",
+            Some(""),
             Some(&selected_lists("ads.txt", &catalog).unwrap()),
             None,
             &catalog,
@@ -1449,6 +1572,7 @@ mod tests {
             "ads.txt"
         ));
         assert!(!is_managed_path("/home/user/ads.txt", "ads.txt"));
+        assert!(!is_managed_path("custom.txt", "custom.txt"));
         assert!(accept_update_url("http://lists.example/manifest.json").is_err());
         assert_eq!(
             accept_update_url("  https://lists.example/manifest.json  ").unwrap(),
