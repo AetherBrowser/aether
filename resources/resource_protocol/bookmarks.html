@@ -423,6 +423,7 @@
       let renderAfterPress = false;
       // Whether the click that ends a drag or a held touch must not open its row.
       let ignoreClick = false;
+      let menuTrigger = null;
       let saveEdit = null;
       let editSession = 0;
       let confirmMove = null;
@@ -587,7 +588,7 @@
         more.setAttribute("aria-haspopup", "true");
         more.addEventListener("click", (event) => {
           event.stopPropagation();
-          openMenu(itemActions(node), more.getBoundingClientRect(), "right");
+          openMenu(itemActions(node), more.getBoundingClientRect(), "right", more);
         });
         row.append(more);
         row.addEventListener("contextmenu", (event) => {
@@ -649,7 +650,7 @@
       const pointRect = (event) => new DOMRect(event.clientX, event.clientY, 0, 0);
 
       // Opens the menu below `anchor`, or above it when there is no room, with its `side` edge on the anchor's.
-      function openMenu(actions, anchor, side) {
+      function openMenu(actions, anchor, side, trigger) {
         menu.replaceChildren(
           ...actions.map(([label, action]) => {
             const button = element("button", "", label);
@@ -669,6 +670,8 @@
         const maxLeft = window.innerWidth - menu.offsetWidth - MENU_MARGIN;
         menu.style.top = `${window.scrollY + top}px`;
         menu.style.left = `${window.scrollX + Math.max(MENU_MARGIN, Math.min(left, maxLeft))}px`;
+        menuTrigger = trigger;
+        menu.firstElementChild.focus();
       }
 
       function siblingMove(node, offset) {
@@ -885,7 +888,7 @@
         if (!press || event.pointerId !== press.pointerId) {
           return;
         }
-        const { node, dragging, touch, held, target } = press;
+        const { node, row, dragging, touch, held, target } = press;
         cancelPress();
         if (dragging || (touch && held)) {
           ignoreClick = true;
@@ -897,7 +900,7 @@
             change(target.index === undefined ? parameters : { ...parameters, index: target.index });
           }
         } else if (touch && held) {
-          openMenu(itemActions(node), pointRect(event), "left");
+          openMenu(itemActions(node), pointRect(event), "left", row.querySelector(".more"));
         }
       }
 
@@ -1004,8 +1007,21 @@
         }
       }
 
+      menu.addEventListener("keydown", (event) => {
+        const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+        if (step) {
+          event.preventDefault();
+          const buttons = [...menu.children];
+          const index = buttons.indexOf(document.activeElement);
+          buttons[(index + step + buttons.length) % buttons.length].focus();
+        }
+      });
+
       document.addEventListener("keydown", (event) => {
         if (event.key === "Escape") {
+          if (!menu.hidden && menuTrigger?.isConnected) {
+            menuTrigger.focus();
+          }
           closeMenu();
           cancelPress();
         }
