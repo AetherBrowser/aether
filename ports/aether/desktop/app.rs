@@ -89,14 +89,17 @@ impl App {
             self.servoshell_preferences.config_directory.clone(),
             self.servoshell_preferences.home_settings.clone(),
         );
-        crate::content_filter::install_content_filter(self.opts.storage_directory.clone());
-
+        let (content_filter, content_filter_page) =
+            crate::content_filter::open_content_filter(self.opts.storage_directory.clone());
         let (places, history_page) = open_places(&self.opts, self.waker.clone());
 
         let servo_builder = ServoBuilder::default()
             .opts(self.opts.clone())
             .preferences(self.preferences.clone())
-            .protocol_registry(crate::protocols::protocol_registry(history_page))
+            .protocol_registry(crate::protocols::protocol_registry(
+                history_page,
+                content_filter_page,
+            ))
             .event_loop_waker(self.waker.clone());
 
         let url = self.initial_url.as_url().clone();
@@ -131,6 +134,7 @@ impl App {
             user_content_manager,
             self.preferences.clone(),
             places,
+            content_filter,
             #[cfg(feature = "gamepad")]
             self.event_loop_proxy
                 .clone()

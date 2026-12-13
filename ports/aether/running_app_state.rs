@@ -41,6 +41,7 @@ use servo::{
 use url::Url;
 
 use crate::bookmarks::{Bookmarks, can_bookmark, icon_png};
+use crate::content_filter::ContentFilterService;
 #[cfg(all(
     feature = "gamepad",
     not(any(target_os = "android", target_env = "ohos"))
@@ -248,6 +249,10 @@ pub(crate) struct RunningAppState {
     /// The places database of the profile.
     places: PlacesService,
 
+    /// Owns the content-filter thread. Dropped after Servo, which holds the page handle.
+    #[allow(dead_code)]
+    content_filter: ContentFilterService,
+
     /// The bookmarks of the profile, once the places database has sent them.
     bookmarks: RefCell<Option<Bookmarks>>,
 
@@ -302,6 +307,7 @@ fn current_platform_window(url: Url) -> Option<Rc<dyn PlatformWindow>> {
 }
 
 impl RunningAppState {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         servo: Servo,
         servoshell_preferences: ServoShellPreferences,
@@ -309,6 +315,7 @@ impl RunningAppState {
         user_content_manager: Rc<UserContentManager>,
         default_preferences: Preferences,
         places: PlacesService,
+        content_filter: ContentFilterService,
         #[cfg(all(
             feature = "gamepad",
             not(any(target_os = "android", target_env = "ohos"))
@@ -349,6 +356,7 @@ impl RunningAppState {
             exit_scheduled: Default::default(),
             user_content_manager,
             places,
+            content_filter,
             bookmarks: Default::default(),
             experimental_preferences_enabled,
             accessibility_active: Cell::new(false),
