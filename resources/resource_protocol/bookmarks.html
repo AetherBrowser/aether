@@ -141,6 +141,17 @@
         height: 16px;
       }
 
+      /* The icon files are white. */
+      .symbol {
+        filter: invert(1);
+        opacity: 0.7;
+      }
+
+      .folder[aria-current="page"] .symbol {
+        filter: none;
+        opacity: 1;
+      }
+
       .name {
         padding: 10px 0;
         overflow: hidden;
@@ -279,6 +290,16 @@
         gap: 8px;
       }
 
+      @media (prefers-color-scheme: dark) {
+        .symbol {
+          filter: none;
+        }
+
+        .folder[aria-current="page"] .symbol {
+          filter: invert(1);
+        }
+      }
+
       @media (max-width: 40rem) {
         .layout {
           height: auto;
@@ -357,24 +378,14 @@
     <script>
       const ROOT = null;
       const ROOT_NAME = "Bookmarks bar";
-      const ICON_COLOR = "#7a8691";
       // How far, in pixels, a mouse press moves before it drags its row.
       const DRAG_DISTANCE = 5;
       // How long, in milliseconds, a touch is held before its row can be dragged.
       const LONG_PRESS = 500;
-      // The icons of `resources/icons`, drawn as images, which ignore CSS colors.
       const ICONS = {
-        folder: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
-          <path d="M3 8.2C3 7.07989 3 6.51984 3.21799 6.09202C3.40973 5.71569 3.71569 5.40973 4.09202 5.21799C4.51984 5 5.0799 5 6.2 5H9.67452C10.1637 5 10.4083 5 10.6385 5.05526C10.8425 5.10425 11.0376 5.18506 11.2166 5.29472C11.4184 5.4184 11.5914 5.59135 11.9373 5.93726L12.0627 6.06274C12.4086 6.40865 12.5816 6.5816 12.7834 6.70528C12.9624 6.81494 13.1575 6.89575 13.3615 6.94474C13.5917 7 13.8363 7 14.3255 7H17.8C18.9201 7 19.4802 7 19.908 7.21799C20.2843 7.40973 20.5903 7.71569 20.782 8.09202C21 8.51984 21 9.0799 21 10.2V15.8C21 16.9201 21 17.4802 20.782 17.908C20.5903 18.2843 20.2843 18.5903 19.908 18.782C19.4802 19 18.9201 19 17.8 19H6.2C5.07989 19 4.51984 19 4.09202 18.782C3.71569 18.5903 3.40973 18.2843 3.21799 17.908C3 17.4802 3 16.9201 3 15.8V8.2Z" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>`,
-        globe: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
-          <path d="M3 12H21M3 12C3 16.9706 7.02944 21 12 21M3 12C3 7.02944 7.02944 3 12 3M21 12C21 16.9706 16.9706 21 12 21M21 12C21 7.02944 16.9706 3 12 3M12 21C4.75561 13.08 8.98151 5.7 12 3M12 21C19.2444 13.08 15.0185 5.7 12 3" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>`,
-        more: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
-          <path d="M8 12C9.10457 12 10 12.8954 10 14C10 15.1046 9.10457 16 8 16C6.89543 16 6 15.1046 6 14C6 12.8954 6.89543 12 8 12Z" fill="#ffffff"/>
-          <path d="M8 6C9.10457 6 10 6.89543 10 8C10 9.10457 9.10457 10 8 10C6.89543 10 6 9.10457 6 8C6 6.89543 6.89543 6 8 6Z" fill="#ffffff"/>
-          <path d="M10 2C10 0.89543 9.10457 -4.82823e-08 8 0C6.89543 4.82823e-08 6 0.895431 6 2C6 3.10457 6.89543 4 8 4C9.10457 4 10 3.10457 10 2Z" fill="#ffffff"/>
-        </svg>`,
+        folder: "resource:///icons/folder.svg",
+        globe: "resource:///icons/globe.svg",
+        more: "resource:///icons/dots-vertical.svg",
       };
 
       const byId = (id) => document.getElementById(id);
@@ -483,28 +494,24 @@
         return node;
       }
 
-      const iconUrls = new Map();
-
-      // An image of an icon, whose URL stays the same so that a new render reuses the decoded image.
-      function svgIcon(name, color = ICON_COLOR) {
-        const key = `${name} ${color}`;
-        if (!iconUrls.has(key)) {
-          const svg = ICONS[name].replaceAll("#ffffff", color);
-          iconUrls.set(key, `data:image/svg+xml,${encodeURIComponent(svg)}`);
-        }
-        const image = element("img", "icon");
-        image.src = iconUrls.get(key);
-        image.alt = "";
+      function iconImage(name, alt = "") {
+        const image = element("img", "icon symbol");
+        image.src = ICONS[name];
+        image.alt = alt;
         return image;
       }
 
       function nodeIcon(node) {
+        if (isFolder(node)) {
+          return iconImage("folder", "Folder");
+        }
+        const alt = hostOf(node.url);
         if (!node.icon) {
-          return svgIcon(isFolder(node) ? "folder" : "globe");
+          return iconImage("globe", alt);
         }
         const image = element("img", "icon");
         image.src = node.icon;
-        image.alt = "";
+        image.alt = alt;
         return image;
       }
 
@@ -514,7 +521,7 @@
         button.dataset.folder = id === ROOT ? "" : id;
         button.style.paddingLeft = `${12 + depth * 16}px`;
         const current = id === currentFolder && !search.value;
-        button.append(svgIcon("folder", current ? onAccent : ICON_COLOR), element("span", "", name));
+        button.append(iconImage("folder"), element("span", "", name));
         if (current) {
           button.setAttribute("aria-current", "page");
         }
@@ -559,7 +566,7 @@
         }
         const more = element("button", "more");
         more.type = "button";
-        more.append(svgIcon("more"));
+        more.append(iconImage("more"));
         more.setAttribute("aria-label", `Actions for ${nameOf(node)}`);
         more.setAttribute("aria-haspopup", "true");
         more.addEventListener("click", (event) => {
@@ -898,8 +905,6 @@
         };
       }
 
-      const style = getComputedStyle(document.documentElement);
-      const onAccent = style.getPropertyValue("--on-accent").trim() || "#ffffff";
       byId("new-folder").addEventListener("click", showNewFolderDialog);
       byId("edit-save").addEventListener("click", submitEdit);
       byId("move-save").addEventListener("click", () => confirmMove());

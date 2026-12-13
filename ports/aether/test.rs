@@ -535,37 +535,22 @@ fn bookmarks_page_has_its_folders_list_and_dialogs() {
     assert!(html.contains("setPointerCapture"));
 }
 
-#[test]
-fn bookmarks_page_draws_the_icons_of_the_resources() {
-    let html = include_str!("../../resources/resource_protocol/bookmarks.html");
-    for svg in [
-        include_str!("../../resources/icons/folder.svg"),
-        include_str!("../../resources/icons/globe.svg"),
-        include_str!("../../resources/icons/dots-vertical.svg"),
-    ] {
-        let shapes = svg
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.starts_with("<path") || line.starts_with("<circle"));
-        for shape in shapes {
-            assert!(html.contains(shape), "{shape}");
-        }
-    }
-}
-
 /// Android embeds the files of its pages instead of reading the resources directory.
 #[test]
-fn android_serves_the_style_sheets_of_the_bookmarks_page() {
+fn every_file_of_the_bookmarks_page_is_served() {
     let html = include_str!("../../resources/resource_protocol/bookmarks.html");
     let android = include_str!("resources/mod.rs");
-    let sheets: Vec<_> = html
-        .split("<link rel=\"stylesheet\" href=\"resource:///")
+    let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/resource_protocol");
+    let files: Vec<_> = html
+        .split("resource:///")
         .skip(1)
         .filter_map(|rest| rest.split('"').next())
         .collect();
-    assert!(!sheets.is_empty());
-    for sheet in sheets {
-        assert!(android.contains(&format!("\"{sheet}\"")), "{sheet}");
+    assert!(files.iter().any(|file| file.starts_with("style/")));
+    assert!(files.iter().any(|file| file.starts_with("icons/")));
+    for file in files {
+        assert!(resources.join(file).is_file(), "{file}");
+        assert!(android.contains(&format!("\"{file}\"")), "{file}");
     }
 }
 
