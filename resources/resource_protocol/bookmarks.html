@@ -680,29 +680,39 @@
         if (isFolder(node)) {
           actions.push([
             "Open",
-            () => {
-              currentFolder = node.id;
+            (folder) => {
+              currentFolder = folder.id;
               search.value = "";
               render();
             },
           ]);
-          actions.push(["Rename…", () => showEditDialog(node)]);
+          actions.push(["Rename…", showEditDialog]);
         } else {
-          actions.push(["Open", () => (location.href = node.url)]);
+          actions.push(["Open", (bookmark) => (location.href = bookmark.url)]);
           if (canOpenTabs) {
-            actions.push(["Open in new tab", () => window.open(node.url, "_blank")]);
+            actions.push(["Open in new tab", (bookmark) => window.open(bookmark.url, "_blank")]);
           }
-          actions.push(["Edit…", () => showEditDialog(node)]);
+          actions.push(["Edit…", showEditDialog]);
         }
-        actions.push(["Move to…", () => showMoveDialog(node)]);
+        actions.push(["Move to…", showMoveDialog]);
         if (index > 0) {
-          actions.push(["Move up", () => siblingMove(node, -1)]);
+          actions.push(["Move up", (current) => siblingMove(current, -1)]);
         }
         if (index < siblings.length - 1) {
-          actions.push(["Move down", () => siblingMove(node, 1)]);
+          actions.push(["Move down", (current) => siblingMove(current, 1)]);
         }
-        actions.push([isFolder(node) ? "Delete…" : "Delete", () => showDeleteDialog(node)]);
-        return actions;
+        actions.push([isFolder(node) ? "Delete…" : "Delete", showDeleteDialog]);
+        return actions.map(([label, action]) => [
+          label,
+          () => {
+            const current = findNode(node.id);
+            if (current) {
+              action(current);
+            } else {
+              showMessage("This bookmark no longer exists.", true);
+            }
+          },
+        ]);
       }
 
       function openDialog(dialog) {
