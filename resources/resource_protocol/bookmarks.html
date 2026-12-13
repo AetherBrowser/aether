@@ -18,7 +18,7 @@
         box-sizing: border-box;
         width: 100%;
         margin: 2px 0;
-        padding: 8px 12px;
+        padding: 8px 12px 8px calc(12px + var(--depth) * 16px);
         border: 0;
         border-radius: 6px;
         background: none;
@@ -382,6 +382,12 @@
       const DRAG_DISTANCE = 5;
       // How long, in milliseconds, a touch is held before its row can be dragged.
       const LONG_PRESS = 500;
+      // The part of a folder row, at its top and at its bottom, where a drop goes beside the folder.
+      const FOLDER_EDGE = 0.25;
+      // The distance, in pixels, from the pointer to the label of the dragged row.
+      const DRAG_LABEL_OFFSET = 12;
+      // The space, in pixels, between a menu and its anchor or the edges of the window.
+      const MENU_MARGIN = 4;
       const ICONS = {
         folder: "resource:///icons/folder.svg",
         globe: "resource:///icons/globe.svg",
@@ -519,7 +525,7 @@
         const button = element("button", "folder");
         button.type = "button";
         button.dataset.folder = id === ROOT ? "" : id;
-        button.style.paddingLeft = `${12 + depth * 16}px`;
+        button.style.setProperty("--depth", depth);
         const current = id === currentFolder && !search.value;
         button.append(iconImage("folder"), element("span", "", name));
         if (current) {
@@ -644,14 +650,14 @@
         );
         menu.hidden = false;
         const left = side === "right" ? anchor.right - menu.offsetWidth : anchor.left;
-        const below = anchor.bottom + 4;
+        const below = anchor.bottom + MENU_MARGIN;
         const top =
           below + menu.offsetHeight > window.innerHeight
-            ? Math.max(4, anchor.top - menu.offsetHeight - 4)
+            ? Math.max(MENU_MARGIN, anchor.top - menu.offsetHeight - MENU_MARGIN)
             : below;
-        const maxLeft = window.innerWidth - menu.offsetWidth - 4;
+        const maxLeft = window.innerWidth - menu.offsetWidth - MENU_MARGIN;
         menu.style.top = `${window.scrollY + top}px`;
-        menu.style.left = `${window.scrollX + Math.max(4, Math.min(left, maxLeft))}px`;
+        menu.style.left = `${window.scrollX + Math.max(MENU_MARGIN, Math.min(left, maxLeft))}px`;
       }
 
       function siblingMove(node, offset) {
@@ -788,8 +794,8 @@
       }
 
       function moveDragLabel(event) {
-        dragLabel.style.left = `${event.clientX + 12}px`;
-        dragLabel.style.top = `${event.clientY + 12}px`;
+        dragLabel.style.left = `${event.clientX + DRAG_LABEL_OFFSET}px`;
+        dragLabel.style.top = `${event.clientY + DRAG_LABEL_OFFSET}px`;
       }
 
       // A mouse press drags its row as soon as it moves, a touch only once it is held.
@@ -890,7 +896,7 @@
         const node = findNode(Number(row.dataset.id));
         const rect = row.getBoundingClientRect();
         const ratio = (event.clientY - rect.top) / rect.height;
-        if (isFolder(node) && ratio > 0.25 && ratio < 0.75) {
+        if (isFolder(node) && ratio > FOLDER_EDGE && ratio < 1 - FOLDER_EDGE) {
           return canDropInto(node.id)
             ? { element: row, parent: node.id, mark: "drop-into" }
             : null;
