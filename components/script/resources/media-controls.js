@@ -262,7 +262,10 @@
       this.scrubbing = false;
       this.lastScrubSeek = 0;
       if (!this.isAudioOnly) {
-        this.controlEvents.push({ el: this.elements.fullscreenSwitch, type: "click" });
+        this.controlEvents.push(
+          { el: this.elements.fullscreenSwitch, type: "click" },
+          { el: this.elements.fullscreenSwitch, type: "keydown" }
+        );
       }
 
       this.controlEvents.forEach(({ el, type }) => {
@@ -498,7 +501,18 @@
           setTimeout(() => this.endScrub(), 0);
           break;
         case "keydown":
-          this.scrubWithKey(event);
+          switch (event.currentTarget) {
+            case this.elements.scrubber:
+              this.scrubWithKey(event);
+              break;
+            // Servo marks the click of Enter or Space as untrusted, which is dropped.
+            case this.elements.fullscreenSwitch:
+              if (event.key == "Enter" || event.key == " ") {
+                event.preventDefault();
+                this.toggleFullscreen();
+              }
+              break;
+          }
           break;
         default:
           throw new Error(`Unknown event ${event.type}`);

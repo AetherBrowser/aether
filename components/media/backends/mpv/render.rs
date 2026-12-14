@@ -13,7 +13,7 @@ use servo_base::generic_channel::GenericCallback;
 use servo_media_player::PlayerEvent;
 use servo_media_player::video::{Buffer, VideoFrame, VideoFrameData, VideoFrameRenderer};
 
-use crate::handle::{MpvError, MpvHandle, RenderContext};
+use crate::handle::{MpvError, MpvHandle, RENDER_ROOM, RenderContext};
 
 /// The display size of the video, written by the thread that reads mpv's events and read
 /// by the render thread, which may not read mpv's properties itself (render.h).
@@ -120,10 +120,6 @@ const MAX_FRAME_SIDE: u32 = 16384;
 /// Servo and WebRender each hold the frame shown: a third buffer is free for the next one.
 const POOLED_BUFFERS: usize = 3;
 
-/// libswscale writes up to 32 bytes past the last line when it converts without scaling a
-/// line that is not a multiple of 64 bytes (`sws-fast`, FFmpeg 9).
-const OVERRUN: usize = 64;
-
 /// Reuses the pixel buffers of frames once nothing holds them: a 1080p frame is 8 MB.
 #[derive(Default)]
 struct BufferPool(Vec<Arc<Vec<u8>>>);
@@ -133,14 +129,14 @@ fn render_padded<E>(
     len: usize,
     render: impl FnOnce(&mut [u8]) -> Result<(), E>,
 ) -> Result<(), E> {
-    pixels.resize(len + OVERRUN, 0);
+    pixels.resize(len + RENDER_ROOM, 0);
     let rendered = render(pixels);
     pixels.truncate(len);
     rendered
 }
 
 fn new_buffer(len: usize) -> Vec<u8> {
-    let mut pixels = Vec::with_capacity(len + OVERRUN);
+    let mut pixels = Vec::with_capacity(len + RENDER_ROOM);
     pixels.resize(len, 0);
     pixels
 }
@@ -202,7 +198,14 @@ fn render_frames(
             continue;
         }
         if width > MAX_FRAME_SIDE || height > MAX_FRAME_SIDE {
-            warn!("MPV backend: cannot render video frames of {width}x{height}");
+            if rendered_size != Some((width, height)) {
+                warn!("MPV backend: cannot render video frames of {width}x{height}");
+            }
+            if let Err(error) = context.skip_frame() {
+                warn!("MPV backend: cannot skip a video frame: {error}");
+            }
+            frame_due = false;
+            rendered_size = Some((width, height));
             continue;
         }
         let len = width as usize * height as usize * 4;

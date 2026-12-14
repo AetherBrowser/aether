@@ -18,6 +18,11 @@ use crate::stream::{ReadResult, StreamBridge};
 /// Major version of the client API that `ffi.rs` is written against.
 const SUPPORTED_API_MAJOR: u32 = 2;
 
+/// The bytes a buffer needs after a frame rendered by [`RenderContext::render_bgr0`]:
+/// libswscale writes up to 32 bytes past the last line when it converts without scaling a
+/// line that is not a multiple of 64 bytes (`sws-fast`, FFmpeg 9).
+pub const RENDER_ROOM: usize = 64;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MpvError {
     /// A libmpv call returned a negative `mpv_error` code.
@@ -652,7 +657,7 @@ impl RenderContext {
 
     /// Renders the current video frame, scaled to `width` × `height`, into `pixels` as
     /// `bgr0`: 4 bytes per pixel, rows without padding. libmpv leaves the fourth byte of
-    /// each pixel unspecified.
+    /// each pixel unspecified. `pixels` must have [`RENDER_ROOM`] bytes after the frame.
     ///
     /// Blocks until the frame is due, which keeps video in sync with audio.
     pub fn render_bgr0(
@@ -669,9 +674,12 @@ impl RenderContext {
         if width == 0 || height == 0 {
             return Err(MpvError::InvalidRenderTarget("the size is empty"));
         }
-        let mut stride = width as usize * 4;
+        let Some(mut stride) = (width as usize).checked_mul(4) else {
+            return Err(MpvError::InvalidRenderTarget("the buffer is too small"));
+        };
         if stride
             .checked_mul(height as usize)
+            .and_then(|len| len.checked_add(RENDER_ROOM))
             .is_none_or(|len| pixels.len() < len)
         {
             return Err(MpvError::InvalidRenderTarget("the buffer is too small"));
@@ -709,6 +717,26 @@ impl RenderContext {
         check(
             unsafe { ffi::mpv_render_context_render(self.ctx.as_ptr(), params.as_mut_ptr()) },
             || format!("mpv_render_context_render({width}x{height} bgr0)"),
+        )
+    }
+
+    /// Consumes the current video frame without rendering it, as libmpv otherwise waits for
+    /// it to be rendered.
+    pub fn skip_frame(&mut self) -> Result<(), MpvError> {
+        let mut skip: c_int = 1;
+        let mut params = [
+            ffi::mpv_render_param {
+                type_: ffi::MPV_RENDER_PARAM_SKIP_RENDERING,
+                data: (&raw mut skip).cast(),
+            },
+            ffi::mpv_render_param {
+                type_: ffi::MPV_RENDER_PARAM_INVALID,
+                data: ptr::null_mut(),
+            },
+        ];
+        check(
+            unsafe { ffi::mpv_render_context_render(self.ctx.as_ptr(), params.as_mut_ptr()) },
+            || "mpv_render_context_render(skip)".to_owned(),
         )
     }
 }
@@ -993,9 +1021,9 @@ mod tests {
         load_green_video(&handle);
         wait_until("a video frame", || render.update());
 
-        let mut pixels = vec![0; 2 * 2 * 4];
+        let mut pixels = vec![0; 2 * 2 * 4 + RENDER_ROOM];
         render.render_bgr0(2, 2, &mut pixels).unwrap();
-        for pixel in pixels.chunks(4) {
+        for pixel in pixels[..2 * 2 * 4].chunks(4) {
             let [blue, green, red, _] = pixel else {
                 unreachable!()
             };
@@ -1044,9 +1072,9 @@ mod tests {
                 break;
             }
         }
-        let mut pixels = vec![0; 2 * 2 * 4];
+        let mut pixels = vec![0; 2 * 2 * 4 + RENDER_ROOM];
         render.render_bgr0(2, 2, &mut pixels).unwrap();
-        assert!(pixels.chunks(4).all(|pixel| pixel[1] > 100));
+        assert!(pixels[..2 * 2 * 4].chunks(4).all(|pixel| pixel[1] > 100));
     }
 
     #[test]
@@ -1075,17 +1103,27 @@ mod tests {
         let mut render = RenderContext::new(handle.clone(), || panic!("update callback")).unwrap();
         load_green_video(&handle);
         wait_until("a video frame", || render.update());
-        let mut pixels = vec![0; 2 * 2 * 4];
+        let mut pixels = vec![0; 2 * 2 * 4 + RENDER_ROOM];
         render.render_bgr0(2, 2, &mut pixels).unwrap();
+    }
+
+    #[test]
+    fn video_frames_can_be_skipped() {
+        let handle = video_handle();
+        let mut render = RenderContext::new(handle.clone(), || {}).unwrap();
+        load_green_video(&handle);
+        wait_until("a video frame", || render.update());
+        render.skip_frame().unwrap();
     }
 
     #[test]
     fn invalid_render_targets_are_refused() {
         let mut render = RenderContext::new(video_handle(), || {}).unwrap();
-        let mut pixels = vec![0; 2 * 2 * 4];
+        let mut pixels = vec![0; 2 * 2 * 4 + RENDER_ROOM];
         for (width, height, reason) in [
             (0, 2, "the size is empty"),
             (3, 2, "the buffer is too small"),
+            (2, 2 + RENDER_ROOM as u32 / 8, "the buffer is too small"),
             (u32::MAX, 1, "the size does not fit a C int"),
         ] {
             assert_eq!(
