@@ -44,7 +44,6 @@
   function generateMarkup(isAudioOnly) {
     return `
       <button id="play-pause-button" class="button playPauseButton" paused="true"></button>
-      ${isAudioOnly ? "" : '<button id="stop-button" class="button stopButton" aria-label="Stop"></button>'}
       <div id="scrubber-stack" class="scrubberStack">
         <div class="progressStack">
           <progress id="buffer-bar" class="bufferBar" value="0" max="100"></progress>
@@ -169,9 +168,8 @@
         "volume-level",
         "playback-rate"
       ];
-      // Audio controls are narrower: only videos have a stop button.
       if (!this.isAudioOnly) {
-        elementNames.push("stop-button", "fullscreen-switch");
+        elementNames.push("fullscreen-switch");
       }
 
       // Import elements.
@@ -264,10 +262,7 @@
       this.scrubbing = false;
       this.lastScrubSeek = 0;
       if (!this.isAudioOnly) {
-        this.controlEvents.push(
-          { el: this.elements.stopButton, type: "click" },
-          { el: this.elements.fullscreenSwitch, type: "click" }
-        );
+        this.controlEvents.push({ el: this.elements.fullscreenSwitch, type: "click" });
       }
 
       this.controlEvents.forEach(({ el, type }) => {
@@ -468,9 +463,6 @@
             case this.elements.playPauseButton:
               this.playOrPause();
               break;
-            case this.elements.stopButton:
-              this.stopPlayback();
-              break;
             case this.elements.muteButton:
               this.toggleMuted();
               break;
@@ -556,13 +548,6 @@
         default:
           throw new Error(`Invalid state ${this.state}`);
       }
-    }
-
-    // Not named stop(): every state transition becomes a method of the same name.
-    stopPlayback() {
-      this.scrubbing = false;
-      this.media.pause();
-      this.media.currentTime = 0;
     }
 
     scrub() {
