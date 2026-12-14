@@ -430,7 +430,6 @@ fn bookmarks_page_is_the_bookmarks_configuration() {
     let html = include_str!("../../resources/resource_protocol/bookmarks.html");
     assert!(html.contains("href=\"about:newtab\""));
     assert!(html.contains("<title>Bookmarks</title>"));
-    assert!(html.contains("<h2>Bookmarks</h2>"));
 }
 
 #[test]
@@ -522,6 +521,37 @@ fn history_page_has_its_settings_and_a_delete_dialog() {
     assert!(html.contains("<option value=\"90\">3 months</option>"));
     assert!(html.contains("<dialog id=\"delete-dialog\""));
     assert!(html.contains("value=\"all\" /><span>All time</span>"));
+}
+
+#[test]
+fn bookmarks_page_has_its_folders_list_and_dialogs() {
+    let html = include_str!("../../resources/resource_protocol/bookmarks.html");
+    assert!(html.contains("about:bookmarks-data"));
+    assert!(html.contains("id=\"folders\""));
+    assert!(html.contains("id=\"items\""));
+    assert!(html.contains("<dialog id=\"edit-dialog\""));
+    assert!(html.contains("<dialog id=\"move-dialog\""));
+    assert!(html.contains("<dialog id=\"delete-dialog\""));
+    assert!(html.contains("setPointerCapture"));
+}
+
+/// Android embeds the files of its pages instead of reading the resources directory.
+#[test]
+fn every_file_of_the_bookmarks_page_is_served() {
+    let html = include_str!("../../resources/resource_protocol/bookmarks.html");
+    let android = include_str!("resources/mod.rs");
+    let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/resource_protocol");
+    let files: Vec<_> = html
+        .split("resource:///")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert!(files.iter().any(|file| file.starts_with("style/")));
+    assert!(files.iter().any(|file| file.starts_with("icons/")));
+    for file in files {
+        assert!(resources.join(file).is_file(), "{file}");
+        assert!(android.contains(&format!("\"{file}\"")), "{file}");
+    }
 }
 
 #[test]
