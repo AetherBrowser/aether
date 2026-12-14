@@ -19,6 +19,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::WindowId;
 
 use super::event_loop::AppEvent;
+use crate::bookmarks::BookmarksPage;
 use crate::desktop::event_loop::ServoShellEventLoop;
 use crate::desktop::headed_window::HeadedWindow;
 use crate::desktop::headless_window::HeadlessWindow;
@@ -99,6 +100,7 @@ impl App {
             .protocol_registry(crate::protocols::protocol_registry(
                 history_page,
                 content_filter_page,
+                BookmarksPage::new(places.bookmarks_editor(), true),
             ))
             .event_loop_waker(self.waker.clone());
 
