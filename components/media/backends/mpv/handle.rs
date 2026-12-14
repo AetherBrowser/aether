@@ -269,6 +269,12 @@ impl MpvHandle {
     /// Creates an mpv instance, applies `options` (which must include everything that is
     /// only read at initialization time) and initializes it.
     pub fn new(options: &[(&str, &str)]) -> Result<MpvHandle, MpvError> {
+        Self::with_optional(options, crate::OPTIONAL_OPTIONS)
+    }
+
+    /// Like `new`, but the options named in `optional` are skipped if libmpv does not know
+    /// them.
+    fn with_optional(options: &[(&str, &str)], optional: &[&str]) -> Result<MpvHandle, MpvError> {
         let (major, minor) = client_api_version();
         if major != SUPPORTED_API_MAJOR {
             return Err(MpvError::UnsupportedApi { major, minor });
@@ -283,7 +289,13 @@ impl MpvHandle {
             _stream_bridge: OnceLock::new(),
         };
         for (name, value) in options {
-            handle.set_option(name, value)?;
+            match handle.set_option(name, value) {
+                Err(MpvError::Api {
+                    code: ffi::MPV_ERROR_OPTION_NOT_FOUND,
+                    ..
+                }) if optional.contains(name) => {},
+                result => result?,
+            }
         }
         check(unsafe { ffi::mpv_initialize(handle.ctx.as_ptr()) }, || {
             "mpv_initialize".to_owned()
@@ -792,6 +804,11 @@ mod tests {
     #[test]
     fn handles_are_created_and_destroyed() {
         drop(MpvHandle::new(&[("ao", "null"), ("vid", "no")]).unwrap());
+    }
+
+    #[test]
+    fn optional_options_unknown_to_libmpv_are_skipped() {
+        assert!(MpvHandle::with_optional(&[("not-an-option", "1")], &["not-an-option"]).is_ok());
     }
 
     #[test]
