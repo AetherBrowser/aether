@@ -2,9 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Renders the video of a player's libmpv instance in memory, frame after frame, and
-//! hands the frames to its media element.
-
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
@@ -546,7 +543,6 @@ mod tests {
         }
     }
 
-    /// Keeps only the last frame, as Servo does.
     #[derive(Default, MallocSizeOf)]
     struct LastFrame {
         frame: Option<VideoFrame>,
