@@ -4,19 +4,23 @@
 
 use std::cell::{Cell, OnceCell};
 use std::ops::{Deref, Range};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use log::warn;
+use malloc_size_of_derive::MallocSizeOf;
 use servo_base::generic_channel::{self, GenericCallback, GenericReceiver, TryReceiveError};
 use servo_media::MediaInstanceError;
-use servo_media_player::{Player, PlayerError, PlayerEvent, SeekLock, SeekLockMsg};
+use servo_media_player::video::VideoFrameRenderer;
+use servo_media_player::{PlaybackState, Player, PlayerError, PlayerEvent, SeekLock, SeekLockMsg};
 use servo_media_streams::registry::MediaStreamId;
 use servo_media_traits::{ClientContextId, MediaInstance};
 
 use crate::Instances;
 use crate::events::EventThread;
 use crate::handle::{MpvError, MpvHandle, Node};
+use crate::render::{RenderThread, VideoSize};
 use crate::stream::{BridgeObserver, SeekReply, StreamBridge};
 
 const DEFAULT_PAUSED: bool = true;
@@ -33,21 +37,27 @@ const SEEK_ANSWER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// first bytes of the media, so a media element that never loads costs no mpv threads.
 /// Operations that are not wired to libmpv yet report a `PlayerError::Backend` instead of
 /// silently succeeding.
+#[derive(MallocSizeOf)]
 pub struct MpvPlayer {
     id: usize,
     context_id: ClientContextId,
     /// The backend's instance table. Weak so a player never keeps its backend alive.
+    #[ignore_malloc_size_of = "Owned by the backend"]
     instances: Weak<Mutex<Instances>>,
     /// Options of the libmpv instance, read when it gets created.
+    #[ignore_malloc_size_of = "Shared by every player, and only static strings"]
     options: Arc<[(&'static str, &'static str)]>,
     /// Where the events of the libmpv instance go, once it exists.
+    #[ignore_malloc_size_of = "Owned by Servo"]
     sender: GenericCallback<PlayerEvent>,
     /// Where Servo pushes the media, read by libmpv as `aether-media://<id>`.
+    #[ignore_malloc_size_of = "The stream bridge does not report its queued bytes yet"]
     bridge: Arc<StreamBridge>,
     /// Whether libmpv was asked to load the media from the bridge.
     loading: Cell<bool>,
     /// Whether Servo can fetch the media from any offset, so that it can be seeked.
     seekable: Cell<bool>,
+    #[ignore_malloc_size_of = "libmpv allocates outside of the Rust heap"]
     handle: OnceCell<Instance>,
     /// Whether this player was playing when its page got suspended, so `resume` restarts
     /// it. A media paused by the page stays paused when the page is resumed.
@@ -56,6 +66,15 @@ pub struct MpvPlayer {
     muted: Cell<bool>,
     /// The requested HTML volume, applied to libmpv once its instance exists.
     volume: Cell<f64>,
+    /// The requested playback rate, applied to libmpv once its instance exists.
+    playback_rate: Cell<f64>,
+    /// Whether libmpv is paused only because the playback rate is 0, while the media
+    /// element plays. Shared with the event thread, which hides that pause from Servo.
+    #[ignore_malloc_size_of = "A flag shared with the event thread"]
+    paused_for_zero_rate: Arc<AtomicBool>,
+    /// Where the frames go: only `<video>` elements have one, and only they decode video.
+    #[ignore_malloc_size_of = "Owned by Servo"]
+    video_renderer: Option<Weak<Mutex<dyn VideoFrameRenderer>>>,
 }
 
 impl MpvPlayer {
@@ -65,6 +84,7 @@ impl MpvPlayer {
         instances: Weak<Mutex<Instances>>,
         options: Arc<[(&'static str, &'static str)]>,
         sender: GenericCallback<PlayerEvent>,
+        video_renderer: Option<Weak<Mutex<dyn VideoFrameRenderer>>>,
     ) -> MpvPlayer {
         // Servo keeps what it fetches until the player asks for it with `NeedData` (its
         // `BufferedDataSource` starts locked), as GStreamer's appsrc does when it starts.
@@ -84,6 +104,9 @@ impl MpvPlayer {
             resume_after_suspend: Cell::new(false),
             muted: Cell::new(DEFAULT_MUTED),
             volume: Cell::new(DEFAULT_VOLUME),
+            playback_rate: Cell::new(DEFAULT_PLAYBACK_RATE),
+            paused_for_zero_rate: Arc::new(AtomicBool::new(false)),
+            video_renderer,
         }
     }
 
@@ -92,7 +115,12 @@ impl MpvPlayer {
         if let Some(handle) = self.handle.get() {
             return Ok(handle);
         }
-        let handle = Arc::new(MpvHandle::new(&self.options).map_err(backend_error)?);
+        let mut options = self.options.to_vec();
+        if self.video_renderer.is_some() {
+            // Overrides `vid=no`: libmpv applies the options in order.
+            options.push(("vid", "auto"));
+        }
+        let handle = Arc::new(MpvHandle::new(&options).map_err(backend_error)?);
         if self.muted.get() != DEFAULT_MUTED {
             handle
                 .set_flag("mute", self.muted.get())
@@ -103,14 +131,63 @@ impl MpvPlayer {
                 .set_double("volume", html_to_mpv_volume(self.volume.get()))
                 .map_err(backend_error)?;
         }
+        // A rate of 0 needs no speed: libmpv starts paused, and `play` keeps it paused.
+        if self.playback_rate.get() != DEFAULT_PLAYBACK_RATE && self.playback_rate.get() > 0.0 {
+            handle
+                .set_double(
+                    "speed",
+                    playback_rate_to_mpv_speed(self.playback_rate.get()),
+                )
+                .map_err(backend_error)?;
+        }
         handle
             .add_stream_protocol(self.bridge.clone())
             .map_err(backend_error)?;
-        let events = EventThread::spawn(&handle, self.sender.clone()).map_err(backend_error)?;
+        // The event thread publishes the size of the video, which the render thread renders
+        // at. Only `<video>` elements get a renderer. Its render context must exist before
+        // the media is loaded, which happens on the first `push_data`.
+        let video_size = Arc::new(VideoSize::default());
+        let render = match &self.video_renderer {
+            Some(renderer) => Some(
+                RenderThread::spawn(
+                    handle.clone(),
+                    video_size.clone(),
+                    renderer.clone(),
+                    self.sender.clone(),
+                )
+                .map_err(backend_error)?,
+            ),
+            None => None,
+        };
+        // Wakes the render thread up when the size changes, so that it renders the current
+        // frame again at the new size.
+        let wake_renderer: Box<dyn Fn() + Send> = match &render {
+            Some(render) => Box::new(render.waker()),
+            None => Box::new(|| {}),
+        };
+        let events = EventThread::spawn(
+            &handle,
+            self.sender.clone(),
+            self.paused_for_zero_rate.clone(),
+            video_size,
+            wake_renderer,
+        )
+        .map_err(backend_error)?;
         Ok(self.handle.get_or_init(|| Instance {
+            _render: render,
             _events: events,
             handle,
         }))
+    }
+
+    /// Ends the pause of a zero playback rate, when the media element pauses. libmpv is
+    /// already paused, so it reports no change: tell Servo.
+    fn end_zero_rate_pause(&self) {
+        if self.paused_for_zero_rate.swap(false, Ordering::AcqRel) {
+            let _ = self
+                .sender
+                .send(PlayerEvent::StateChanged(PlaybackState::Paused));
+        }
     }
 }
 
@@ -196,8 +273,11 @@ impl BridgeObserver for Notifier {
 
 /// A libmpv instance with the thread that forwards its events.
 struct Instance {
-    /// Only kept for its `Drop`. Declared first so the thread is stopped and joined
-    /// before `handle` is released, which destroys the instance.
+    /// Only kept for its `Drop`. Declared first so that rendering stops, and the render
+    /// context is freed, before anything else of the instance goes away.
+    _render: Option<RenderThread>,
+    /// Only kept for its `Drop`. Declared before `handle` so the thread is stopped and
+    /// joined before `handle` is released, which destroys the instance.
     _events: EventThread,
     handle: Arc<MpvHandle>,
 }
@@ -220,6 +300,11 @@ fn mpv_to_html_volume(volume: f64) -> f64 {
     (volume / 100.0).powi(3)
 }
 
+/// Servo accepts playback rates up to 64, while mpv's `speed` goes from 0.01 to 100.
+fn playback_rate_to_mpv_speed(playback_rate: f64) -> f64 {
+    playback_rate.clamp(0.01, 100.0)
+}
+
 fn backend_error(error: MpvError) -> PlayerError {
     PlayerError::Backend(format!("MPV backend: {error}"))
 }
@@ -230,9 +315,18 @@ fn not_implemented(operation: &str) -> PlayerError {
 
 impl Player for MpvPlayer {
     fn play(&self) -> Result<(), PlayerError> {
-        self.handle()?
-            .set_flag("pause", false)
-            .map_err(backend_error)?;
+        let handle = self.handle()?;
+        if self.playback_rate.get() == 0.0 {
+            // The media element plays, but its position does not advance: libmpv stays
+            // paused, so it reports no change.
+            if !self.paused_for_zero_rate.swap(true, Ordering::AcqRel) {
+                let _ = self
+                    .sender
+                    .send(PlayerEvent::StateChanged(PlaybackState::Playing));
+            }
+        } else {
+            handle.set_flag("pause", false).map_err(backend_error)?;
+        }
         self.resume_after_suspend.set(false);
         Ok(())
     }
@@ -241,6 +335,7 @@ impl Player for MpvPlayer {
         self.handle()?
             .set_flag("pause", true)
             .map_err(backend_error)?;
+        self.end_zero_rate_pause();
         self.resume_after_suspend.set(false);
         Ok(())
     }
@@ -250,6 +345,9 @@ impl Player for MpvPlayer {
         let Some(handle) = self.handle.get() else {
             return DEFAULT_PAUSED;
         };
+        if self.paused_for_zero_rate.load(Ordering::Acquire) {
+            return false;
+        }
         handle.get_flag("pause").unwrap_or_else(|error| {
             warn!("MPV backend: cannot read the pause state: {error}");
             DEFAULT_PAUSED
@@ -266,6 +364,7 @@ impl Player for MpvPlayer {
             return Ok(());
         };
         handle.set_flag("pause", true).map_err(backend_error)?;
+        self.end_zero_rate_pause();
         self.resume_after_suspend.set(false);
         // Seeking needs a loaded file. When mpv is idle, pausing is all there is to do.
         if !handle.get_flag("idle-active").map_err(backend_error)? {
@@ -352,12 +451,39 @@ impl Player for MpvPlayer {
         Ok(())
     }
 
-    fn set_playback_rate(&self, _playback_rate: f64) -> Result<(), PlayerError> {
-        Err(not_implemented("set_playback_rate"))
+    fn set_playback_rate(&self, playback_rate: f64) -> Result<(), PlayerError> {
+        // mpv can play backwards (`play-direction=backward`), but it needs the whole media
+        // in its cache, which the bridge does not guarantee.
+        if playback_rate < 0.0 {
+            return Err(PlayerError::Backend(
+                "MPV backend: negative playback rates are not supported".to_owned(),
+            ));
+        }
+        if let Some(handle) = self.handle.get() {
+            if playback_rate > 0.0 {
+                handle
+                    .set_double("speed", playback_rate_to_mpv_speed(playback_rate))
+                    .map_err(backend_error)?;
+            }
+            // At a rate of 0, the media element still plays but does not advance: pause
+            // libmpv without Servo seeing it, and resume once the rate goes back up.
+            if playback_rate == 0.0 {
+                if !handle.get_flag("pause").map_err(backend_error)? {
+                    self.paused_for_zero_rate.store(true, Ordering::Release);
+                    handle.set_flag("pause", true).map_err(backend_error)?;
+                }
+            } else if self.paused_for_zero_rate.load(Ordering::Acquire) {
+                handle.set_flag("pause", false).map_err(backend_error)?;
+                self.paused_for_zero_rate.store(false, Ordering::Release);
+            }
+        }
+        self.playback_rate.set(playback_rate);
+        Ok(())
     }
 
     fn playback_rate(&self) -> f64 {
-        DEFAULT_PLAYBACK_RATE
+        // Not mpv's `speed`, which cannot be 0.
+        self.playback_rate.get()
     }
 
     fn push_data(&self, data: Vec<u8>) -> Result<(), PlayerError> {
@@ -379,7 +505,25 @@ impl Player for MpvPlayer {
     }
 
     fn buffered(&self) -> Vec<Range<f64>> {
-        vec![]
+        let Some(Ok(state)) = self
+            .handle
+            .get()
+            .map(|handle| handle.get_node("demuxer-cache-state"))
+        else {
+            return vec![];
+        };
+        let Some(Node::Array(ranges)) = state.get("seekable-ranges") else {
+            return vec![];
+        };
+        ranges
+            .iter()
+            .filter_map(|range| match (range.get("start"), range.get("end")) {
+                (Some(Node::Double(start)), Some(Node::Double(end))) if start <= end => {
+                    Some(*start..*end)
+                },
+                _ => None,
+            })
+            .collect()
     }
 
     fn set_stream(&self, _stream: &MediaStreamId, _only_stream: bool) -> Result<(), PlayerError> {
@@ -470,6 +614,7 @@ mod tests {
             Weak::new(),
             Arc::from(options),
             GenericCallback::new(|_| {}).unwrap(),
+            None,
         )
     }
 
@@ -487,6 +632,543 @@ mod tests {
         player_with(&options())
     }
 
+    /// Drops every frame.
+    #[derive(MallocSizeOf)]
+    struct NoFrames;
+
+    impl VideoFrameRenderer for NoFrames {
+        fn render(&mut self, _frame: servo_media_player::video::VideoFrame) {}
+    }
+
+    /// A player for a `<video>` element, whose renderer is kept alive by the returned `Arc`.
+    fn video_player() -> (MpvPlayer, Arc<Mutex<dyn VideoFrameRenderer>>) {
+        let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = Arc::new(Mutex::new(NoFrames));
+        let player = MpvPlayer::new(
+            0,
+            ClientContextId::build(1, 1),
+            Weak::new(),
+            Arc::from(options()),
+            GenericCallback::new(|_| {}).unwrap(),
+            Some(Arc::downgrade(&renderer)),
+        );
+        (player, renderer)
+    }
+
+    /// Whether the instance of `player` already has a render context: render.h allows
+    /// only one per instance.
+    fn has_render_context(player: &MpvPlayer) -> bool {
+        player.handle().unwrap();
+        let handle = player.handle.get().unwrap().handle.clone();
+        crate::handle::RenderContext::new(handle, || {}).is_err()
+    }
+
+    #[test]
+    fn audio_players_do_not_decode_video() {
+        let player = player_with(&options());
+        assert!(!has_render_context(&player));
+        assert_eq!(
+            player.handle().unwrap().get_node("options/vid"),
+            Ok(Node::Flag(false))
+        );
+    }
+
+    #[test]
+    fn video_players_render_video() {
+        let (player, _renderer) = video_player();
+        assert!(has_render_context(&player));
+        assert_eq!(
+            player.handle().unwrap().get_node("options/vid"),
+            Ok(Node::String("auto".to_owned()))
+        );
+    }
+
+    /// Keeps the size of each frame it is given.
+    #[derive(Default, MallocSizeOf)]
+    struct FrameSizes(Vec<(i32, i32)>);
+
+    impl VideoFrameRenderer for FrameSizes {
+        fn render(&mut self, frame: servo_media_player::video::VideoFrame) {
+            self.0.push((frame.get_width(), frame.get_height()));
+        }
+    }
+
+    /// A `<video>` player whose media is fetched by a [`FakeServo`], which answers seeks
+    /// with `answer`. The returned frames are kept by its renderer.
+    fn load_video(
+        name: &str,
+        answer: SeekAnswer,
+    ) -> (MpvPlayer, FakeServo, Arc<Mutex<FrameSizes>>) {
+        let sizes = Arc::new(Mutex::new(FrameSizes::default()));
+        let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = sizes.clone();
+        let (sender, events) = GenericCallback::new_blocking().unwrap();
+        let player = MpvPlayer::new(
+            0,
+            ClientContextId::build(1, 1),
+            Weak::new(),
+            Arc::from(options()),
+            sender,
+            Some(Arc::downgrade(&renderer)),
+        );
+        let data =
+            std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(WPT).join(name)).unwrap();
+        let servo = FakeServo::load(&player, events, data, true);
+        servo.answer_with(answer);
+        (player, servo, sizes)
+    }
+
+    /// Drops `player` on another thread, failing the test if that blocks, then checks that
+    /// nothing of it is left: neither the render thread, which holds the renderer, nor
+    /// anything that sends events, which ends the event channel.
+    fn drop_completely(
+        player: MpvPlayer,
+        events: std::sync::mpsc::Receiver<PlayerEvent>,
+        frames: &Arc<Mutex<FrameSizes>>,
+    ) {
+        let (dropped, done) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(player);
+            let _ = dropped.send(());
+        });
+        done.recv_timeout(Duration::from_secs(5))
+            .expect("dropping the player should not block");
+        assert_eq!(
+            Arc::weak_count(frames),
+            0,
+            "the renderer is still referenced after the player is gone"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(_) => {},
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("events are still sent after the player is gone")
+                },
+            }
+        }
+    }
+
+    const LONG_VIDEO: &str = "media/movie_300.webm";
+    const SHORT_AUDIO: &str = "media/sound_0.oga";
+
+    #[test]
+    fn a_video_player_is_dropped_before_its_first_frame() {
+        let sizes = Arc::new(Mutex::new(FrameSizes::default()));
+        let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = sizes.clone();
+        let (sender, events) = GenericCallback::new_blocking().unwrap();
+        let player = MpvPlayer::new(
+            0,
+            ClientContextId::build(1, 1),
+            Weak::new(),
+            Arc::from(options()),
+            sender,
+            Some(Arc::downgrade(&renderer)),
+        );
+        let data = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(WPT)
+                .join(LONG_VIDEO),
+        )
+        .unwrap();
+        // Not enough for libmpv to open the media: the render context exists, but its
+        // demuxer waits for more.
+        player.set_input_size(data.len() as u64).unwrap();
+        player.push_data(data[..1024].to_vec()).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert!(sizes.lock().unwrap().0.is_empty());
+
+        // Forwards the events like a `FakeServo`, which needs the media to load.
+        let (forward, forwarded) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            while let Ok(event) = events.recv() {
+                let _ = forward.send(event);
+            }
+        });
+        drop_completely(player, forwarded, &sizes);
+    }
+
+    #[test]
+    fn a_video_player_is_dropped_while_playing() {
+        let (player, servo, sizes) = load_video(LONG_VIDEO, SeekAnswer::Fetch);
+        player.play().unwrap();
+        wait_until("a few frames", || sizes.lock().unwrap().0.len() > 5);
+        drop_completely(player, servo.events, &sizes);
+    }
+
+    #[test]
+    fn a_video_player_is_dropped_while_seeking() {
+        // Servo never answers: libmpv's demuxer waits for the data from the new position,
+        // while the render thread waits for a frame.
+        let (player, servo, sizes) = load_video(LONG_VIDEO, SeekAnswer::Never);
+        player.play().unwrap();
+        wait_until("a first frame", || !sizes.lock().unwrap().0.is_empty());
+        player.seek(250.0).unwrap();
+        servo.expect_seek();
+        drop_completely(player, servo.events, &sizes);
+    }
+
+    /// Seeks as fast as dragging the progress bar does.
+    #[test]
+    fn a_burst_of_seeks_ends_at_the_last_position() {
+        const LAST: f64 = 123.0;
+        let (player, servo, sizes) = load_video(LONG_VIDEO, SeekAnswer::Fetch);
+        wait_until("a first frame", || !sizes.lock().unwrap().0.is_empty());
+
+        // 50 seeks in 2 s, back and forth.
+        for i in 0..49 {
+            let target = if i % 2 == 0 {
+                290.0 - 5.0 * f64::from(i)
+            } else {
+                5.0 * f64::from(i)
+            };
+            player.seek(target).unwrap();
+            thread::sleep(Duration::from_millis(40));
+        }
+        player.seek(LAST).unwrap();
+
+        let mut seeks = 0;
+        // Servo only fetches the data of a seek once asked to, after the ack.
+        let mut waiting_for_need_data = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            match servo.events.recv_timeout(timeout) {
+                Ok(PlayerEvent::SeekData(..)) => {
+                    assert!(!waiting_for_need_data, "seek {seeks} got no NeedData");
+                    waiting_for_need_data = true;
+                    seeks += 1;
+                },
+                Ok(PlayerEvent::NeedData) => waiting_for_need_data = false,
+                Ok(PlayerEvent::SeekDone(position)) if (position - LAST).abs() < 0.5 => break,
+                Ok(_) => {},
+                Err(_) => panic!("no seek to the last position"),
+            }
+        }
+        assert!(seeks > 0, "no seek fetched the media again");
+
+        // Nothing of an earlier seek comes after the last one.
+        thread::sleep(Duration::from_millis(500));
+        for event in servo.events.try_iter() {
+            if let PlayerEvent::SeekDone(position) = event {
+                assert!((position - LAST).abs() < 0.5, "a later seek to {position}");
+            }
+        }
+        let position = player.handle.get().unwrap().get_node("time-pos");
+        assert!(
+            matches!(position, Ok(Node::Double(position)) if (position - LAST).abs() < 0.5),
+            "{position:?}"
+        );
+        // Only the last fetch, if not done yet, and the thread that answers seeks are left.
+        assert!(servo.threads() <= 2, "{} threads", servo.threads());
+
+        let (data, events) = (servo.data, servo.events);
+        drop_completely(player, events, &sizes);
+        wait_until("the fetches to stop", || Arc::strong_count(&data) == 1);
+    }
+
+    /// A player whose seek is never answered can still be dropped.
+    #[test]
+    fn a_burst_of_seeks_that_servo_stops_answering_does_not_block() {
+        let (player, servo, sizes) = load_video(LONG_VIDEO, SeekAnswer::Fetch);
+        wait_until("a first frame", || !sizes.lock().unwrap().0.is_empty());
+        for i in 0..25 {
+            player.seek(5.0 + 10.0 * f64::from(i)).unwrap();
+            thread::sleep(Duration::from_millis(40));
+        }
+
+        servo.answer_with(SeekAnswer::Never);
+        for i in 0..25 {
+            player.seek(290.0 - 10.0 * f64::from(i)).unwrap();
+            thread::sleep(Duration::from_millis(40));
+        }
+        // libmpv's demuxer now waits for an answer that never comes.
+        servo.expect_seek();
+
+        let (data, events) = (servo.data, servo.events);
+        drop_completely(player, events, &sizes);
+        wait_until("the fetches to stop", || Arc::strong_count(&data) == 1);
+    }
+
+    #[test]
+    fn video_players_are_created_and_dropped_repeatedly() {
+        for _ in 0..100 {
+            let (player, servo, sizes) = load_video("media/2x2-green.webm", SeekAnswer::Fetch);
+            player.play().unwrap();
+            drop_completely(player, servo.events, &sizes);
+        }
+    }
+
+    #[derive(Default, MallocSizeOf)]
+    struct FrameSums(Vec<u64>);
+
+    impl VideoFrameRenderer for FrameSums {
+        fn render(&mut self, frame: servo_media_player::video::VideoFrame) {
+            let sum = frame.get_data().iter().fold(0u64, |sum, byte| {
+                sum.wrapping_mul(31).wrapping_add(u64::from(*byte))
+            });
+            self.0.push(sum);
+        }
+    }
+
+    impl FrameSums {
+        fn last(&self) -> Option<u64> {
+            self.0.last().copied()
+        }
+    }
+
+    fn paused_counting_video() -> (MpvPlayer, FakeServo, Arc<Mutex<FrameSums>>) {
+        paused_video("media/counting.mp4")
+    }
+
+    fn paused_video(path: &str) -> (MpvPlayer, FakeServo, Arc<Mutex<FrameSums>>) {
+        let frames = Arc::new(Mutex::new(FrameSums::default()));
+        let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = frames.clone();
+        let (sender, events) = GenericCallback::new_blocking().unwrap();
+        let player = MpvPlayer::new(
+            0,
+            ClientContextId::build(1, 1),
+            Weak::new(),
+            Arc::from(options()),
+            sender,
+            Some(Arc::downgrade(&renderer)),
+        );
+        let data =
+            std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(WPT).join(path)).unwrap();
+        let servo = FakeServo::load(&player, events, data, true);
+        (player, servo, frames)
+    }
+
+    fn volume_and_mute_leave_the_picture_playing(path: &str) {
+        let (player, servo, frames) = paused_video(path);
+        player.play().unwrap();
+        let rendered = || frames.lock().unwrap().0.len();
+        wait_until("frames while playing", || rendered() > 3);
+        let handle = player.handle.get().unwrap();
+
+        player.set_mute(true).unwrap();
+        player.set_volume(0.125).unwrap();
+        assert_eq!(handle.get_node("mute"), Ok(Node::Flag(true)));
+        assert_eq!(handle.get_node("volume"), Ok(Node::Double(50.0)));
+        let muted_at = rendered();
+        wait_until("frames while muted", || rendered() > muted_at + 3);
+
+        player.set_mute(false).unwrap();
+        player.set_volume(1.0).unwrap();
+        assert_eq!(handle.get_node("mute"), Ok(Node::Flag(false)));
+        assert_eq!(handle.get_node("volume"), Ok(Node::Double(100.0)));
+        let unmuted_at = rendered();
+        wait_until("frames once unmuted", || rendered() > unmuted_at + 3);
+
+        let errors: Vec<_> = servo
+            .events
+            .try_iter()
+            .filter(|event| matches!(event, PlayerEvent::Error(_)))
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn volume_and_mute_leave_a_video_playing() {
+        volume_and_mute_leave_the_picture_playing("media/movie_5.mp4");
+    }
+
+    #[test]
+    fn volume_and_mute_work_on_a_video_without_sound() {
+        volume_and_mute_leave_the_picture_playing("media/counting.mp4");
+    }
+
+    #[test]
+    fn a_paused_video_shows_its_first_frame() {
+        let (player, _servo, frames) = paused_counting_video();
+        wait_until("the first frame", || {
+            frames.lock().unwrap().last().is_some()
+        });
+        assert!(player.paused());
+    }
+
+    #[test]
+    fn a_paused_video_renders_no_more_frames() {
+        let (player, servo, frames) = paused_counting_video();
+        player.play().unwrap();
+        servo.expect("the playing state", |event| {
+            matches!(event, PlayerEvent::StateChanged(PlaybackState::Playing))
+        });
+        wait_until("frames while playing", || {
+            frames.lock().unwrap().0.len() > 5
+        });
+
+        player.pause().unwrap();
+        servo.expect("the paused state", |event| {
+            matches!(event, PlayerEvent::StateChanged(PlaybackState::Paused))
+        });
+        // A frame already due when playback paused may still be rendered.
+        thread::sleep(Duration::from_millis(300));
+        let rendered = frames.lock().unwrap().0.len();
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(frames.lock().unwrap().0.len(), rendered);
+    }
+
+    #[test]
+    fn a_seek_while_paused_shows_the_frame_at_the_new_position() {
+        let (player, servo, frames) = paused_counting_video();
+        wait_until("the first frame", || {
+            frames.lock().unwrap().last().is_some()
+        });
+        let first = frames.lock().unwrap().last();
+
+        player.seek(5.0).unwrap();
+        // libmpv also reports a `SeekDone` at 0 s when the file starts.
+        let PlayerEvent::SeekDone(position) = servo.expect(
+            "the end of the seek",
+            |event| matches!(event, PlayerEvent::SeekDone(position) if *position > 0.0),
+        ) else {
+            unreachable!()
+        };
+        assert!(
+            (position - 5.0).abs() < 0.1,
+            "the seek to 5 s ended at {position} s"
+        );
+        // The first frame may be rendered again meanwhile: wait for another picture.
+        wait_until("the frame at the new position", || {
+            frames.lock().unwrap().last() != first
+        });
+        assert!(player.paused());
+    }
+
+    /// The size of a frame, its middle pixel in BGRA, and whether all its pixels are opaque.
+    #[derive(Clone, Copy, Debug, MallocSizeOf)]
+    struct FramePixel {
+        size: (i32, i32),
+        middle: [u8; 4],
+        opaque: bool,
+    }
+
+    impl FramePixel {
+        fn is_green(&self) -> bool {
+            let [blue, green, red, _] = self.middle;
+            green > 100 && blue < 60 && red < 60
+        }
+
+        fn is_red(&self) -> bool {
+            let [blue, green, red, _] = self.middle;
+            red > 100 && blue < 60 && green < 60
+        }
+    }
+
+    #[derive(Default, MallocSizeOf)]
+    struct FramePixels(Vec<FramePixel>);
+
+    impl VideoFrameRenderer for FramePixels {
+        fn render(&mut self, frame: servo_media_player::video::VideoFrame) {
+            let (width, height) = (frame.get_width(), frame.get_height());
+            let data = frame.get_data();
+            let middle = ((height / 2 * width + width / 2) * 4) as usize;
+            self.0.push(FramePixel {
+                size: (width, height),
+                middle: data[middle..middle + 4].try_into().unwrap(),
+                opaque: data.chunks(4).all(|pixel| pixel[3] == u8::MAX),
+            });
+        }
+    }
+
+    /// A `<video>` player for a WPT file, loaded through the path Servo uses and playing.
+    fn playing_reference_video(path: &str) -> (MpvPlayer, FakeServo, Arc<Mutex<FramePixels>>) {
+        let frames = Arc::new(Mutex::new(FramePixels::default()));
+        let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = frames.clone();
+        let (sender, events) = GenericCallback::new_blocking().unwrap();
+        let player = MpvPlayer::new(
+            0,
+            ClientContextId::build(1, 1),
+            Weak::new(),
+            Arc::from(options()),
+            sender,
+            Some(Arc::downgrade(&renderer)),
+        );
+        let data =
+            std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(WPT).join(path)).unwrap();
+        let servo = FakeServo::load(&player, events, data, true);
+        player.play().unwrap();
+        (player, servo, frames)
+    }
+
+    #[test]
+    fn the_green_video_renders_opaque_green_frames() {
+        let (_player, servo, frames) = playing_reference_video("media/2x2-green.webm");
+        servo.expect("the end", |event| matches!(event, PlayerEvent::EndOfStream));
+        let frames = &frames.lock().unwrap().0;
+        assert!(!frames.is_empty());
+        for frame in frames {
+            assert_eq!(frame.size, (2, 2));
+            assert!(frame.is_green() && frame.opaque, "{frame:?}");
+        }
+    }
+
+    #[test]
+    fn video_frames_follow_the_size_of_the_video() {
+        let (_player, servo, frames) =
+            playing_reference_video("media/400x300-red-resize-200x150-green.webm");
+        assert_eq!((servo.metadata.width, servo.metadata.height), (400, 300));
+        servo.expect("the end", |event| matches!(event, PlayerEvent::EndOfStream));
+        let frames = &frames.lock().unwrap().0;
+        assert!(frames.iter().all(|frame| frame.opaque));
+
+        let resized = frames
+            .iter()
+            .position(|frame| frame.size == (200, 150))
+            .expect("a frame at the new size");
+        assert!(resized > 0);
+        assert!(
+            frames[..resized]
+                .iter()
+                .all(|frame| frame.size == (400, 300) && frame.is_red())
+        );
+        assert!(
+            frames[resized..]
+                .iter()
+                .all(|frame| frame.size == (200, 150))
+        );
+        // The last red frame is rendered again at the new size, then libmpv shows a black
+        // frame while it reconfigures.
+        let green = frames[resized..]
+            .iter()
+            .position(FramePixel::is_green)
+            .expect("a green frame");
+        assert!(green <= 2, "{:?}", &frames[resized..resized + green]);
+        assert!(frames[resized + green..].iter().all(FramePixel::is_green));
+    }
+
+    #[test]
+    fn a_video_renders_about_one_frame_per_frame_of_the_media() {
+        let (_player, servo, frames) =
+            playing_reference_video("media/test-av-384k-44100Hz-1ch-320x240-30fps-10kfr.webm");
+        let expected = servo.metadata.duration.unwrap().as_secs_f64() * 30.0;
+        servo.expect("the end", |event| matches!(event, PlayerEvent::EndOfStream));
+        let rendered = frames.lock().unwrap().0.len() as f64;
+        assert!(
+            (0.8 * expected..=1.1 * expected).contains(&rendered),
+            "{rendered} frames for about {expected}"
+        );
+    }
+
+    #[test]
+    fn a_player_without_renderer_plays_a_video_without_rendering_it() {
+        let (player, events) = player_with_events();
+        let data = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(WPT)
+                .join("media/movie_5.webm"),
+        )
+        .unwrap();
+        let servo = FakeServo::load(&player, events, data, true);
+        player.play().unwrap();
+        servo.expect(
+            "the position to advance",
+            |event| matches!(event, PlayerEvent::PositionChanged(position) if *position > 0.0),
+        );
+        assert!(player.handle.get().unwrap()._render.is_none());
+        assert!(!has_render_context(&player));
+    }
+
     /// A player whose events are received by the test.
     fn player_with_events() -> (MpvPlayer, GenericReceiver<PlayerEvent>) {
         player_with_events_and_options(&options())
@@ -502,6 +1184,7 @@ mod tests {
             Weak::new(),
             Arc::from(options),
             sender,
+            None,
         );
         (player, receiver)
     }
@@ -524,27 +1207,34 @@ mod tests {
 
     /// `seconds` of a 440 Hz sine as an 8 kHz mono WAV: 16 kB per second.
     fn sine_wav(seconds: u32) -> Vec<u8> {
-        const RATE: u32 = 8000;
-        let samples = (0..RATE * seconds).map(|i| {
-            let time = f64::from(i) / f64::from(RATE);
+        sine_wav_with(seconds, 8000, 1)
+    }
+
+    /// `seconds` of a 440 Hz sine as a 16-bit WAV of `rate` Hz and `channels` channels.
+    fn sine_wav_with(seconds: u32, rate: u32, channels: u16) -> Vec<u8> {
+        let samples = (0..rate * seconds).map(|i| {
+            let time = f64::from(i) / f64::from(rate);
             ((time * 440.0 * std::f64::consts::TAU).sin() * 8000.0) as i16
         });
-        let data_size = RATE * seconds * 2;
+        let frame_size = 2 * u32::from(channels);
+        let data_size = rate * seconds * frame_size;
         let mut wav = Vec::with_capacity(44 + data_size as usize);
         wav.extend_from_slice(b"RIFF");
         wav.extend_from_slice(&(36 + data_size).to_le_bytes());
         wav.extend_from_slice(b"WAVEfmt ");
         wav.extend_from_slice(&16u32.to_le_bytes());
         wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-        wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
-        wav.extend_from_slice(&RATE.to_le_bytes());
-        wav.extend_from_slice(&(RATE * 2).to_le_bytes()); // Bytes per second
-        wav.extend_from_slice(&2u16.to_le_bytes()); // Bytes per frame
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * frame_size).to_le_bytes()); // Bytes per second
+        wav.extend_from_slice(&(frame_size as u16).to_le_bytes()); // Bytes per frame
         wav.extend_from_slice(&16u16.to_le_bytes()); // Bits per sample
         wav.extend_from_slice(b"data");
         wav.extend_from_slice(&data_size.to_le_bytes());
         for sample in samples {
-            wav.extend_from_slice(&sample.to_le_bytes());
+            for _ in 0..channels {
+                wav.extend_from_slice(&sample.to_le_bytes());
+            }
         }
         wav
     }
@@ -613,6 +1303,8 @@ mod tests {
         events: std::sync::mpsc::Receiver<PlayerEvent>,
         answer: Arc<Mutex<SeekAnswer>>,
         metadata: Metadata,
+        /// Also held by each running fetch, and by the thread that answers seeks.
+        data: Arc<Vec<u8>>,
     }
 
     /// How long a slow network takes to bring each 16 kB chunk.
@@ -677,6 +1369,7 @@ mod tests {
             );
 
             let current_answer = answer.clone();
+            let media = data.clone();
             thread::spawn(move || {
                 let mut kept_locks = vec![];
                 while let Ok(event) = events.recv() {
@@ -713,7 +1406,13 @@ mod tests {
                 events: forwarded,
                 answer,
                 metadata,
+                data: media,
             }
+        }
+
+        /// The running fetches, plus the thread that answers seeks while the player lives.
+        fn threads(&self) -> usize {
+            Arc::strong_count(&self.data) - 1
         }
 
         fn answer_with(&self, answer: SeekAnswer) {
@@ -968,6 +1667,123 @@ mod tests {
     }
 
     #[test]
+    fn playback_rates_are_clamped_to_mpv_speeds() {
+        assert_eq!(playback_rate_to_mpv_speed(0.5), 0.5);
+        assert_eq!(playback_rate_to_mpv_speed(64.0), 64.0);
+        assert_eq!(playback_rate_to_mpv_speed(0.001), 0.01);
+    }
+
+    #[test]
+    fn playback_rate_change_does_not_start_libmpv() {
+        let player = player();
+        player.set_playback_rate(0.5).unwrap();
+        assert!(player.handle.get().is_none());
+        assert_eq!(player.playback_rate(), 0.5);
+    }
+
+    #[test]
+    fn playback_rate_requested_before_start_is_applied_to_libmpv() {
+        let player = player();
+        player.set_playback_rate(0.5).unwrap();
+        player.play().unwrap();
+        let handle = player.handle.get().unwrap();
+        assert_eq!(handle.get_node("speed"), Ok(Node::Double(0.5)));
+    }
+
+    #[test]
+    fn set_playback_rate_drives_the_libmpv_speed_property() {
+        let player = player();
+        player.play().unwrap();
+        let handle = player.handle.get().unwrap();
+
+        player.set_playback_rate(2.0).unwrap();
+        assert_eq!(handle.get_node("speed"), Ok(Node::Double(2.0)));
+        assert_eq!(player.playback_rate(), 2.0);
+
+        player.set_playback_rate(0.5).unwrap();
+        assert_eq!(handle.get_node("speed"), Ok(Node::Double(0.5)));
+        assert_eq!(player.playback_rate(), 0.5);
+    }
+
+    #[test]
+    fn a_zero_playback_rate_pauses_libmpv_but_not_the_media() {
+        let player = player();
+        player.play().unwrap();
+        let handle = player.handle.get().unwrap();
+
+        player.set_playback_rate(0.0).unwrap();
+        assert_eq!(handle.get_node("pause"), Ok(Node::Flag(true)));
+        assert!(!player.paused());
+        assert_eq!(player.playback_rate(), 0.0);
+
+        player.set_playback_rate(1.0).unwrap();
+        assert_eq!(handle.get_node("pause"), Ok(Node::Flag(false)));
+        assert!(!player.paused());
+    }
+
+    #[test]
+    fn a_paused_media_stays_paused_when_its_playback_rate_goes_back_up() {
+        let player = player();
+        player.play().unwrap();
+        player.set_playback_rate(0.0).unwrap();
+        player.pause().unwrap();
+        assert!(player.paused());
+
+        player.set_playback_rate(1.0).unwrap();
+        assert!(player.paused());
+    }
+
+    #[test]
+    fn playing_at_a_zero_playback_rate_keeps_libmpv_paused() {
+        let player = player();
+        player.set_playback_rate(0.0).unwrap();
+        player.play().unwrap();
+        let handle = player.handle.get().unwrap();
+        assert_eq!(handle.get_node("pause"), Ok(Node::Flag(true)));
+        assert!(!player.paused());
+
+        player.set_playback_rate(1.0).unwrap();
+        assert_eq!(handle.get_node("pause"), Ok(Node::Flag(false)));
+    }
+
+    #[test]
+    fn a_zero_playback_rate_is_not_reported_as_a_pause() {
+        let (player, events) = player_with_events();
+        load_test_file(&player);
+        player.play().unwrap();
+        expect_event(&events, "the playing state", |event| {
+            matches!(event, PlayerEvent::StateChanged(PlaybackState::Playing))
+        });
+
+        player.set_playback_rate(0.0).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while let Ok(event) =
+            events.try_recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            assert!(!matches!(event, PlayerEvent::StateChanged(_)));
+        }
+
+        // A pause of the media element is reported, although libmpv was already paused.
+        player.pause().unwrap();
+        expect_event(&events, "the paused state", |event| {
+            matches!(event, PlayerEvent::StateChanged(PlaybackState::Paused))
+        });
+    }
+
+    #[test]
+    fn negative_playback_rates_are_refused() {
+        let player = player();
+        player.play().unwrap();
+        assert!(matches!(
+            player.set_playback_rate(-1.0),
+            Err(PlayerError::Backend(_))
+        ));
+        assert_eq!(player.playback_rate(), 1.0);
+        let handle = player.handle.get().unwrap();
+        assert_eq!(handle.get_node("speed"), Ok(Node::Double(1.0)));
+    }
+
+    #[test]
     fn loading_a_file_reports_its_metadata_then_its_state() {
         let (player, events) = player_with_events();
         load_test_file(&player);
@@ -1024,6 +1840,30 @@ mod tests {
         expect_event(&events, "the paused state", |event| {
             matches!(event, PlayerEvent::StateChanged(PlaybackState::Paused))
         });
+    }
+
+    /// Loops a 50 ms media as Servo does: seek to the start, then play.
+    #[test]
+    fn a_very_short_media_loops() {
+        let (player, events) = player_with_events();
+        let data = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(WPT)
+                .join(SHORT_AUDIO),
+        )
+        .unwrap();
+        let servo = FakeServo::load(&player, events, data, true);
+        player.play().unwrap();
+        for lap in 1..=5 {
+            servo.expect(&format!("the end of stream {lap}"), |event| {
+                matches!(event, PlayerEvent::EndOfStream)
+            });
+            player.seek(0.0).unwrap();
+            servo.expect(&format!("the seek {lap} to the start"), |event| {
+                matches!(event, PlayerEvent::SeekDone(_))
+            });
+            player.play().unwrap();
+        }
     }
 
     #[test]
@@ -1234,6 +2074,30 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_buffered_before_libmpv_starts() {
+        assert_eq!(player().buffered(), vec![]);
+    }
+
+    #[test]
+    fn the_cache_of_libmpv_is_buffered() {
+        let (player, servo) = load_seekable(SeekAnswer::Fetch);
+        let buffered_from = |time: f64| {
+            player
+                .buffered()
+                .iter()
+                .any(|range| range.start <= time && time < range.end && range.end <= 300.0)
+        };
+        wait_until("the start to be buffered", || buffered_from(0.0));
+
+        player.seek(250.0).unwrap();
+        servo.expect(
+            "the end of the seek",
+            |event| matches!(event, PlayerEvent::SeekDone(position) if *position > 0.0),
+        );
+        wait_until("the new position to be buffered", || buffered_from(250.0));
+    }
+
+    #[test]
     fn an_unseekable_media_has_no_seekable_range() {
         let (player, events) = player_with_events();
         push_file(&player, &test_file());
@@ -1282,12 +2146,69 @@ mod tests {
     fn a_media_larger_than_the_buffers_plays_to_its_end() {
         // 50 minutes, about 48 MB: more than libmpv's cache (32 MiB) and the 8 MB the bridge
         // then holds, past which it asks Servo to stop with `EnoughData`.
-        let data = Arc::new(sine_wav(3000));
         let mut options = options();
         // Decode as fast as possible: the media is long enough for libmpv to report its
         // property changes.
         options.push(("ao-null-untimed", "yes"));
-        let (player, events) = player_with_events_and_options(&options);
+        plays_through_the_water_marks(sine_wav(3000), &options, 1.0, Duration::from_secs(60));
+    }
+
+    /// 16 s of a 192 kHz stereo WAV, about 12 MB: more than the 8 MB past which the bridge
+    /// sends `EnoughData`, drained 768 kB per second of playback.
+    fn high_rate_test_file() -> Vec<u8> {
+        sine_wav_with(16, 192_000, 2)
+    }
+
+    /// The player options with a small libmpv cache, so that libmpv reads the bridge
+    /// soon after `EnoughData` instead of from its cache.
+    fn small_cache_options() -> Vec<(&'static str, &'static str)> {
+        let mut options = options();
+        options.push(("demuxer-max-bytes", "1MiB"));
+        options.push(("demuxer-max-back-bytes", "1MiB"));
+        options
+    }
+
+    /// In real time: a fast playback rate drains the bridge that much faster, and the
+    /// fetch must be resumed in time for playback to go on at that rate.
+    fn plays_in_time_at(playback_rate: f64) {
+        let duration = 16.0 / playback_rate;
+        let elapsed = plays_through_the_water_marks(
+            high_rate_test_file(),
+            &small_cache_options(),
+            playback_rate,
+            Duration::from_secs_f64(duration + 10.0),
+        )
+        .as_secs_f64();
+        // Not much slower than the media at that rate: the rate is applied, and playback
+        // never waited long for data. It ends a bit early, as libmpv reports the end once
+        // the audio output buffered the last samples, which holds more media at a fast rate.
+        assert!(
+            elapsed > duration * 0.25 && elapsed < duration * 1.5 + 2.0,
+            "playing 16 s at ×{playback_rate} took {elapsed:.1} s, not about {duration:.1} s"
+        );
+    }
+
+    #[test]
+    fn the_fetch_keeps_up_at_4x() {
+        plays_in_time_at(4.0);
+    }
+
+    #[test]
+    fn the_fetch_keeps_up_at_16x() {
+        plays_in_time_at(16.0);
+    }
+
+    /// Plays `data` to its end at `playback_rate`, reacting to the bridge's water marks as
+    /// Servo does, and checks that the fetch was stopped then resumed. Returns how long
+    /// playback took.
+    fn plays_through_the_water_marks(
+        data: Vec<u8>,
+        options: &[(&'static str, &'static str)],
+        playback_rate: f64,
+        timeout: Duration,
+    ) -> Duration {
+        let data = Arc::new(data);
+        let (player, events) = player_with_events_and_options(options);
         let player = Arc::new(Mutex::new(player));
         let bridge = Arc::downgrade(&player.lock().unwrap().bridge);
         let fetches = Arc::new(AtomicUsize::new(0));
@@ -1349,14 +2270,18 @@ mod tests {
             player.push_data(data[..FIRST_PUSH].to_vec()).unwrap();
             // A fast network: it fills the bridge before libmpv drains it.
             fetch(bridge, data.clone(), FIRST_PUSH, fetches, Duration::ZERO);
+            player.set_playback_rate(playback_rate).unwrap();
             player.play().unwrap();
         }
-        end.recv_timeout(Duration::from_secs(60))
+        let start = Instant::now();
+        end.recv_timeout(timeout)
             .expect("playback should reach the end of the media");
+        let elapsed = start.elapsed();
         assert!(
             resumed.load(Ordering::SeqCst) > 0,
             "the fetch should have been stopped, then resumed"
         );
+        elapsed
     }
 
     /// Where the format tests find their media.
@@ -1376,26 +2301,63 @@ mod tests {
             .collect()
     }
 
+    #[derive(Default, MallocSizeOf)]
+    struct FrameChecks(Vec<((i32, i32), bool)>);
+
+    impl VideoFrameRenderer for FrameChecks {
+        fn render(&mut self, frame: servo_media_player::video::VideoFrame) {
+            let opaque = frame.get_data().chunks(4).all(|pixel| pixel[3] == u8::MAX);
+            self.0
+                .push(((frame.get_width(), frame.get_height()), opaque));
+        }
+    }
+
+    /// The video track of a media: its codec, then its size.
+    struct Video(&'static str, u32, u32);
+
     /// Plays a media to its end through the path Servo uses: `push_data`, the bridge, then
-    /// libmpv, which seeks through `SeekData` when it needs to. Video is not decoded yet
-    /// (`vid=no`): its track must be recognized, and the audio played.
+    /// libmpv, which seeks through `SeekData` when it needs to. Its tracks must be
+    /// recognized. A video is decoded and rendered as for a `<video>` element: at least one
+    /// frame must come before the end, each opaque and at the size of the video. Frames are
+    /// not counted, as libmpv drops late ones (`framedrop=vo`).
     ///
     /// In real time, as a page plays it: with `ao-null-untimed`, libmpv plays a short media
     /// within one iteration of its loop, and reports none of its property changes.
-    fn plays_to_its_end(path: &str, audio_codec: &str, video_codec: Option<&str>) {
+    fn plays_to_its_end(path: &str, audio_codec: Option<&str>, video: Option<Video>) {
         let data = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
             .unwrap_or_else(|error| panic!("cannot read {path}: {error}"));
-        let (player, events) = player_with_events();
+        let frames = Arc::new(Mutex::new(FrameChecks::default()));
+        let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = frames.clone();
+        let (sender, events) = GenericCallback::new_blocking().unwrap();
+        let player = MpvPlayer::new(
+            0,
+            ClientContextId::build(1, 1),
+            Weak::new(),
+            Arc::from(options()),
+            sender,
+            video.as_ref().map(|_| Arc::downgrade(&renderer)),
+        );
         let servo = FakeServo::load(&player, events, data, true);
 
-        assert_eq!(servo.metadata.audio_tracks.len(), 1, "{path}");
         assert_eq!(
-            servo.metadata.video_tracks.len(),
-            usize::from(video_codec.is_some()),
+            servo.metadata.audio_tracks.len(),
+            usize::from(audio_codec.is_some()),
             "{path}"
         );
-        let mut expected = vec![("audio".to_owned(), audio_codec.to_owned())];
-        expected.extend(video_codec.map(|codec| ("video".to_owned(), codec.to_owned())));
+        assert_eq!(
+            servo.metadata.video_tracks.len(),
+            usize::from(video.is_some()),
+            "{path}"
+        );
+        let mut expected: Vec<_> = audio_codec
+            .map(|codec| ("audio".to_owned(), codec.to_owned()))
+            .into_iter()
+            .chain(
+                video
+                    .as_ref()
+                    .map(|Video(codec, ..)| ("video".to_owned(), (*codec).to_owned())),
+            )
+            .collect();
         let mut codecs = track_codecs(player.handle.get().unwrap());
         codecs.sort();
         expected.sort();
@@ -1409,79 +2371,155 @@ mod tests {
             &format!("the end of {path}"),
             |event| matches!(event, PlayerEvent::EndOfStream),
         );
+
+        let Some(Video(_, width, height)) = video else {
+            return;
+        };
+        assert_eq!(
+            (servo.metadata.width, servo.metadata.height),
+            (width, height),
+            "{path}"
+        );
+        let frames = frames.lock().unwrap();
+        assert!(!frames.0.is_empty(), "no frame of {path} before its end");
+        let size = (width as i32, height as i32);
+        for (index, &(frame_size, opaque)) in frames.0.iter().enumerate() {
+            assert_eq!(frame_size, size, "frame {index} of {path}");
+            assert!(opaque, "frame {index} of {path} is not opaque");
+        }
     }
 
     #[test]
     fn mp3_plays() {
-        plays_to_its_end(&format!("{WPT}media/sine440.mp3"), "mp3", None);
+        plays_to_its_end(&format!("{WPT}media/sine440.mp3"), Some("mp3"), None);
     }
 
     #[test]
     fn aac_in_mp4_plays() {
         plays_to_its_end(
             &format!("{WPT}media-source/mp4/test-a-128k-44100Hz-1ch.mp4"),
-            "aac",
+            Some("aac"),
             None,
         );
     }
 
     #[test]
     fn raw_aac_plays() {
-        plays_to_its_end(&format!("{WPT}webcodecs/sfx.adts"), "aac", None);
+        plays_to_its_end(&format!("{WPT}webcodecs/sfx.adts"), Some("aac"), None);
     }
 
     #[test]
     fn flac_plays() {
-        plays_to_its_end(&format!("{WPT}webcodecs/sfx.flac"), "flac", None);
+        plays_to_its_end(&format!("{WPT}webcodecs/sfx.flac"), Some("flac"), None);
     }
 
     #[test]
     fn wav_plays() {
-        plays_to_its_end(&format!("{WPT}media/speech.wav"), "pcm_s16le", None);
+        plays_to_its_end(&format!("{WPT}media/speech.wav"), Some("pcm_s16le"), None);
     }
 
     #[test]
     fn opus_plays() {
-        plays_to_its_end(&format!("{WPT}webcodecs/sfx-opus.ogg"), "opus", None);
+        plays_to_its_end(&format!("{WPT}webcodecs/sfx-opus.ogg"), Some("opus"), None);
     }
 
     #[test]
     fn ogg_vorbis_plays() {
-        plays_to_its_end(&format!("{WPT}media/sound_5.oga"), "vorbis", None);
+        plays_to_its_end(&format!("{WPT}media/sound_5.oga"), Some("vorbis"), None);
     }
 
     #[test]
     fn h264_mp4_plays() {
-        plays_to_its_end(&format!("{WPT}media/movie_5.mp4"), "aac", Some("h264"));
+        plays_to_its_end(
+            &format!("{WPT}media/movie_5.mp4"),
+            Some("aac"),
+            Some(Video("h264", 320, 240)),
+        );
     }
 
     #[test]
     fn mp4_with_its_index_at_the_end_plays() {
         // libmpv must read the index (`moov`) at the end before playing. The file is small
         // enough for libmpv to buffer it whole, so this does not go through `SeekData`.
-        plays_to_its_end(&format!("{WPT}media/test-1s.mp4"), "aac", Some("h264"));
+        plays_to_its_end(
+            &format!("{WPT}media/test-1s.mp4"),
+            Some("aac"),
+            Some(Video("h264", 320, 240)),
+        );
     }
 
     #[test]
     fn vp8_webm_plays() {
         plays_to_its_end(
             &format!("{WPT}media/test-av-384k-44100Hz-1ch-320x240-30fps-10kfr.webm"),
-            "vorbis",
-            Some("vp8"),
+            Some("vorbis"),
+            Some(Video("vp8", 320, 240)),
         );
     }
 
     #[test]
     fn vp9_webm_plays() {
-        plays_to_its_end(&format!("{WPT}media/A4.webm"), "opus", Some("vp9"));
+        plays_to_its_end(
+            &format!("{WPT}media/A4.webm"),
+            Some("opus"),
+            Some(Video("vp9", 320, 240)),
+        );
     }
 
     #[test]
     fn av1_mp4_plays() {
         plays_to_its_end(
             &format!("{WPT}speculation-rules/prerender/resources/bear-av1-opus.mp4"),
-            "opus",
-            Some("av1"),
+            Some("opus"),
+            Some(Video("av1", 320, 240)),
+        );
+    }
+
+    /// One-second clips for the formats no media of tests/wpt has, made with FFmpeg 9:
+    /// ```sh
+    /// ffmpeg -f lavfi -i testsrc=size=160x120:rate=15:duration=1 \
+    ///   -f lavfi -i sine=frequency=440:sample_rate=22050:duration=1 \
+    ///   -map_metadata -1 -fflags +bitexact -c:v libtheora -q:v 0 -g 15 \
+    ///   -c:a libvorbis -ac 1 -q:a 0 theora-vorbis.ogv
+    /// ffmpeg -f lavfi -i testsrc=size=160x120:rate=15:duration=1 \
+    ///   -f lavfi -i sine=frequency=440:sample_rate=48000:duration=1 \
+    ///   -map_metadata -1 -fflags +bitexact -c:v libx264 -preset veryslow -crf 35 \
+    ///   -pix_fmt yuv420p -g 15 -c:a libopus -ac 1 -b:a 16k h264-opus.mkv
+    /// ```
+    const FIXTURES: &str = "tests/media/";
+
+    #[test]
+    fn theora_ogg_plays() {
+        plays_to_its_end(
+            &format!("{FIXTURES}theora-vorbis.ogv"),
+            Some("vorbis"),
+            Some(Video("theora", 160, 120)),
+        );
+    }
+
+    #[test]
+    fn h264_matroska_plays() {
+        plays_to_its_end(
+            &format!("{FIXTURES}h264-opus.mkv"),
+            Some("opus"),
+            Some(Video("h264", 160, 120)),
+        );
+    }
+
+    #[test]
+    fn hevc_mp4_plays() {
+        // Some FFmpeg builds have no HEVC decoder, e.g. Fedora's ffmpeg-free.
+        let hevc = crate::capabilities::Capabilities::probe()
+            .unwrap()
+            .can_play_type("video/mp4; codecs=\"hvc1\"");
+        if hevc != servo_media::SupportsMediaType::Probably {
+            println!("Skipped: the linked FFmpeg cannot decode HEVC");
+            return;
+        }
+        plays_to_its_end(
+            &format!("{WPT}webcodecs/h265.mp4"),
+            None,
+            Some(Video("hevc", 320, 240)),
         );
     }
 
