@@ -37,10 +37,9 @@ impl BookmarksBar {
         self.drag.is_some()
     }
 
-    /// Forgets the drag when the bar is no longer drawn, which would never finish it, so that the
-    /// page gets the pointer back.
-    pub(crate) fn cancel_drag(&mut self) {
-        self.drag = None;
+    /// Forgets the drag, and returns whether there was one.
+    pub(crate) fn cancel_drag(&mut self) -> bool {
+        self.drag.take().is_some()
     }
 
     /// Starts a drag from `list`, and records where the dragged item would land in it.
@@ -140,8 +139,8 @@ impl BookmarksBar {
         let (pointer, released, down) = ctx.input(|input| {
             (
                 input.pointer.latest_pos(),
-                input.pointer.any_released(),
-                input.pointer.any_down(),
+                input.pointer.primary_released(),
+                input.pointer.primary_down(),
             )
         });
         let top_layer = pointer.and_then(|pointer| ctx.layer_id_at(pointer));
@@ -155,7 +154,7 @@ impl BookmarksBar {
             .iter()
             .position(|spot| spot.layer == layer)
             .filter(|_| !over_location);
-        if released || !down {
+        if released {
             let drag = self.drag.take()?;
             let action = if over_location {
                 drag.url.map(BookmarksBarAction::Open)
@@ -166,6 +165,10 @@ impl BookmarksBar {
                 Popup::close_all(ctx);
             }
             return action;
+        }
+        if !down {
+            self.drag = None;
+            return None;
         }
         ctx.set_cursor_icon(CursorIcon::Grabbing);
         if let (Some(drag), Some(pointer)) = (&self.drag, pointer) {

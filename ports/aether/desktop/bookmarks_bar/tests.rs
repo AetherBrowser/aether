@@ -585,6 +585,43 @@ fn only_the_primary_button_drags_an_item() {
 }
 
 #[test]
+fn releasing_another_button_does_not_drop_the_item() {
+    let mut harness = Harness::new(three_bookmarks());
+    let alpha = harness.position_of("alpha");
+
+    harness.press(alpha);
+    harness.move_pointer(alpha, EMPTY_PART);
+    for pressed in [true, false] {
+        harness.frame(vec![pointer(
+            EMPTY_PART,
+            PointerButton::Middle,
+            pressed,
+            Modifiers::NONE,
+        )]);
+    }
+    assert_eq!(harness.action, None);
+
+    harness.release(EMPTY_PART);
+    assert_eq!(harness.action, moved(1, None, 2));
+}
+
+#[test]
+fn a_cancelled_drag_changes_nothing() {
+    let mut harness = Harness::new(three_bookmarks());
+    let alpha = harness.position_of("alpha");
+    let after_gamma = harness.widgets["gamma"].right_center() + egui::vec2(-2.0, 0.0);
+
+    harness.press(alpha);
+    harness.move_pointer(alpha, after_gamma);
+    assert!(harness.bar.cancel_drag());
+    harness.move_pointer(after_gamma, alpha);
+    harness.release(alpha);
+
+    assert_eq!(harness.action, None);
+    assert!(!harness.bar.cancel_drag());
+}
+
+#[test]
 fn a_folder_cannot_be_dropped_into_itself() {
     let tree = vec![folder(
         10,

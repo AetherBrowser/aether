@@ -728,6 +728,18 @@ impl HeadedWindow {
             event: ref key_event,
             ..
         } = event &&
+            key_event.state == ElementState::Pressed &&
+            key_event.logical_key == LogicalKey::Named(WinitNamedKey::Escape) &&
+            self.gui.borrow_mut().cancel_bookmark_drag()
+        {
+            self.winit_window.request_redraw();
+            return;
+        }
+
+        if let WindowEvent::KeyboardInput {
+            event: ref key_event,
+            ..
+        } = event &&
             (self.gui.borrow().has_keyboard_focus() || self.gui.borrow().is_menu_open()) &&
             self.handle_browser_interface_key_bindings(&state, &window, key_event)
         {

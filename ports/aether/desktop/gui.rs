@@ -490,6 +490,11 @@ impl Gui {
         self.context.egui_ctx.dragged_id().is_some() || self.bookmarks_bar.is_dragging()
     }
 
+    /// Forgets the drag of a bookmark, and returns whether there was one.
+    pub(crate) fn cancel_bookmark_drag(&mut self) -> bool {
+        self.bookmarks_bar.cancel_drag()
+    }
+
     /// Whether the pointer is over an open menu, which overlays the page.
     pub(crate) fn menu_contains_pointer(
         &self,
