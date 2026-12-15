@@ -86,6 +86,7 @@ use style::context::QuirksMode;
 use style::dom::OpaqueNode;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::selector_parser::Snapshot;
+use style::servo::selector_parser::SnapshotFlags;
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::str::{split_html_space_chars, str_join};
 use style::stylesheet_set::DocumentStylesheetSet;
@@ -181,7 +182,6 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::hashchangeevent::HashChangeEvent;
 use crate::dom::history::History;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
-use crate::dom::html::htmlareaelement::HTMLAreaElement;
 use crate::dom::html::htmlbaseelement::HTMLBaseElement;
 use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
 use crate::dom::html::htmlelement::HTMLElement;
@@ -559,6 +559,9 @@ pub(crate) struct Document {
     /// The document's origin.
     #[no_trace]
     origin: DomRefCell<MutableOrigin>,
+    /// The URL used for cookie access when this is `about:blank` or `about:srcdoc`.
+    #[no_trace]
+    inherited_cookie_url: Option<ServoUrl>,
     /// <https://html.spec.whatwg.org/multipage/#dom-document-referrer>
     referrer: Option<String>,
     /// <https://html.spec.whatwg.org/multipage/#target-element>
@@ -1325,6 +1328,18 @@ impl Document {
 
     pub(crate) fn set_about_base_url(&self, about_base_url: Option<ServoUrl>) {
         *self.about_base_url.borrow_mut() = about_base_url;
+    }
+
+    /// The URL used for accessing cookies via the documents `CookieStore`. An `about:blank` or
+    /// `about:srcdoc` document inherits its origin from the creator.
+    pub(crate) fn cookie_url(&self) -> ServoUrl {
+        let url = self.window.as_global_scope().creation_url();
+        if (url.matches_about_blank() || url.matches_about_srcdoc()) &&
+            let Some(inherited_cookie_url) = self.inherited_cookie_url.clone()
+        {
+            return inherited_cookie_url;
+        }
+        url
     }
 
     /// <https://html.spec.whatwg.org/multipage/#fallback-base-url>
@@ -4437,6 +4452,7 @@ impl Document {
         url: Option<ServoUrl>,
         about_base_url: Option<ServoUrl>,
         origin: MutableOrigin,
+        inherited_cookie_url: Option<ServoUrl>,
         is_html_document: IsHTMLDocument,
         content_type: Option<Mime>,
         last_modified: Option<String>,
@@ -4555,6 +4571,7 @@ impl Document {
             pending_restyles: DomRefCell::new(FxHashMap::default()),
             needs_restyle: Cell::new(RestyleReason::DOMChanged),
             origin: DomRefCell::new(origin),
+            inherited_cookie_url,
             referrer,
             target_element: MutNullableDom::new(None),
             policy_container: DomRefCell::new(StdArc::new(PolicyContainer::default())),
@@ -4776,6 +4793,7 @@ impl Document {
         url: Option<ServoUrl>,
         about_base_url: Option<ServoUrl>,
         origin: MutableOrigin,
+        inherited_cookie_url: Option<ServoUrl>,
         doctype: IsHTMLDocument,
         content_type: Option<Mime>,
         last_modified: Option<String>,
@@ -4800,6 +4818,7 @@ impl Document {
             url,
             about_base_url,
             origin,
+            inherited_cookie_url,
             doctype,
             content_type,
             last_modified,
@@ -4827,6 +4846,7 @@ impl Document {
         url: Option<ServoUrl>,
         about_base_url: Option<ServoUrl>,
         origin: MutableOrigin,
+        inherited_cookie_url: Option<ServoUrl>,
         doctype: IsHTMLDocument,
         content_type: Option<Mime>,
         last_modified: Option<String>,
@@ -4852,6 +4872,7 @@ impl Document {
                 url,
                 about_base_url,
                 origin,
+                inherited_cookie_url,
                 doctype,
                 content_type,
                 last_modified,
@@ -5045,6 +5066,7 @@ impl Document {
                     None,
                     // https://github.com/whatwg/html/issues/2109
                     MutableOrigin::new(ImmutableOrigin::new_opaque()),
+                    None,
                     doctype,
                     None,
                     None,
@@ -5082,7 +5104,12 @@ impl Document {
         })
     }
 
-    pub(crate) fn element_attr_will_change(&self, el: &Element, attr: AttrRef<'_>) {
+    pub(crate) fn element_attr_will_change(
+        &self,
+        cx: &mut JSContext,
+        el: &Element,
+        attr: AttrRef<'_>,
+    ) {
         if !el.upcast::<Node>().is_connected() {
             // Disconnected elements don’t need styling, and will get a full restyle when/if
             // connected later. For elements created by scripts, it is common to set attributes
@@ -5121,17 +5148,19 @@ impl Document {
 
         let snapshot = entry.snapshot.as_mut().unwrap();
         if attr.local_name() == &local_name!("id") {
-            if snapshot.id_changed {
+            if snapshot.id_changed() {
                 return;
             }
-            snapshot.id_changed = true;
+            snapshot.flags.insert(SnapshotFlags::ID_CHANGED);
         } else if attr.local_name() == &local_name!("class") {
-            if snapshot.class_changed {
+            if snapshot.class_changed() {
                 return;
             }
-            snapshot.class_changed = true;
+            snapshot.flags.insert(SnapshotFlags::CLASS_CHANGED);
         } else {
-            snapshot.other_attributes_changed = true;
+            snapshot
+                .flags
+                .insert(SnapshotFlags::OTHER_ATTRIBUTES_CHANGED);
         }
         let local_name = style::LocalName::cast(attr.local_name());
         if !snapshot.changed_attrs.contains(local_name) {
@@ -5145,6 +5174,9 @@ impl Document {
                 .map(|attr| (attr.as_identifier(), attr.value().clone()))
                 .collect();
             snapshot.attrs = Some(attrs);
+        }
+        if el.attribute_influences_other_pseudo_class_state(attr) {
+            el.add_other_pseudo_class_state_to_snapshot(cx, snapshot);
         }
     }
 
@@ -5981,6 +6013,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             None,
             None,
             doc.origin().clone(),
+            None,
             IsHTMLDocument::NonHTMLDocument,
             None,
             None,
@@ -6032,6 +6065,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             Some(ServoUrl::parse("about:blank").unwrap()),
             None,
             doc.origin().clone(),
+            None,
             IsHTMLDocument::HTMLDocument,
             Some(content_type),
             None,
@@ -6085,6 +6119,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             Some(ServoUrl::parse("about:blank").unwrap()),
             None,
             doc.origin().clone(),
+            None,
             IsHTMLDocument::HTMLDocument,
             Some(content_type),
             None,
@@ -6985,7 +7020,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     fn Links(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
         self.links.or_init(|| {
             HTMLCollection::new_with_filter_fn(cx, &self.window, self.upcast(), |element, _| {
-                (element.is::<HTMLAnchorElement>() || element.is::<HTMLAreaElement>()) &&
+                (element.as_maybe_hyperlink().is_some()) &&
                     element.has_attribute(&local_name!("href"))
             })
         })

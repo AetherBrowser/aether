@@ -5,7 +5,6 @@
  */
 package org.servo.servoview
 
-import android.content.Context
 import android.util.Size
 import android.view.KeyEvent as AndroidKeyEvent
 import android.view.KeyEvent
@@ -42,7 +41,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.PlatformTextInputModifierNode
 import androidx.compose.ui.platform.establishTextInputSession
-import androidx.lifecycle.compose.LifecycleResumeEffect
 import java.text.BreakIterator
 import java.util.concurrent.Executors
 import kotlin.coroutines.EmptyCoroutineContext
@@ -76,7 +74,7 @@ fun Servo(
             logStr = logStr,
             experimentalMode = experimentalModeEnabled,
             scope = scope,
-            context = context,
+            filesDirAbsolutePath = context.filesDir.absolutePath,
             navigator = navigator,
             onImeShow = { softKeyboardVisible = true },
             onImeHide = { softKeyboardVisible = false },
@@ -87,10 +85,6 @@ fun Servo(
         )
     }
 
-    LifecycleResumeEffect(servo) {
-        servo.suspend(false)
-        onPauseOrDispose { servo.suspend(true) }
-    }
     LaunchedEffect(Unit) {
         while (true) {
             withFrameNanos { servo.onDoFrame() }
@@ -411,7 +405,7 @@ internal class Servo(
     logStr: String?,
     experimentalMode: Boolean,
     private val scope: CoroutineScope,
-    context: Context,
+    filesDirAbsolutePath: String,
     navigator: ServoNavigator,
     onImeShow: () -> Unit,
     onImeHide: () -> Unit,
@@ -439,7 +433,7 @@ internal class Servo(
     init {
         scope.launch(glDispatcher) {
             jni.init(
-                context,
+                filesDirAbsolutePath,
                 args,
                 url,
                 logStr,
@@ -534,10 +528,6 @@ internal class Servo(
         scope.launch(glDispatcher) { jni.resumePainting(surface, size) }
     }
 
-    fun suspend(suspended: Boolean) {
-        servoCallbacks.suspended = suspended
-    }
-
     fun setExperimentalMode(enable: Boolean) {
         scope.launch(glDispatcher) { jni.setExperimentalMode(enable) }
     }
@@ -558,12 +548,8 @@ internal class Servo(
         private val onUrlChange: (String) -> Unit,
         private val onAlert: (String) -> Unit,
     ) : JNIServo.Callbacks {
-        var suspended: Boolean = false
-
         override fun wakeup() {
-            if (!suspended) {
-                scope.launch(glDispatcher) { jni.performUpdates() }
-            }
+            scope.launch(glDispatcher) { jni.performUpdates() }
         }
 
         override fun onAlert(message: String) {

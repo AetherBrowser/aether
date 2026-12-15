@@ -33,6 +33,11 @@ const CONTAINERS: &[Container] = &[
     container("video/mp4", "mp4", None),
     container("audio/webm", "webm", None),
     container("video/webm", "webm", None),
+    // Registered by RFC 9559, while sites still use the older unregistered names.
+    container("audio/matroska", "matroska", None),
+    container("video/matroska", "matroska", None),
+    container("audio/x-matroska", "matroska", None),
+    container("video/x-matroska", "matroska", None),
     container("audio/ogg", "ogg", None),
     container("video/ogg", "ogg", None),
     container("application/ogg", "ogg", None),
@@ -283,6 +288,50 @@ mod tests {
             SupportsMediaType::No
         );
         assert_eq!(typical().can_play_type(""), SupportsMediaType::No);
+    }
+
+    #[test]
+    fn matroska_is_read_by_the_matroska_demuxer() {
+        let matroska = capabilities(&["h264", "opus"], &["matroska,webm"]);
+        for mime_type in [
+            "video/matroska",
+            "audio/matroska",
+            "video/x-matroska",
+            "audio/x-matroska",
+        ] {
+            assert_eq!(
+                matroska.can_play_type(mime_type),
+                SupportsMediaType::Maybe,
+                "{mime_type}"
+            );
+        }
+        assert_eq!(
+            matroska.can_play_type("video/matroska; codecs=\"avc1.42E01E, opus\""),
+            SupportsMediaType::Probably
+        );
+        assert_eq!(
+            matroska.can_play_type("audio/x-matroska; codecs=\"opus\""),
+            SupportsMediaType::Probably
+        );
+        let without_demuxer = capabilities(&["h264", "opus"], &["ogg"]);
+        assert_eq!(
+            without_demuxer.can_play_type("video/matroska; codecs=\"avc1.42E01E, opus\""),
+            SupportsMediaType::No
+        );
+    }
+
+    #[test]
+    fn theora_in_ogg_is_probably() {
+        let ogg = capabilities(&["theora", "vorbis"], &["ogg"]);
+        assert_eq!(
+            ogg.can_play_type("video/ogg; codecs=\"theora, vorbis\""),
+            SupportsMediaType::Probably
+        );
+        let without_theora = capabilities(&["vorbis"], &["ogg"]);
+        assert_eq!(
+            without_theora.can_play_type("video/ogg; codecs=\"theora, vorbis\""),
+            SupportsMediaType::No
+        );
     }
 
     #[test]

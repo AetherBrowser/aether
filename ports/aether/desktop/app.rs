@@ -9,7 +9,6 @@ use std::rc::Rc;
 use std::time::Instant;
 use std::{env, fs};
 
-use servo::protocol_handler::ProtocolRegistry;
 use servo::{
     EventLoopWaker, Opts, Preferences, ServoBuilder, ServoUrl, UserContentManager, UserScript,
 };
@@ -20,10 +19,10 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::WindowId;
 
 use super::event_loop::AppEvent;
+use crate::bookmarks::BookmarksPage;
 use crate::desktop::event_loop::ServoShellEventLoop;
 use crate::desktop::headed_window::HeadedWindow;
 use crate::desktop::headless_window::HeadlessWindow;
-use crate::desktop::protocols;
 use crate::desktop::tracing::trace_winit_event;
 use crate::history::open_places;
 use crate::parser::get_default_url;
@@ -91,32 +90,18 @@ impl App {
             self.servoshell_preferences.config_directory.clone(),
             self.servoshell_preferences.home_settings.clone(),
         );
-        crate::content_filter::install_content_filter(self.opts.storage_directory.clone());
-
+        let (content_filter, content_filter_page) =
+            crate::content_filter::open_content_filter(self.opts.storage_directory.clone());
         let (places, history_page) = open_places(&self.opts, self.waker.clone());
-
-        let mut protocol_registry = ProtocolRegistry::default();
-        let _ = protocol_registry.register(
-            "urlinfo",
-            protocols::urlinfo::UrlInfoProtocolHander::default(),
-        );
-        let _ = protocol_registry.register(
-            "about",
-            protocols::servo::ServoProtocolHandler::new(history_page),
-        );
-        let _ = protocol_registry.register(
-            "resource",
-            protocols::resource::ResourceProtocolHandler::default(),
-        );
-        let _ = protocol_registry.register(
-            crate::window::VIEW_SOURCE_SCHEME,
-            protocols::view_source::ViewSourceProtocolHandler::default(),
-        );
 
         let servo_builder = ServoBuilder::default()
             .opts(self.opts.clone())
             .preferences(self.preferences.clone())
-            .protocol_registry(protocol_registry)
+            .protocol_registry(crate::protocols::protocol_registry(
+                history_page,
+                content_filter_page,
+                BookmarksPage::new(places.bookmarks_editor(), true),
+            ))
             .event_loop_waker(self.waker.clone());
 
         let url = self.initial_url.as_url().clone();
@@ -151,6 +136,7 @@ impl App {
             user_content_manager,
             self.preferences.clone(),
             places,
+            content_filter,
             #[cfg(feature = "gamepad")]
             self.event_loop_proxy
                 .clone()
@@ -229,14 +215,14 @@ fn publish_open_tabs(state: &RunningAppState) {
                         url.clone()
                     }
                 });
-            tabs.push(protocols::processes::EmbedderTab {
+            tabs.push(crate::protocols::processes::EmbedderTab {
                 webview_id: webview_id.to_string(),
                 title,
                 url,
             });
         }
     }
-    protocols::processes::publish_embedder_tabs(tabs);
+    crate::protocols::processes::publish_embedder_tabs(tabs);
 }
 
 impl ApplicationHandler<AppEvent> for App {

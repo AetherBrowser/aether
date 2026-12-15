@@ -193,6 +193,12 @@
   color: #2d89e6;
 }
 
+/* Keyboard users need to see which control has the focus. */
+.button:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 1px;
+}
+
 /* ── Volume slider ── */
 .volumeLevel {
   width: 48px;

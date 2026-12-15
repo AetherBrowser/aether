@@ -1,0 +1,51 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Playing media again after its end</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function createMedia(t, tag, src) {
+  const media = document.createElement(tag);
+  media.muted = true;
+  media.src = src;
+  media.addEventListener("error", t.unreached_func("the media failed to play"));
+  document.body.append(media);
+  t.add_cleanup(() => {
+    media.removeAttribute("src");
+    media.load();
+    media.remove();
+  });
+  return media;
+}
+
+function nextEvent(media, type) {
+  return new Promise((resolve) => media.addEventListener(type, resolve, { once: true }));
+}
+
+async function playsOn(media) {
+  const start = media.currentTime;
+  while (media.currentTime <= start) {
+    await nextEvent(media, "timeupdate");
+  }
+}
+
+for (const [tag, src] of [["audio", "/media/sound_5.oga"], ["video", "/media/movie_5.webm"]]) {
+  promise_test(async (t) => {
+    const media = createMedia(t, tag, src);
+    await nextEvent(media, "loadedmetadata");
+    media.currentTime = media.duration - 0.3;
+    await nextEvent(media, "seeked");
+    await media.play();
+    await nextEvent(media, "ended");
+    assert_true(media.paused, "paused once ended");
+
+    const playing = nextEvent(media, "playing");
+    await media.play();
+    await playing;
+    assert_false(media.ended, "ended once played again");
+    assert_less_than(media.currentTime, 1, "the position once played again");
+    await playsOn(media);
+  }, `play() after the end of ${tag} restarts it from the start`);
+}
+</script>

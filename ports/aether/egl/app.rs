@@ -9,7 +9,6 @@ use euclid::{Rect, Scale};
 use keyboard_types::{CompositionState, Key, KeyState, NamedKey};
 use log::{debug, info, warn};
 use raw_window_handle::{DisplayHandle, RawWindowHandle, WindowHandle};
-use servo::protocol_handler::ProtocolRegistry;
 use servo::{
     DeviceIndependentIntRect, DeviceIndependentPixel, DeviceIntSize, DevicePixel, DevicePoint,
     DeviceVector2D, EmbedderControl, EmbedderControlId, EventLoopWaker, ImeEvent, InputEvent,
@@ -20,7 +19,7 @@ use servo::{
 };
 use url::Url;
 
-use super::protocols;
+use crate::bookmarks::BookmarksPage;
 use crate::egl::host_trait::HostTrait;
 use crate::history::open_places;
 use crate::prefs::ServoShellPreferences;
@@ -325,15 +324,17 @@ impl App {
             init.servoshell_preferences.config_directory.clone(),
             init.servoshell_preferences.search_engines.clone(),
         );
-        crate::content_filter::install_content_filter(init.opts.storage_directory.clone());
-        let (places, _) = open_places(&init.opts, init.event_loop_waker.clone());
-        let mut protocol_registry = ProtocolRegistry::default();
-        let _ = protocol_registry.register("about", protocols::ServoProtocolHandler);
-        let _ = protocol_registry.register("resource", protocols::ResourceProtocolHandler);
+        let (content_filter, content_filter_page) =
+            crate::content_filter::open_content_filter(init.opts.storage_directory.clone());
+        let (places, history_page) = open_places(&init.opts, init.event_loop_waker.clone());
         let mut servo_builder = ServoBuilder::default()
             .opts(init.opts)
             .preferences(init.preferences.clone())
-            .protocol_registry(protocol_registry)
+            .protocol_registry(crate::protocols::protocol_registry(
+                history_page,
+                content_filter_page,
+                BookmarksPage::new(places.bookmarks_editor(), false),
+            ))
             .event_loop_waker(init.event_loop_waker.clone());
         let servo = servo_builder.build();
         #[cfg(feature = "webxr")]
@@ -353,6 +354,7 @@ impl App {
             user_content_manager,
             init.preferences,
             places,
+            content_filter,
         ));
 
         Rc::new(Self {

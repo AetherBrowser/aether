@@ -40,7 +40,8 @@ use servo::{
 };
 use url::Url;
 
-use crate::bookmarks::{Bookmarks, can_bookmark};
+use crate::bookmarks::{Bookmarks, can_bookmark, icon_png};
+use crate::content_filter::ContentFilterService;
 #[cfg(all(
     feature = "gamepad",
     not(any(target_os = "android", target_env = "ohos"))
@@ -248,6 +249,10 @@ pub(crate) struct RunningAppState {
     /// The places database of the profile.
     places: PlacesService,
 
+    /// Owns the content-filter thread. Dropped after Servo, which holds the page handle.
+    #[allow(dead_code)]
+    content_filter: ContentFilterService,
+
     /// The bookmarks of the profile, once the places database has sent them.
     bookmarks: RefCell<Option<Bookmarks>>,
 
@@ -302,6 +307,7 @@ fn current_platform_window(url: Url) -> Option<Rc<dyn PlatformWindow>> {
 }
 
 impl RunningAppState {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         servo: Servo,
         servoshell_preferences: ServoShellPreferences,
@@ -309,6 +315,7 @@ impl RunningAppState {
         user_content_manager: Rc<UserContentManager>,
         default_preferences: Preferences,
         places: PlacesService,
+        content_filter: ContentFilterService,
         #[cfg(all(
             feature = "gamepad",
             not(any(target_os = "android", target_env = "ohos"))
@@ -349,6 +356,7 @@ impl RunningAppState {
             exit_scheduled: Default::default(),
             user_content_manager,
             places,
+            content_filter,
             bookmarks: Default::default(),
             experimental_preferences_enabled,
             accessibility_active: Cell::new(false),
@@ -508,22 +516,55 @@ impl RunningAppState {
         };
         let (added, revision) = bookmarks.toggle(&url);
         if added {
-            self.places
-                .add_bookmark(url, webview.page_title(), SystemTime::now(), revision);
+            self.places.add_bookmark(
+                url.clone(),
+                webview.page_title(),
+                SystemTime::now(),
+                revision,
+            );
+            if let Some(icon) = webview.favicon().and_then(|favicon| icon_png(&favicon)) {
+                self.places.set_bookmark_icon(url, icon);
+            }
         } else {
             self.places.remove_bookmark(url, revision);
         }
         self.refresh_bookmark_stars();
     }
 
+    /// Saves the icon of the page shown in `webview`, unless that page is known not to be
+    /// bookmarked.
+    fn save_bookmark_icon(&self, webview: &WebView) {
+        if let Some(url) = webview.url().filter(can_bookmark) &&
+            self.bookmark_state(&url) != Some(false) &&
+            let Some(icon) = webview.favicon().and_then(|favicon| icon_png(&favicon))
+        {
+            self.places.set_bookmark_icon(url, icon);
+        }
+    }
+
     fn update_bookmarks(&self) {
         if let Some(saved) = self.places.take_bookmarks() {
+            // The icon of a page known not to be bookmarked was not saved: save it if it now is.
+            let not_bookmarked: Vec<WebView> = self
+                .windows()
+                .iter()
+                .flat_map(|window| window.webviews())
+                .map(|(_, webview)| webview)
+                .filter(|webview| {
+                    webview
+                        .url()
+                        .is_some_and(|url| self.bookmark_state(&url) == Some(false))
+                })
+                .collect();
             {
                 let mut bookmarks = self.bookmarks.borrow_mut();
                 match bookmarks.as_mut() {
                     Some(bookmarks) => bookmarks.reconcile(&saved.urls, saved.revision),
                     None => *bookmarks = Some(Bookmarks::new(&saved.urls)),
                 }
+            }
+            for webview in &not_bookmarked {
+                self.save_bookmark_icon(webview);
             }
             self.refresh_bookmark_stars();
         }
@@ -1092,6 +1133,7 @@ impl WebViewDelegate for RunningAppState {
     }
 
     fn notify_favicon_changed(&self, webview: WebView) {
+        self.save_bookmark_icon(&webview);
         self.window_for_webview(&webview)
             .notify_favicon_changed(webview);
     }
