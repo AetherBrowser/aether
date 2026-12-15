@@ -70,7 +70,7 @@ impl BarVisibility {
     }
 }
 
-/// The visibility of the bar, which the bookmarks and settings pages change from other threads.
+/// The visibility of the bar, which the bookmarks page changes from another thread.
 #[derive(Clone)]
 pub(crate) struct BarVisibilitySetting {
     /// Where the visibility is saved, or `None` when it stays in memory.
@@ -140,7 +140,7 @@ impl BookmarksBarState {
         }
     }
 
-    /// The setting, for the pages that change it.
+    /// The setting, for the bookmarks page.
     pub(crate) fn setting(&self) -> BarVisibilitySetting {
         self.setting.clone()
     }

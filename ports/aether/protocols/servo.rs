@@ -159,9 +159,7 @@ impl ProtocolHandler for ServoProtocolHandler {
 
             #[cfg(not(any(target_os = "android", target_env = "ohos")))]
             "bookmarks-bar" => {
-                if internal_endpoint_is_hidden(request) ||
-                    !(request_is_from_bookmarks_page(request) ||
-                        request_is_from_settings_page(request))
+                if internal_endpoint_is_hidden(request) || !request_is_from_bookmarks_page(request)
                 {
                     return forbidden_response();
                 }
