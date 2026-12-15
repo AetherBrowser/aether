@@ -440,7 +440,8 @@
       let currentFolder = ROOT;
       // A press on a row, which becomes a drag once it moves.
       let press = null;
-      let renderAfterPress = false;
+      // Whether to read the bookmarks again once the press, the menu or the dialog ends.
+      let refreshWhenIdle = false;
       // Whether the click that ends a drag or a held touch must not open its row.
       let ignoreClick = false;
       let menuTrigger = null;
@@ -504,6 +505,10 @@
             return data.error;
           }
           if (answer !== shownAnswer) {
+            if (press) {
+              refreshWhenIdle = true;
+              return null;
+            }
             shownAnswer = answer;
             tree = data.tree;
             canOpenTabs = data.canOpenTabs;
@@ -562,11 +567,7 @@
         if (current) {
           button.setAttribute("aria-current", "page");
         }
-        button.addEventListener("click", () => {
-          search.value = "";
-          currentFolder = id;
-          render();
-        });
+        button.addEventListener("click", () => openFolder(id));
         return button;
       }
 
@@ -589,11 +590,7 @@
         if (isFolder(node)) {
           const open = element("button", "name", node.title);
           open.type = "button";
-          open.addEventListener("click", () => {
-            search.value = "";
-            currentFolder = node.id;
-            render();
-          });
+          open.addEventListener("click", () => openFolder(node.id));
           row.append(open, element("span", "detail", countLabel(node.children.length)));
         } else {
           const link = element("a", "name", nameOf(node));
@@ -633,10 +630,6 @@
       }
 
       function render() {
-        if (press) {
-          renderAfterPress = true;
-          return;
-        }
         if (currentFolder !== ROOT && !findNode(currentFolder)) {
           currentFolder = ROOT;
         }
@@ -663,8 +656,16 @@
         }
       }
 
+      function openFolder(id) {
+        search.value = "";
+        currentFolder = id;
+        render();
+        folders.querySelector("[aria-current]").focus();
+      }
+
       function closeMenu() {
         menu.hidden = true;
+        refreshIfIdle();
       }
 
       const pointRect = (event) => new DOMRect(event.clientX, event.clientY, 0, 0);
@@ -940,10 +941,7 @@
         dragLabel.hidden = true;
         clearDropMarks();
         press = null;
-        if (renderAfterPress) {
-          renderAfterPress = false;
-          render();
-        }
+        refreshIfIdle();
       }
 
       // A folder cannot be dropped on itself or on one of its subfolders.
@@ -1041,6 +1039,7 @@
       for (const dialog of dialogs) {
         dialog.addEventListener("close", () => {
           backdrop.hidden = !dialogs.some((other) => other.open);
+          refreshIfIdle();
         });
         dialog.addEventListener("keydown", (event) => {
           if (event.key === "Escape") {
@@ -1077,10 +1076,16 @@
         return press || !menu.hidden || !backdrop.hidden;
       }
 
-      // Shows the changes made from the star, the bookmarks bar or the settings since the last request.
+      // Shows the changes made from the star or the bookmarks bar since the last request.
       function refresh() {
         requestBar();
-        if (!isBusy()) {
+        refreshWhenIdle = true;
+        refreshIfIdle();
+      }
+
+      function refreshIfIdle() {
+        if (refreshWhenIdle && !isBusy()) {
+          refreshWhenIdle = false;
           request().then((error) => showMessage(error, Boolean(error)));
         }
       }
@@ -1094,18 +1099,14 @@
         const [name, value] = location.hash.slice(1).split("=");
         const node = findNode(Number(value));
         if (name === "new-folder") {
-          search.value = "";
-          currentFolder = ROOT;
-          render();
+          openFolder(ROOT);
           showNewFolderDialog();
         } else if (name === "edit" && node) {
           showEditDialog(node);
         } else if (name === "delete" && node && isFolder(node)) {
           showDeleteDialog(node);
         } else if (name === "folder" && node && isFolder(node)) {
-          search.value = "";
-          currentFolder = node.id;
-          render();
+          openFolder(node.id);
         } else {
           return;
         }
