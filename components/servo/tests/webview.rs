@@ -628,6 +628,34 @@ fn test_hidden_webview_gets_its_new_size_when_shown() {
 }
 
 #[test]
+fn test_page_loaded_while_hidden_gets_its_visual_viewport_when_shown() {
+    let servo_test = ServoTest::new_with_builder(|builder| {
+        let mut preferences = Preferences::default();
+        preferences.dom_visual_viewport_enabled = true;
+        builder.preferences(preferences)
+    });
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(Url::parse("data:text/html,<!DOCTYPE html><title>first</title>").unwrap())
+        .build();
+    show_webview_and_wait_for_rendering_to_be_ready(&servo_test, &webview, &delegate);
+    let evaluates_to = |script: &str, expected: JSValue| {
+        evaluate_javascript(&servo_test, webview.clone(), script) == Ok(expected)
+    };
+
+    webview.hide();
+    webview.resize(PhysicalSize::new(600, 600));
+    webview.load(Url::parse("data:text/html,<!DOCTYPE html><title>second</title>").unwrap());
+    servo_test.spin(|| !evaluates_to("document.title", JSValue::String("second".into())));
+    assert!(evaluates_to("visualViewport.width", JSValue::Number(500.)));
+
+    webview.show();
+    servo_test.spin(|| !evaluates_to("innerWidth", JSValue::Number(600.)));
+    servo_test.spin(|| !evaluates_to("visualViewport.width", JSValue::Number(600.)));
+}
+
+#[test]
 fn test_page_zoom() {
     let servo_test = ServoTest::new();
     let delegate = Rc::new(WebViewDelegateImpl::default());

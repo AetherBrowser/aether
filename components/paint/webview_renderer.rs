@@ -211,6 +211,7 @@ impl WebViewRenderer {
 
         if !new_value && std::mem::take(&mut self.viewport_changed_while_hidden) {
             self.send_window_size_message();
+            self.send_pinch_zoom_infos_to_script();
         }
         let _ = self.embedder_to_constellation_sender.send(
             EmbedderToConstellationMessage::SetWebViewHidden(self.id, new_value),
