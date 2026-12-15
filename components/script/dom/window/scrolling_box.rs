@@ -44,7 +44,12 @@ pub(crate) enum ScrollingBoxAxis {
 #[derive(Copy, Clone)]
 pub(crate) enum ScrollRequirement {
     Always,
+    /// The rectangle is completely outside the scrollport.
     IfNotVisible,
+    /// Any edge of the rectangle lies outside the scrollport.
+    /// Firefox find uses this with a vertical center and a horizontal nearest edge
+    /// (`SCROLL_VERTICAL_CENTER`, `WhenToScroll::IfNotFullyVisible`).
+    IfNotFullyVisible,
 }
 
 impl ScrollRequirement {
@@ -61,6 +66,9 @@ impl ScrollRequirement {
                 let scrollport_end = container_size;
 
                 element_end <= scrollport_start || element_start >= scrollport_end
+            },
+            ScrollRequirement::IfNotFullyVisible => {
+                element_start < 0. || element_end > container_size
             },
         }
     }
@@ -269,6 +277,59 @@ impl ScrollingBox {
                 size.height,
                 current_scroll_position.y,
                 y_flipped,
+            ),
+        )
+    }
+
+    /// Firefox find scroll (`nsWebBrowserFind::SetSelectionAndScroll`):
+    /// `SCROLL_VERTICAL_CENTER` on the physical vertical axis, nearest edge on the horizontal
+    /// axis, and `WhenToScroll::IfNotFullyVisible` on both. A match already inside the
+    /// scrollport does not move the page.
+    pub(crate) fn determine_find_scroll_position(
+        &self,
+        cx: &mut JSContext,
+        target_rect: Rect<Au, CSSPixel>,
+    ) -> LayoutVector2D {
+        let device_pixel_ratio = self.node().owner_window().device_pixel_ratio().get();
+        let to_pixel = |value: Au| value.to_nearest_pixel(device_pixel_ratio);
+        let target_top_left = target_rect.origin.map(to_pixel);
+        let target_bottom_right = target_rect.max().map(to_pixel);
+        let (start, end) = match self.target() {
+            ScrollingBoxSource::Viewport(_) => (target_top_left, target_bottom_right),
+            ScrollingBoxSource::Element(scrolling_element) => {
+                let padding_origin = scrolling_element
+                    .upcast::<Node>()
+                    .padding_box(cx)
+                    .unwrap_or_default()
+                    .origin
+                    .map(to_pixel);
+                (
+                    target_top_left - padding_origin.to_vector(),
+                    target_bottom_right - padding_origin.to_vector(),
+                )
+            },
+        };
+        let size = self.size(cx);
+        let current = self.scroll_position(cx);
+        let vertical = ScrollAxisState {
+            position: ScrollLogicalPosition::Center,
+            requirement: ScrollRequirement::IfNotFullyVisible,
+        };
+        let horizontal = ScrollAxisState {
+            position: ScrollLogicalPosition::Nearest,
+            requirement: ScrollRequirement::IfNotFullyVisible,
+        };
+        Vector2D::new(
+            Self::calculate_scroll_position_one_axis(
+                horizontal, start.x, end.x, size.width, current.x, false,
+            ),
+            Self::calculate_scroll_position_one_axis(
+                vertical,
+                start.y,
+                end.y,
+                size.height,
+                current.y,
+                false,
             ),
         )
     }
