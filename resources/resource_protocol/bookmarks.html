@@ -845,7 +845,17 @@
         byId("delete-hint").textContent = count
           ? `This folder and its ${countLabel(count)} will be deleted.`
           : "This folder will be deleted.";
-        confirmDelete = () => {
+        confirmDelete = async () => {
+          await request();
+          if (!deleteDialog.open) {
+            return;
+          }
+          const folder = findNode(node.id);
+          if (folder && [...walk(folder.children)].length !== count) {
+            showDeleteDialog(folder);
+            byId("delete-hint").prepend("The content of this folder has changed. ");
+            return;
+          }
           deleteDialog.close();
           change({ action: "delete", id: node.id });
         };
