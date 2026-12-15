@@ -32,7 +32,6 @@ const FOLDER_EDGE: f32 = 0.25;
 const DRAG_LABEL_OFFSET: Vec2 = vec2(12.0, 12.0);
 
 impl BookmarksBar {
-    /// Whether an item of the bar or of its menus is being dragged.
     pub(crate) fn is_dragging(&self) -> bool {
         self.drag.is_some()
     }
@@ -261,7 +260,6 @@ impl DropList<'_> {
     }
 }
 
-/// An item being dragged.
 pub(super) struct Drag {
     pub(super) id: i64,
     /// The address of a bookmark, or `None` for a folder.
@@ -381,7 +379,6 @@ fn drop_spot(list: &DropList, drag: &Drag, pointer: Pos2) -> Option<(BookmarkEdi
     Some((edit, Marker::Line(list.insertion_line(index))))
 }
 
-/// The name of the dragged item, next to the pointer.
 fn show_drag_label(ctx: &egui::Context, name: &str, pointer: Pos2) {
     let name = truncate_with_ellipsis(name, BAR_TITLE_LENGTH);
     Area::new(Id::unique("bookmark_drag_label"))

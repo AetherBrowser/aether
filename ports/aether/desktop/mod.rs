@@ -13,7 +13,7 @@ pub(crate) mod event_loop;
 #[cfg(feature = "gamepad")]
 pub(crate) mod gamepad;
 pub mod geometry;
-pub(crate) mod gui;
+mod gui;
 pub(crate) mod headed_window;
 mod headless_window;
 mod icons;

@@ -22,7 +22,6 @@ use crate::window::new_tab_url;
 
 const SETTINGS_FILE: &str = "bookmarks.json";
 
-/// When the windows show the bookmarks bar.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum BarVisibility {
     #[default]
@@ -140,7 +139,6 @@ impl BookmarksBarState {
         }
     }
 
-    /// The setting, for the bookmarks page.
     pub(crate) fn setting(&self) -> BarVisibilitySetting {
         self.setting.clone()
     }

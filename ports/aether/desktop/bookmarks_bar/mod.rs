@@ -70,7 +70,6 @@ pub(crate) enum BookmarksBarAction {
     SetVisibility(BarVisibility),
 }
 
-/// The widgets of the bookmarks bar of a window.
 #[derive(Default)]
 pub(crate) struct BookmarksBar {
     shown_tree: Option<Rc<Vec<BookmarkNode>>>,
