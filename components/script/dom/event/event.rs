@@ -49,7 +49,10 @@ use crate::dom::mouseevent::MouseEvent;
 use crate::dom::node::virtualmethods::vtable_for;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
-use crate::dom::types::{KeyboardEvent, PointerEvent, UserActivation};
+use crate::dom::types::{
+    HTMLButtonElement, HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement, KeyboardEvent,
+    PointerEvent, UserActivation,
+};
 use crate::dom::window::Window;
 use crate::tasks::task::TaskOnce;
 
@@ -706,6 +709,24 @@ impl Event {
                     let vtable = vtable_for(node);
                     vtable.handle_event(cx, self);
                 }
+            } else if self.is::<MouseEvent>() &&
+                let Some(node) = original_target.downcast::<Node>()
+            {
+                // Same for mouse and pointer events, e.g. opening a select or dragging a range
+                // input in a shadow tree. A part of a UA widget, such as the thumb of a range,
+                // stands for the widget, but a control of a UA widget, such as a range of the
+                // media controls that captured the pointer, stands for itself.
+                let is_control = node.is::<HTMLInputElement>() ||
+                    node.is::<HTMLSelectElement>() ||
+                    node.is::<HTMLButtonElement>() ||
+                    node.is::<HTMLTextAreaElement>();
+                let node = match node.containing_shadow_root() {
+                    Some(shadow_root) if node.is_in_ua_widget() && !is_control => {
+                        DomRoot::upcast::<Node>(shadow_root.Host())
+                    },
+                    _ => DomRoot::from_ref(node),
+                };
+                vtable_for(&node).handle_event(cx, self);
             } else if let Some(target) = self.GetTarget() &&
                 let Some(node) = target.downcast::<Node>()
             {
