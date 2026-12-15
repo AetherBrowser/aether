@@ -99,10 +99,10 @@ impl Document {
 
         let body_node = body.upcast::<Node>();
         let mut styles = HashMap::new();
-        let text_nodes = visible_text(body_node, &mut styles);
+        let text_nodes = visible_text(cx, body_node, &mut styles);
         // SAFETY: the guard only tells the binding this walk does not enter the JS heap.
         let no_gc = unsafe { NoGC::new() };
-        let runs = text_runs(body_node, &text_nodes, &mut styles, &no_gc);
+        let runs = text_runs(cx, body_node, &text_nodes, &mut styles, &no_gc);
 
         let needle = fold(query).lower;
         let mut hits = Vec::new();
@@ -403,6 +403,7 @@ fn center(cx: &mut JSContext, element: &Element) {
 }
 
 fn visible_text(
+    cx: &mut JSContext,
     body: &Node,
     styles: &mut HashMap<*const Element, StyleFlags>,
 ) -> Vec<DomRoot<Text>> {
@@ -417,7 +418,7 @@ fn visible_text(
         let Some(parent) = node.GetParentElement() else {
             continue;
         };
-        if on_screen(&parent, styles) {
+        if on_screen(cx, &parent, styles) {
             texts.push(DomRoot::from_ref(text));
         }
     }
@@ -425,6 +426,7 @@ fn visible_text(
 }
 
 fn text_runs(
+    cx: &mut JSContext,
     body: &Node,
     texts: &[DomRoot<Text>],
     styles: &mut HashMap<*const Element, StyleFlags>,
@@ -437,10 +439,10 @@ fn text_runs(
         let parent = text.upcast::<Node>().GetParentElement();
         let next_owner = parent
             .as_ref()
-            .map(|parent| block_owner(parent, body, styles));
+            .map(|parent| block_owner(cx, parent, body, styles));
         let breaks = current.last().is_some_and(|previous| {
             owner.as_ref() != next_owner.as_ref() ||
-                gap_breaks(body, previous.upcast(), text.upcast(), styles, no_gc)
+                gap_breaks(cx, body, previous.upcast(), text.upcast(), styles, no_gc)
         });
         if breaks {
             runs.push(std::mem::take(&mut current));
@@ -455,6 +457,7 @@ fn text_runs(
 }
 
 fn gap_breaks(
+    cx: &mut JSContext,
     body: &Node,
     from: &Node,
     to: &Node,
@@ -471,13 +474,13 @@ fn gap_breaks(
         let Some(element) = next.downcast::<Element>() else {
             continue;
         };
-        if hidden_by_style(element, styles) {
+        if hidden_by_style(cx, element, styles) {
             continue;
         }
         let name = element.local_name();
         if *name == local_name!("br") ||
             *name == local_name!("wbr") ||
-            flags(element, styles).is_block
+            flags(cx, element, styles).is_block
         {
             return true;
         }
@@ -486,13 +489,14 @@ fn gap_breaks(
 }
 
 fn block_owner(
+    cx: &mut JSContext,
     element: &Element,
     body: &Node,
     styles: &mut HashMap<*const Element, StyleFlags>,
 ) -> DomRoot<Element> {
     let mut current = DomRoot::from_ref(element);
     loop {
-        if current.upcast::<Node>() == body || flags(&current, styles).is_block {
+        if current.upcast::<Node>() == body || flags(cx, &current, styles).is_block {
             return current;
         }
         let Some(parent) = current.upcast::<Node>().GetParentElement() else {
@@ -502,15 +506,19 @@ fn block_owner(
     }
 }
 
-fn on_screen(element: &Element, styles: &mut HashMap<*const Element, StyleFlags>) -> bool {
+fn on_screen(
+    cx: &mut JSContext,
+    element: &Element,
+    styles: &mut HashMap<*const Element, StyleFlags>,
+) -> bool {
     let mut current = Some(DomRoot::from_ref(element));
     while let Some(node) = current {
-        if skipped_element(&node) || hidden_by_style(&node, styles) {
+        if skipped_element(&node) || hidden_by_style(cx, &node, styles) {
             return false;
         }
         current = node.upcast::<Node>().GetParentElement();
     }
-    !flags(element, styles).visibility_hidden
+    !flags(cx, element, styles).visibility_hidden
 }
 
 fn skipped_element(element: &Element) -> bool {
@@ -524,27 +532,40 @@ fn skipped_element(element: &Element) -> bool {
     )
 }
 
-fn hidden_by_style(element: &Element, styles: &mut HashMap<*const Element, StyleFlags>) -> bool {
+fn hidden_by_style(
+    cx: &mut JSContext,
+    element: &Element,
+    styles: &mut HashMap<*const Element, StyleFlags>,
+) -> bool {
     if element.has_attribute(&local_name!("hidden")) {
         return true;
     }
-    let flags = flags(element, styles);
+    let flags = flags(cx, element, styles);
     flags.display_none || flags.content_hidden || flags.opacity_zero
 }
 
-fn flags(element: &Element, styles: &mut HashMap<*const Element, StyleFlags>) -> StyleFlags {
+fn flags(
+    cx: &mut JSContext,
+    element: &Element,
+    styles: &mut HashMap<*const Element, StyleFlags>,
+) -> StyleFlags {
     let key = element as *const Element;
-    *styles.entry(key).or_insert_with(|| style_flags(element))
+    if let Some(cached) = styles.get(&key) {
+        return *cached;
+    }
+    let computed = style_flags(cx, element);
+    styles.insert(key, computed);
+    computed
 }
 
-fn style_flags(element: &Element) -> StyleFlags {
+fn style_flags(cx: &mut JSContext, element: &Element) -> StyleFlags {
     let node = element.upcast::<Node>();
     let window = node.owner_window();
     let addr = node.to_trusted_node_address();
-    let display = resolved_property(&window, addr, "display");
-    let visibility = resolved_property(&window, addr, "visibility");
-    let opacity = resolved_property(&window, addr, "opacity");
-    let content = resolved_property(&window, addr, "content-visibility");
+    let display = resolved_property(cx, &window, addr, "display");
+    let visibility = resolved_property(cx, &window, addr, "visibility");
+    let opacity = resolved_property(cx, &window, addr, "opacity");
+    let content = resolved_property(cx, &window, addr, "content-visibility");
     StyleFlags {
         display_none: display == "none",
         is_block: display != "inline" && display != "contents" && display != "ruby",
@@ -554,12 +575,17 @@ fn style_flags(element: &Element) -> StyleFlags {
     }
 }
 
-fn resolved_property(window: &Window, element: TrustedNodeAddress, name: &str) -> String {
+fn resolved_property(
+    cx: &mut JSContext,
+    window: &Window,
+    element: TrustedNodeAddress,
+    name: &str,
+) -> String {
     let Ok(id) = PropertyId::parse_enabled_for_all_content(name) else {
         return String::new();
     };
     window
-        .resolved_style_query(element, None, id)
+        .resolved_style_query(cx, element, None, id)
         .str()
         .to_owned()
 }
