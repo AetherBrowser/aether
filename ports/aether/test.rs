@@ -535,6 +535,19 @@ fn bookmarks_page_has_its_folders_list_and_dialogs() {
     assert!(html.contains("setPointerCapture"));
 }
 
+#[test]
+fn bookmarks_page_offers_the_bookmarks_bar_choices() {
+    let html = include_str!("../../resources/resource_protocol/bookmarks.html");
+    assert!(html.contains("about:bookmarks-bar"));
+    for choice in [
+        r#"<option value="always">Always show</option>"#,
+        r#"<option value="newtab">Only show on new tab</option>"#,
+        r#"<option value="never">Never show</option>"#,
+    ] {
+        assert!(html.contains(choice), "{choice}");
+    }
+}
+
 /// Android embeds the files of its pages instead of reading the resources directory.
 #[test]
 fn every_file_of_the_bookmarks_page_is_served() {
