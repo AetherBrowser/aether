@@ -576,9 +576,10 @@ impl Drop for MpvHandle {
     }
 }
 
-// Video rendering: mpv renders frames in memory (render.h) instead of opening a window.
+// Video rendering: mpv renders frames in memory or with OpenGL (render.h, render_gl.h)
+// instead of opening a window.
 
-/// The software render context of an mpv instance, freed on drop.
+/// The render context of an mpv instance, freed on drop.
 ///
 /// render.h requires freeing the context before the instance is destroyed: the context
 /// keeps its instance alive for that.
@@ -586,11 +587,13 @@ pub struct RenderContext {
     ctx: NonNull<ffi::mpv_render_context>,
     /// Called by libmpv until the context is freed, so released after it.
     _on_update: Box<UpdateCallback>,
+    _get_proc_address: Option<Box<ProcAddressFn>>,
     _handle: Arc<MpvHandle>,
 }
 
 /// Boxed once more to be passed to C as a thin pointer.
 type UpdateCallback = Box<dyn Fn() + Send + Sync>;
+type ProcAddressFn = Box<dyn Fn(&CStr) -> *mut c_void + Send + Sync>;
 
 // render.h: the mpv_render_* functions "can be called from any thread". `&mut self`
 // ensures a context is only used by one thread at a time.
@@ -619,8 +622,54 @@ impl RenderContext {
                 data: ptr::null_mut(),
             },
         ];
+        Self::create(handle, "sw", &mut params, None, on_update)
+    }
+
+    /// The OpenGL context must be current on the calling thread for every call, drop
+    /// included.
+    #[allow(dead_code, reason = "Used once videos render with OpenGL")]
+    pub fn new_opengl(
+        handle: Arc<MpvHandle>,
+        get_proc_address: impl Fn(&CStr) -> *mut c_void + Send + Sync + 'static,
+        on_update: impl Fn() + Send + Sync + 'static,
+    ) -> Result<RenderContext, MpvError> {
+        let get_proc_address: Box<ProcAddressFn> = Box::new(Box::new(get_proc_address));
+        let mut init = ffi::mpv_opengl_init_params {
+            get_proc_address: Some(proc_address),
+            get_proc_address_ctx: (&raw const *get_proc_address).cast_mut().cast(),
+        };
+        let mut params = [
+            ffi::mpv_render_param {
+                type_: ffi::MPV_RENDER_PARAM_API_TYPE,
+                data: ffi::MPV_RENDER_API_TYPE_OPENGL.as_ptr().cast_mut().cast(),
+            },
+            ffi::mpv_render_param {
+                type_: ffi::MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+                data: (&raw mut init).cast(),
+            },
+            ffi::mpv_render_param {
+                type_: ffi::MPV_RENDER_PARAM_INVALID,
+                data: ptr::null_mut(),
+            },
+        ];
+        Self::create(
+            handle,
+            "opengl",
+            &mut params,
+            Some(get_proc_address),
+            on_update,
+        )
+    }
+
+    fn create(
+        handle: Arc<MpvHandle>,
+        api: &str,
+        params: &mut [ffi::mpv_render_param],
+        get_proc_address: Option<Box<ProcAddressFn>>,
+        on_update: impl Fn() + Send + Sync + 'static,
+    ) -> Result<RenderContext, MpvError> {
         let mut ctx = ptr::null_mut();
-        let call = || "mpv_render_context_create(sw)".to_owned();
+        let call = || format!("mpv_render_context_create({api})");
         check(
             unsafe {
                 ffi::mpv_render_context_create(&mut ctx, handle.ctx.as_ptr(), params.as_mut_ptr())
@@ -645,6 +694,7 @@ impl RenderContext {
         Ok(RenderContext {
             ctx,
             _on_update: on_update,
+            _get_proc_address: get_proc_address,
             _handle: handle,
         })
     }
@@ -720,6 +770,39 @@ impl RenderContext {
         )
     }
 
+    #[allow(dead_code, reason = "Used once videos render with OpenGL")]
+    pub fn render_fbo(&mut self, fbo: u32, width: u32, height: u32) -> Result<(), MpvError> {
+        let (Ok(c_fbo), Ok(c_width), Ok(c_height)) = (
+            c_int::try_from(fbo),
+            c_int::try_from(width),
+            c_int::try_from(height),
+        ) else {
+            return Err(MpvError::InvalidRenderTarget(
+                "the framebuffer does not fit a C int",
+            ));
+        };
+        let mut target = ffi::mpv_opengl_fbo {
+            fbo: c_fbo,
+            w: c_width,
+            h: c_height,
+            internal_format: 0,
+        };
+        let mut params = [
+            ffi::mpv_render_param {
+                type_: ffi::MPV_RENDER_PARAM_OPENGL_FBO,
+                data: (&raw mut target).cast(),
+            },
+            ffi::mpv_render_param {
+                type_: ffi::MPV_RENDER_PARAM_INVALID,
+                data: ptr::null_mut(),
+            },
+        ];
+        check(
+            unsafe { ffi::mpv_render_context_render(self.ctx.as_ptr(), params.as_mut_ptr()) },
+            || format!("mpv_render_context_render({width}x{height} fbo {fbo})"),
+        )
+    }
+
     /// Consumes the current video frame without rendering it, as libmpv otherwise waits for
     /// it to be rendered.
     pub fn skip_frame(&mut self) -> Result<(), MpvError> {
@@ -739,6 +822,15 @@ impl RenderContext {
             || "mpv_render_context_render(skip)".to_owned(),
         )
     }
+}
+
+/// # Safety
+/// `ctx` must be the [`ProcAddressFn`] of a context that is not freed yet, and `name` a
+/// C string.
+unsafe extern "C" fn proc_address(ctx: *mut c_void, name: *const c_char) -> *mut c_void {
+    catch_panic(ptr::null_mut(), || unsafe {
+        (*ctx.cast::<ProcAddressFn>())(CStr::from_ptr(name))
+    })
 }
 
 /// The update callback of every [`RenderContext`].
@@ -1095,6 +1187,29 @@ mod tests {
         assert_eq!(Arc::strong_count(&captured), 2);
         drop(render);
         assert_eq!(Arc::strong_count(&captured), 1);
+    }
+
+    #[test]
+    fn opengl_contexts_load_their_functions_through_get_proc_address() {
+        let (sender, names) = mpsc::channel();
+        let sender = std::sync::Mutex::new(sender);
+        let result = RenderContext::new_opengl(
+            video_handle(),
+            move |name| {
+                let _ = sender.lock().unwrap().send(name.to_owned());
+                ptr::null_mut()
+            },
+            || {},
+        );
+        let Err(MpvError::Api { call, .. }) = result else {
+            panic!("an OpenGL context without OpenGL functions should not be created");
+        };
+        assert_eq!(call, "mpv_render_context_create(opengl)");
+        assert!(
+            names
+                .try_iter()
+                .any(|name| name.to_bytes().starts_with(b"gl"))
+        );
     }
 
     #[test]

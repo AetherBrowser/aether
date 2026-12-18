@@ -2,11 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Hand-written bindings to the subset of libmpv's `client.h`, `stream_cb.h` and
-//! `render.h` used by this crate.
+//! Hand-written bindings to the subset of libmpv's `client.h`, `stream_cb.h`, `render.h`
+//! and `render_gl.h` used by this crate.
 //!
-//! Layouts and values are checked against `mpv/client.h`, `mpv/stream_cb.h` and
-//! `mpv/render.h` for client API 2.5. The mpv
+//! Layouts and values are checked against `mpv/client.h`, `mpv/stream_cb.h`,
+//! `mpv/render.h` and `mpv/render_gl.h` for client API 2.5. The mpv
 //! public headers are ISC licensed (Copyright (C) the mpv developers). Linking is set up
 //! by `build.rs`.
 //!
@@ -273,12 +273,12 @@ pub type mpv_stream_cb_open_ro_fn = Option<
     ) -> c_int,
 >;
 
-// render.h, limited to the software renderer.
+// render.h and render_gl.h.
 
 pub use render::*;
 
 mod render {
-    use std::ffi::{CStr, c_int, c_void};
+    use std::ffi::{CStr, c_char, c_int, c_void};
 
     use super::mpv_handle;
 
@@ -292,6 +292,8 @@ mod render {
     pub type mpv_render_param_type = c_int;
     pub const MPV_RENDER_PARAM_INVALID: mpv_render_param_type = 0;
     pub const MPV_RENDER_PARAM_API_TYPE: mpv_render_param_type = 1;
+    pub const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: mpv_render_param_type = 2;
+    pub const MPV_RENDER_PARAM_OPENGL_FBO: mpv_render_param_type = 3;
     pub const MPV_RENDER_PARAM_SKIP_RENDERING: mpv_render_param_type = 13;
     pub const MPV_RENDER_PARAM_SW_SIZE: mpv_render_param_type = 17;
     pub const MPV_RENDER_PARAM_SW_FORMAT: mpv_render_param_type = 18;
@@ -300,6 +302,7 @@ mod render {
 
     /// `MPV_RENDER_API_TYPE_SW`, the value of `MPV_RENDER_PARAM_API_TYPE`.
     pub const MPV_RENDER_API_TYPE_SW: &CStr = c"sw";
+    pub const MPV_RENDER_API_TYPE_OPENGL: &CStr = c"opengl";
 
     /// `mpv_render_update_flag`, in the result of `mpv_render_context_update()`.
     pub const MPV_RENDER_UPDATE_FRAME: u64 = 1 << 0;
@@ -310,6 +313,21 @@ mod render {
     pub struct mpv_render_param {
         pub type_: mpv_render_param_type,
         pub data: *mut c_void,
+    }
+
+    #[repr(C)]
+    pub struct mpv_opengl_init_params {
+        pub get_proc_address:
+            Option<unsafe extern "C" fn(ctx: *mut c_void, name: *const c_char) -> *mut c_void>,
+        pub get_proc_address_ctx: *mut c_void,
+    }
+
+    #[repr(C)]
+    pub struct mpv_opengl_fbo {
+        pub fbo: c_int,
+        pub w: c_int,
+        pub h: c_int,
+        pub internal_format: c_int,
     }
 
     /// `mpv_render_update_fn`.
