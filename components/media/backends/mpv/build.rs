@@ -8,6 +8,10 @@ const MIN_CLIENT_API: &str = "2.0";
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(has_libmpv)");
+    println!("cargo::rustc-check-cfg=cfg(has_egl)");
+    if pkg_config::probe_library("egl").is_ok() {
+        println!("cargo::rustc-cfg=has_egl");
+    }
     match pkg_config::Config::new()
         .atleast_version(MIN_CLIENT_API)
         .probe("mpv")

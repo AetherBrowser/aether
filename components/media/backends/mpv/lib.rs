@@ -8,6 +8,9 @@
 //! capture, media streams) is delegated to a fallback backend.
 
 mod capabilities;
+#[cfg(has_egl)]
+#[allow(dead_code, reason = "Used once videos render with OpenGL")]
+mod egl;
 mod events;
 #[expect(non_camel_case_types, reason = "Mirrors the C names of mpv/client.h")]
 mod ffi;
