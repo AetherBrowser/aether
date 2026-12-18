@@ -112,7 +112,6 @@ fn forward_events(
         paused_for_zero_rate,
         ..Default::default()
     };
-    // `video-params` is the size before the filters, so before the frames are turned.
     let mut params_size = None;
     let mut quarter_turn = false;
     loop {
@@ -148,11 +147,7 @@ fn forward_events(
     }
 }
 
-/// Turns the frames of the video track as its rotation metadata says, and tells whether
-/// that swaps their width and height.
-///
-/// libmpv's software renderer aborts on rotated video (`mp_image_crop` assertion, mpv 0.41),
-/// so `video-rotate=no` keeps the rotation away from it and a filter turns the pixels.
+/// Tells whether the width and height swap.
 fn turn_frames(handle: &MpvHandle) -> bool {
     let rotation = match handle.get_node("track-list") {
         Ok(Node::Array(tracks)) => played_video_track(&tracks).map_or(0, track_rotation),
@@ -167,7 +162,6 @@ fn turn_frames(handle: &MpvHandle) -> bool {
     is_quarter_turn(rotation)
 }
 
-/// The clockwise rotation of a track, in degrees.
 fn track_rotation(track: &Node) -> i64 {
     match track.get("demux-rotation") {
         Some(Node::Int64(rotation)) => rotation.rem_euclid(360),
@@ -198,7 +192,6 @@ fn display_size(params: &Node) -> Option<(u32, u32)> {
     Some((dimension("dw")?, dimension("dh")?))
 }
 
-/// The video track mpv plays, or else the first one: none is selected with `vid=no`.
 fn played_video_track(tracks: &[Node]) -> Option<&Node> {
     let is_video = |track: &&Node| track.get("type").and_then(Node::as_str) == Some("video");
     tracks
@@ -208,10 +201,7 @@ fn played_video_track(tracks: &[Node]) -> Option<&Node> {
         .or_else(|| tracks.iter().find(is_video))
 }
 
-/// The display size of the video track mpv plays, or else of the first one, from what the
-/// demuxer reports, turned as `turn_frames` turns the frames: mpv's `width` and `height`
-/// are 0 with `vid=no`, and before the first decoded frame they are the size of the
-/// container, without the aspect correction.
+/// From the demuxer: mpv's `width` and `height` are 0 with `vid=no`.
 fn video_track_display_size(tracks: &[Node]) -> Option<(u32, u32)> {
     let track = played_video_track(tracks)?;
     let dimension = |key| match track.get(key) {
@@ -665,7 +655,6 @@ mod tests {
         assert_eq!(rotated(180), Some((400, 300)));
         assert_eq!(rotated(270), Some((300, 400)));
         assert_eq!(rotated(-90), Some((300, 400)));
-        // Other angles are not turned at all.
         assert_eq!(rotated(45), Some((400, 300)));
         assert_eq!(rotation_filter(45), None);
     }

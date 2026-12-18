@@ -1074,7 +1074,6 @@ mod tests {
             self.0.push(FramePixel {
                 size: (width, height),
                 middle: pixel(width / 2, height / 2),
-                // Away from the edges, where chroma subsampling blends colors.
                 top_left: pixel(4.min(width - 1), 4.min(height - 1)),
                 opaque: data.chunks(4).all(|pixel| pixel[3] == u8::MAX),
             });
@@ -1150,20 +1149,6 @@ mod tests {
         assert!(frames[resized + green..].iter().all(FramePixel::is_green));
     }
 
-    /// Like phone videos, these have a display rotation: libmpv's software renderer aborts
-    /// on them unless the frames are turned before it. Made with FFmpeg 9 from 64x32 blue
-    /// clips with a green square where the top left corner of the turned picture is, e.g.
-    /// for `rotated-270.mp4`:
-    /// ```sh
-    /// ffmpeg -f lavfi -i "color=c=blue:s=64x32:rate=15:duration=1,drawbox=x=48:y=0:w=16:h=16:c=lime:t=fill" \
-    ///   -f lavfi -i sine=frequency=440:sample_rate=48000:duration=1 \
-    ///   -map_metadata -1 -fflags +bitexact -c:v libx264 -preset veryslow -crf 35 \
-    ///   -pix_fmt yuv420p -g 15 -c:a libopus -ac 1 -b:a 16k base.mp4
-    /// ffmpeg -display_rotation 90 -i base.mp4 -map_metadata -1 -fflags +bitexact -c copy rotated-270.mp4
-    /// ```
-    /// `rotated-90.mp4` has its square at x=0:y=16 and `-display_rotation 270`, and
-    /// `rotated-180.mp4` at x=48:y=16 and `-display_rotation 180`: FFmpeg turns
-    /// counter-clockwise, mpv's rotations are clockwise.
     #[test]
     fn rotated_videos_are_turned() {
         for (name, size) in [
