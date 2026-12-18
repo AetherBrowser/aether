@@ -95,6 +95,7 @@ const PLAYER_OPTIONS: &[(&str, &str)] = &[
     ("vo", "libmpv"),
     ("sid", "no"),
     ("osd-level", "0"),
+    ("video-rotate", "no"),
     ("sws-allow-zimg", "no"),
     ("sws-fast", "yes"),
     ("sws-scaler", "bilinear"),

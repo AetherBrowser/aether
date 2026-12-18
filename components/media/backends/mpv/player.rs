@@ -1035,18 +1035,23 @@ mod tests {
         assert!(player.paused());
     }
 
-    /// The size of a frame, its middle pixel in BGRA, and whether all its pixels are opaque.
+    /// The size of a frame, its middle pixel and a pixel near its top left corner in BGRA,
+    /// and whether all its pixels are opaque.
     #[derive(Clone, Copy, Debug, MallocSizeOf)]
     struct FramePixel {
         size: (i32, i32),
         middle: [u8; 4],
+        top_left: [u8; 4],
         opaque: bool,
+    }
+
+    fn is_green([blue, green, red, _]: [u8; 4]) -> bool {
+        green > 100 && blue < 60 && red < 60
     }
 
     impl FramePixel {
         fn is_green(&self) -> bool {
-            let [blue, green, red, _] = self.middle;
-            green > 100 && blue < 60 && red < 60
+            is_green(self.middle)
         }
 
         fn is_red(&self) -> bool {
@@ -1062,10 +1067,14 @@ mod tests {
         fn render(&mut self, frame: servo_media_player::video::VideoFrame) {
             let (width, height) = (frame.get_width(), frame.get_height());
             let data = frame.get_data();
-            let middle = ((height / 2 * width + width / 2) * 4) as usize;
+            let pixel = |x: i32, y: i32| {
+                let start = ((y * width + x) * 4) as usize;
+                data[start..start + 4].try_into().unwrap()
+            };
             self.0.push(FramePixel {
                 size: (width, height),
-                middle: data[middle..middle + 4].try_into().unwrap(),
+                middle: pixel(width / 2, height / 2),
+                top_left: pixel(4.min(width - 1), 4.min(height - 1)),
                 opaque: data.chunks(4).all(|pixel| pixel[3] == u8::MAX),
             });
         }
@@ -1073,6 +1082,10 @@ mod tests {
 
     /// A `<video>` player for a WPT file, loaded through the path Servo uses and playing.
     fn playing_reference_video(path: &str) -> (MpvPlayer, FakeServo, Arc<Mutex<FramePixels>>) {
+        playing_video(&Path::new(env!("CARGO_MANIFEST_DIR")).join(WPT).join(path))
+    }
+
+    fn playing_video(path: &Path) -> (MpvPlayer, FakeServo, Arc<Mutex<FramePixels>>) {
         let frames = Arc::new(Mutex::new(FramePixels::default()));
         let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = frames.clone();
         let (sender, events) = GenericCallback::new_blocking().unwrap();
@@ -1084,8 +1097,7 @@ mod tests {
             sender,
             Some(Arc::downgrade(&renderer)),
         );
-        let data =
-            std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(WPT).join(path)).unwrap();
+        let data = std::fs::read(path).unwrap();
         let servo = FakeServo::load(&player, events, data, true);
         player.play().unwrap();
         (player, servo, frames)
@@ -1135,6 +1147,33 @@ mod tests {
             .expect("a green frame");
         assert!(green <= 2, "{:?}", &frames[resized..resized + green]);
         assert!(frames[resized + green..].iter().all(FramePixel::is_green));
+    }
+
+    #[test]
+    fn rotated_videos_are_turned() {
+        for (name, size) in [
+            ("rotated-90.mp4", (32, 64)),
+            ("rotated-180.mp4", (64, 32)),
+            ("rotated-270.mp4", (32, 64)),
+        ] {
+            let (_player, servo, frames) = playing_video(
+                &Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join(FIXTURES)
+                    .join(name),
+            );
+            assert_eq!(
+                (servo.metadata.width as i32, servo.metadata.height as i32),
+                size,
+                "{name}"
+            );
+            servo.expect("the end", |event| matches!(event, PlayerEvent::EndOfStream));
+            let frames = &frames.lock().unwrap().0;
+            assert!(!frames.is_empty(), "{name}");
+            for frame in frames {
+                assert_eq!(frame.size, size, "{name}");
+                assert!(is_green(frame.top_left), "{name}: {frame:?}");
+            }
+        }
     }
 
     #[test]

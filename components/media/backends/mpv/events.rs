@@ -112,17 +112,32 @@ fn forward_events(
         paused_for_zero_rate,
         ..Default::default()
     };
+    let mut params_size = None;
+    let mut quarter_turn = false;
     loop {
         let event = queue.wait(-1.0);
         if stopping.load(Ordering::Acquire) || event == Event::Shutdown {
             return;
         }
+        let resized = match &event {
+            Event::FileLoaded => {
+                quarter_turn = turn_frames(queue.handle());
+                params_size.is_some()
+            },
+            Event::PropertyChange { name, value } if name == "video-params" => {
+                params_size = display_size(value);
+                true
+            },
+            _ => false,
+        };
         // Without video parameters, e.g. once the file is unloaded, the size is unknown
         // again and the render thread stops rendering.
-        if let Event::PropertyChange { name, value } = &event &&
-            name == "video-params"
-        {
-            let (width, height) = display_size(value).unwrap_or((0, 0));
+        if resized {
+            let (width, height) = match params_size {
+                Some((width, height)) if quarter_turn => (height, width),
+                Some(size) => size,
+                None => (0, 0),
+            };
             video_size.set(width, height);
             wake_renderer();
         }
@@ -130,6 +145,41 @@ fn forward_events(
             let _ = sender.send(player_event);
         }
     }
+}
+
+/// Tells whether the width and height swap.
+fn turn_frames(handle: &MpvHandle) -> bool {
+    let rotation = match handle.get_node("track-list") {
+        Ok(Node::Array(tracks)) => played_video_track(&tracks).map_or(0, track_rotation),
+        _ => 0,
+    };
+    if let Some(filter) = rotation_filter(rotation) &&
+        let Err(error) = handle.command(&["vf", "set", filter])
+    {
+        warn!("MPV backend: cannot turn a rotated video: {error}");
+        return false;
+    }
+    is_quarter_turn(rotation)
+}
+
+fn track_rotation(track: &Node) -> i64 {
+    match track.get("demux-rotation") {
+        Some(Node::Int64(rotation)) => rotation.rem_euclid(360),
+        _ => 0,
+    }
+}
+
+fn rotation_filter(rotation: i64) -> Option<&'static str> {
+    match rotation {
+        90 => Some("lavfi=[transpose=clock]"),
+        180 => Some("lavfi=[hflip,vflip]"),
+        270 => Some("lavfi=[transpose=cclock]"),
+        _ => None,
+    }
+}
+
+fn is_quarter_turn(rotation: i64) -> bool {
+    matches!(rotation, 90 | 270)
 }
 
 /// The display size in `video-params`: the size of the decoded frames, corrected for the
@@ -142,16 +192,18 @@ fn display_size(params: &Node) -> Option<(u32, u32)> {
     Some((dimension("dw")?, dimension("dh")?))
 }
 
-/// The display size of the video track mpv plays, or else of the first one, from what the
-/// demuxer reports: mpv's `width` and `height` are 0 with `vid=no`, and before the first
-/// decoded frame they are the size of the container, without the aspect correction.
-fn video_track_display_size(tracks: &[Node]) -> Option<(u32, u32)> {
+fn played_video_track(tracks: &[Node]) -> Option<&Node> {
     let is_video = |track: &&Node| track.get("type").and_then(Node::as_str) == Some("video");
-    let track = tracks
+    tracks
         .iter()
         .filter(is_video)
         .find(|track| track.get("selected") == Some(&Node::Flag(true)))
-        .or_else(|| tracks.iter().find(is_video))?;
+        .or_else(|| tracks.iter().find(is_video))
+}
+
+/// From the demuxer: mpv's `width` and `height` are 0 with `vid=no`.
+fn video_track_display_size(tracks: &[Node]) -> Option<(u32, u32)> {
+    let track = played_video_track(tracks)?;
     let dimension = |key| match track.get(key) {
         Some(Node::Int64(value)) => u32::try_from(*value).ok().filter(|value| *value > 0),
         _ => None,
@@ -160,11 +212,13 @@ fn video_track_display_size(tracks: &[Node]) -> Option<(u32, u32)> {
         Some(Node::Double(ratio)) if ratio.is_finite() && *ratio > 0.0 => *ratio,
         _ => 1.0,
     };
-    Some(correct_aspect(
-        dimension("demux-w")?,
-        dimension("demux-h")?,
-        pixel_aspect,
-    ))
+    let (width, height) =
+        correct_aspect(dimension("demux-w")?, dimension("demux-h")?, pixel_aspect);
+    Some(if is_quarter_turn(track_rotation(track)) {
+        (height, width)
+    } else {
+        (width, height)
+    })
 }
 
 /// Applies a pixel aspect ratio as mpv does for `video-params/dw` and `dh`: wide pixels
@@ -586,6 +640,23 @@ mod tests {
         );
         assert_eq!(video_track_display_size(&[audio]), None);
         assert_eq!(video_track_display_size(&[video_track(0, 300, &[])]), None);
+    }
+
+    #[test]
+    fn quarter_turns_swap_the_metadata_size() {
+        let rotated = |rotation| {
+            video_track_display_size(&[video_track(
+                400,
+                300,
+                &[("demux-rotation", Node::Int64(rotation))],
+            )])
+        };
+        assert_eq!(rotated(90), Some((300, 400)));
+        assert_eq!(rotated(180), Some((400, 300)));
+        assert_eq!(rotated(270), Some((300, 400)));
+        assert_eq!(rotated(-90), Some((300, 400)));
+        assert_eq!(rotated(45), Some((400, 300)));
+        assert_eq!(rotation_filter(45), None);
     }
 
     #[cfg(has_libmpv)]
