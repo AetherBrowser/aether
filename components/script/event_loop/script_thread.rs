@@ -4134,7 +4134,7 @@ impl ScriptThread {
             script_source,
             base_url,
             ScriptOptions::ReturnsAValue,
-            ScriptFetchOptions::default_classic_script(),
+            ScriptFetchOptions::default(),
             Some(IntroductionType::JAVASCRIPT_URL),
             1, // line_number
         );

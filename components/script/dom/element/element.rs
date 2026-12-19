@@ -120,7 +120,7 @@ use crate::dom::bindings::domname::{
 };
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::{
-    Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId, SVGElementTypeId,
+    Castable, ElementTypeId, HTMLElementTypeId, MathMLElementTypeId, NodeTypeId, SVGElementTypeId,
     SVGGraphicsElementTypeId,
 };
 use crate::dom::bindings::num::Finite;
@@ -184,9 +184,11 @@ use crate::dom::html::internals::elementinternals::ElementInternals;
 use crate::dom::intersectionobserver::{IntersectionObserver, IntersectionObserverRegistration};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::links::htmlhyperlinkelementutils::HyperlinkElement;
-use crate::dom::mathmlelement::MathMLElement;
+use crate::dom::mathml::mathmlanchorelement::MathMLAnchorElement;
+use crate::dom::mathml::mathmlelement::MathMLElement;
 use crate::dom::mutationobserver::{Mutation, MutationObserver};
 use crate::dom::namednodemap::NamedNodeMap;
+use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::virtualmethods::{VirtualMethods, vtable_for};
 use crate::dom::node::{
     BindContext, ChildrenMutation, CloneChildrenFlag, IsShadowTree, MoveContext, Node, NodeDamage,
@@ -5730,6 +5732,12 @@ impl Element {
                 let element = self.downcast::<SVGAElement>().unwrap();
                 Some(element as &dyn Activatable)
             },
+            NodeTypeId::Element(ElementTypeId::MathMLElement(
+                MathMLElementTypeId::MathMLAnchorElement,
+            )) => {
+                let element = self.downcast::<MathMLAnchorElement>().unwrap();
+                Some(element as &dyn Activatable)
+            },
             _ => None,
         };
         element.filter(|elem| elem.is_instance_activatable())
@@ -5762,6 +5770,12 @@ impl Element {
                 SVGElementTypeId::SVGGraphicsElement(SVGGraphicsElementTypeId::SVGAElement),
             )) => {
                 let element = self.downcast::<SVGAElement>().unwrap();
+                Some(element as &dyn HyperlinkElement)
+            },
+            NodeTypeId::Element(ElementTypeId::MathMLElement(
+                MathMLElementTypeId::MathMLAnchorElement,
+            )) => {
+                let element = self.downcast::<MathMLAnchorElement>().unwrap();
                 Some(element as &dyn HyperlinkElement)
             },
             _ => None,
@@ -5915,6 +5929,21 @@ impl Element {
         {
             inclusive_ancestor.set_state(no_gc, ElementState::ACTIVE, value);
         }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-blur>
+    pub(crate) fn blur(&self, cx: &mut JSContext) {
+        // TODO: Run the unfocusing steps. Focus the top-level document, not
+        //       the current document.
+        if !self.focus_state() {
+            return;
+        }
+        // <https://html.spec.whatwg.org/multipage/#unfocusing-steps>
+        self.owner_document().focus_handler().focus(
+            cx,
+            &FocusableArea::Viewport,
+            FocusTrigger::Script,
+        );
     }
 
     pub(crate) fn focus_state(&self) -> bool {

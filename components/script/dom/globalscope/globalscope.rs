@@ -2342,6 +2342,9 @@ impl GlobalScope {
         if let Some(worker) = self.downcast::<PaintWorkletGlobalScope>() {
             return worker.image_cache();
         }
+        if let Some(worker) = self.downcast::<ServiceWorkerGlobalScope>() {
+            return worker.image_cache();
+        }
         unreachable!();
     }
 
@@ -2719,7 +2722,7 @@ impl GlobalScope {
     ) -> Result<(), JavaScriptEvaluationError> {
         run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
             let url = self.api_base_url();
-            let fetch_options = ScriptFetchOptions::default_classic_script();
+            let fetch_options = ScriptFetchOptions::default();
 
             let mut script_options = ScriptOptions::empty();
             script_options.set(ScriptOptions::ReturnsAValue, rval.is_some());

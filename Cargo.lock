@@ -8013,6 +8013,7 @@ dependencies = [
  "servo-fonts",
  "servo-script",
  "servo-url",
+ "stylo",
  "tempfile",
 ]
 
@@ -9360,6 +9361,7 @@ dependencies = [
  "cookie 0.18.3",
  "crossbeam-channel",
  "data-url",
+ "encoding_rs",
  "headers",
  "http",
  "hyper-util",
