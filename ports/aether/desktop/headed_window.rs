@@ -905,7 +905,7 @@ impl HeadedWindow {
                 window.queue_user_interface_command(UserInterfaceCommand::Back);
                 consumed = true;
             },
-            WindowEvent::KeyboardInput { .. }
+            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
                 if self.gui.borrow().webview_widget_focused() &&
                     !self.gui.borrow().is_menu_open() =>
             {
