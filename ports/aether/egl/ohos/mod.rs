@@ -907,7 +907,7 @@ static LOGGER: LazyLock<hilog::Logger> = LazyLock::new(|| {
         "script::dom::bindings::error",
         "script::dom::console",
         // Show GL errors by default.
-        "servo_canvas::webgl_thread",
+        "webgl::webgl_thread",
         "paint::paint",
         "paint::touch",
         "servo_constellation::constellation",
