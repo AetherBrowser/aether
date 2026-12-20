@@ -8603,6 +8603,7 @@ version = "0.9.0"
 dependencies = [
  "accesskit",
  "base64 0.23.1",
+ "bytes",
  "content-security-policy",
  "encoding_rs",
  "euclid",
@@ -9822,10 +9823,12 @@ name = "servo-storage"
 version = "0.9.0"
 dependencies = [
  "crossbeam-channel",
+ "http",
  "indexmap 2.14.2",
  "libc",
  "log",
  "malloc_size_of_derive",
+ "parking_lot",
  "postcard",
  "rusqlite",
  "rustc-hash 2.1.4",
@@ -9855,6 +9858,7 @@ dependencies = [
  "serde",
  "servo-base",
  "servo-malloc-size-of",
+ "servo-net-traits",
  "servo-profile-traits",
  "servo-url",
  "uuid",
@@ -11718,6 +11722,19 @@ dependencies = [
  "rusqlite",
  "uuid",
  "vedro-types",
+]
+
+[[package]]
+name = "vedro-sql"
+version = "0.9.0"
+
+[[package]]
+name = "vedro-sqlite"
+version = "0.9.0"
+dependencies = [
+ "rusqlite",
+ "tempfile",
+ "vedro-sql",
 ]
 
 [[package]]
