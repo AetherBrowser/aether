@@ -169,13 +169,11 @@ impl SpecificInputType for RadioInputType {
         context: &UnbindContext,
     ) {
         let root = context.parent.GetRootNode(&GetRootNodeOptions::empty());
-        for r in radio_group_iter(
-            input,
-            input.radio_group_name().as_ref(),
-            form_owner.as_deref(),
-            &root,
-        ) {
-            r.perform_validation_and_update(cx, ValidationFlags::all());
+        let group = input.radio_group_name();
+        // Revalidate the group through any member still in it.
+        let radio = radio_group_iter(input, group.as_ref(), form_owner.as_deref(), &root).next();
+        if let Some(radio) = radio {
+            perform_radio_group_validation(cx, &radio, group.as_ref());
         }
     }
 
@@ -252,12 +250,26 @@ pub(crate) fn perform_radio_group_validation(
     elem: &HTMLInputElement,
     group: Option<&Atom>,
 ) {
+    elem.perform_validation_and_update(cx, ValidationFlags::all());
+    let group_missing = elem
+        .validity_data()
+        .invalid_flags()
+        .contains(ValidationFlags::VALUE_MISSING);
+
     let root = elem
         .upcast::<Node>()
         .GetRootNode(&GetRootNodeOptions::empty());
     let form = elem.form_owner();
-    for r in radio_group_iter(elem, group, form.as_deref(), &root) {
-        r.perform_validation_and_update(cx, ValidationFlags::all());
+    for radio in radio_group_iter(elem, group, form.as_deref(), &root) {
+        // Another member's validity can only change through the group-wide missing state.
+        let radio_missing = radio
+            .validity_data()
+            .invalid_flags()
+            .contains(ValidationFlags::VALUE_MISSING);
+        if &*radio == elem || radio_missing == group_missing {
+            continue;
+        }
+        radio.perform_validation_and_update(cx, ValidationFlags::all());
     }
 }
 
