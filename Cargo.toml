@@ -156,7 +156,7 @@ keyboard-types = { version = "0.8.3", features = ["serde", "webdriver"] }
 kurbo = { version = "0.13.1", features = ["euclid"] }
 libc = "0.2"
 log = "0.4.32"
-mach2 = "0.7"
+mach2 = "0.8"
 malloc_size_of_derive = "0.1"
 markup5ever = "0.40"
 memmap2 = "0.9.10"
@@ -261,7 +261,7 @@ swapper = "0.1"
 syn = { version = "2", default-features = false, features = ["clone-impls", "derive", "parsing"] }
 synstructure = "0.13"
 sys-locale = "0.3"
-taffy = { version = "0.16.1", default-features = false, features = ["calc", "grid", "std"] }
+taffy = { version = "0.17.0", default-features = false, features = ["calc", "grid", "std"] }
 tempfile = "3"
 tendril = { version = "0.5", features = ["encoding_rs"] }
 tikv-jemalloc-sys = "0.8"
