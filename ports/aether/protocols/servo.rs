@@ -277,7 +277,9 @@ fn request_is_from_web_content(request: &Request) -> bool {
     }
 
     if let Origin::Origin(origin) = &request.origin &&
-        origin.scheme().is_some_and(is_web_scheme)
+        origin
+            .scheme()
+            .is_some_and(|scheme| is_web_scheme(scheme.as_str()))
     {
         return true;
     }

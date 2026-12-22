@@ -71,6 +71,7 @@ use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSharedMemory;
 use servo_base::id::HistoryStateId;
 use servo_config::pref;
+use servo_url::origin::Scheme;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::futures::OwnedNotified;
 use tokio::sync::mpsc::{
@@ -239,7 +240,7 @@ fn origin_url(request: &Request) -> Option<String> {
     let Origin::Origin(ImmutableOrigin::Tuple(scheme, host, _)) = &request.origin else {
         return None;
     };
-    Some(format!("{scheme}://{host}/"))
+    Some(format!("{}://{host}/", scheme.as_str()))
 }
 
 /// Step 11 of <https://fetch.spec.whatwg.org/#concept-fetch>.
@@ -2209,7 +2210,7 @@ fn cross_origin_resource_policy_internal_check(
                 // origin’s scheme is "https" or response’s URL’s scheme is not "https"
                 if let Origin::Origin(request_origin) = origin &&
                     is_schemelessy_same_site(request_origin, &response_url.origin()) &&
-                    (request_origin.scheme() == Some("https") ||
+                    (request_origin.scheme() == Some(&Scheme::Https) ||
                         response_url.scheme() != "https")
                 {
                     return CrossOriginResourcePolicy::Allowed;
@@ -3031,13 +3032,15 @@ pub fn serialize_origin(origin: &ImmutableOrigin) -> headers::Origin {
         ImmutableOrigin::Tuple(scheme, host, port) => {
             // Note: This must be kept in sync with `Origin::ascii_serialization()`, which does not
             // use the port number when a default port is used.
-            let port = match (scheme.as_ref(), port) {
-                ("http" | "ws", 80) | ("https" | "wss", 443) | ("ftp", 21) => None,
+            let port = match (scheme, port) {
+                (Scheme::Http | Scheme::Ws, 80) |
+                (Scheme::Https | Scheme::Wss, 443) |
+                (Scheme::Ftp, 21) => None,
                 _ => Some(*port),
             };
 
             // TODO: Ensure that hyper/servo don't disagree about valid origin headers
-            headers::Origin::try_from_parts(scheme, &host.to_string(), port)
+            headers::Origin::try_from_parts(scheme.as_str(), &host.to_string(), port)
                 .unwrap_or(headers::Origin::NULL)
         },
     }
@@ -3079,7 +3082,7 @@ fn append_a_request_origin_header(request: &mut Request) {
                     // If request’s origin is a tuple origin, its scheme is "https", and
                     // request’s current URL’s scheme is not "https", then set serializedOrigin to `null`.
                     if let ImmutableOrigin::Tuple(scheme, _, _) = &request_origin &&
-                        scheme == "https" &&
+                        scheme == &Scheme::Https &&
                         request.current_url().scheme() != "https"
                     {
                         serialized_origin = headers::Origin::NULL;

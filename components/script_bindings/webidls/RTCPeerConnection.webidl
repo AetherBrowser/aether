@@ -24,8 +24,8 @@ interface RTCPeerConnection : EventTarget {
     // readonly attribute RTCPeerConnectionState connectionState;
     // readonly attribute boolean?               canTrickleIceCandidates;
     // static sequence<RTCIceServer>      getDefaultIceServers();
-    // RTCConfiguration                   getConfiguration();
-    // void                               setConfiguration(RTCConfiguration configuration);
+    RTCConfiguration getConfiguration();
+    [Throws] undefined setConfiguration(optional RTCConfiguration configuration = {});
     undefined                               close();
              attribute EventHandler           onnegotiationneeded;
              attribute EventHandler           onicecandidate;
@@ -67,10 +67,9 @@ enum RTCBundlePolicy {
     "max-bundle"
 };
 
+// https://w3c.github.io/webrtc-pc/#dom-rtcrtcpmuxpolicy
 enum RTCRtcpMuxPolicy {
-    // At risk due to lack of implementers' interest.
-    "negotiate",
-    "require"
+  "require"
 };
 
 dictionary RTCOfferAnswerOptions {

@@ -598,12 +598,21 @@ impl WindowProxy {
 
         // Step 13. Let targetNavigable and windowType be the result of applying the rules for
         // choosing a navigable given target, sourceDocument's node navigable, and noopener.
-        let (chosen, window_type) =
-            match self.choose_a_navigable(cx, &non_empty_target, noopener, false) {
-                (Some(chosen), window_type) => (chosen, window_type),
-                // Step 14. If targetNavigable is null, then return null.
-                (None, _) => return Ok(None),
-            };
+        let Some(source_browsing_context) = source_document.browsing_context() else {
+            return Ok(None);
+        };
+
+        let (chosen, window_type) = match self.choose_a_navigable(
+            cx,
+            &source_browsing_context,
+            &non_empty_target,
+            noopener,
+            false,
+        ) {
+            (Some(chosen), window_type) => (chosen, window_type),
+            // Step 14. If targetNavigable is null, then return null.
+            (None, _) => return Ok(None),
+        };
         let target_document = match chosen.document() {
             Some(target_document) => target_document,
             None => return Ok(None),
@@ -701,13 +710,14 @@ impl WindowProxy {
     pub(crate) fn choose_a_navigable(
         &self,
         cx: &mut JSContext,
+        current_navigable: &WindowProxy,
         name: &DOMString,
         noopener: bool,
         in_new_window: bool,
     ) -> (Option<DomRoot<WindowProxy>>, WindowOpenType) {
         // Step 3. Let sandboxingFlagSet be currentNavigable's active document's active
         // sandboxing flag set.
-        let sandboxing_flag_set = self
+        let sandboxing_flag_set = current_navigable
             .document()
             .map(|document| document.active_sandboxing_flag_set())
             .unwrap_or_default();
@@ -715,6 +725,7 @@ impl WindowProxy {
         let chosen = if name.is_empty() || name.eq_ignore_ascii_case("_self") {
             // Step 4. If name is the empty string or an ASCII case-insensitive match for
             // "_self", then set chosen to currentNavigable.
+            // <https://github.com/whatwg/html/issues/13484> for why we use `self`.
             Some(DomRoot::from_ref(self))
         } else if name.eq_ignore_ascii_case("_parent") {
             // Step 5. Otherwise, if name is an ASCII case-insensitive match for
@@ -775,11 +786,7 @@ impl WindowProxy {
         let mut window_type = WindowOpenType::NewAndUnrestricted;
 
         // Substep 3. Let currentDocument be currentNavigable's active document.
-        let current_document = self
-            .currently_active
-            .get()
-            .and_then(ScriptThread::find_document)
-            .unwrap();
+        let current_document = current_navigable.document().unwrap();
 
         // Substep 1. Consume user activation of currentNavigable's active window.
         current_document.window().consume_user_activation();
@@ -819,7 +826,7 @@ impl WindowProxy {
             // Substep 7.2. Set chosen to the result of creating a new top-level traversable
             // given null, targetName, and currentNavigable.
             // TODO: pass `null` here instead
-            self.creating_a_new_top_level_traversable(
+            current_navigable.creating_a_new_top_level_traversable(
                 cx,
                 true,
                 target_name,
@@ -832,7 +839,7 @@ impl WindowProxy {
             // Substep 8.1. Set chosen to the result of creating a new top-level traversable given
             // currentNavigable's active browsing context, targetName, and currentNavigable.
             // TODO: instead of the boolean, pass the browsing context here
-            self.creating_a_new_top_level_traversable(
+            current_navigable.creating_a_new_top_level_traversable(
                 cx,
                 false,
                 target_name,

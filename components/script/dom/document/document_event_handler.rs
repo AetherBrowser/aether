@@ -3517,6 +3517,7 @@ impl DocumentEventHandler {
         };
         let (browsing_context, window_open_type) = browsing_context.choose_a_navigable(
             cx,
+            &browsing_context,
             &DOMString::from_static("_blank"),
             true, /* noopener */
             in_new_window,
