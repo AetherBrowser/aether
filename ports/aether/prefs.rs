@@ -122,6 +122,7 @@ pub(crate) struct ServoShellPreferences {
     #[allow(unused)]
     pub memory_output: bool,
     /// Whether to check the SQL implementation used for storage at startup.
+    #[cfg(feature = "storage-sql-conformance")]
     pub check_storage_sql_conformance: bool,
     /// Directory of `prefs.json`, `search.json`, `home.json`, and filter lists.
     pub config_directory: Option<PathBuf>,
@@ -153,6 +154,7 @@ impl Default for ServoShellPreferences {
             log_to_file: false,
             experimental_preferences_enabled: false,
             memory_output: false,
+            #[cfg(feature = "storage-sql-conformance")]
             check_storage_sql_conformance: false,
             config_directory: None,
         }
@@ -748,6 +750,12 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         log::error!("Memory reporting only works with tracing and tracing-hitrace enabled.");
     }
 
+    if cmd_args.check_storage_sql_conformance && !cfg!(feature = "storage-sql-conformance") {
+        log::error!("--check-storage-sql-conformance needs the `storage-sql-conformance` feature");
+        eprintln!("--check-storage-sql-conformance needs the `storage-sql-conformance` feature");
+        return ArgumentParsingResult::ErrorParsing;
+    }
+
     // Argument-parsing tests must not depend on a search.json or home.json on this machine.
     let search_engines = if cfg!(test) {
         SearchEngines::builtin()
@@ -786,6 +794,7 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         #[cfg(target_env = "ohos")]
         log_to_file: cmd_args.log_to_file,
         memory_output: cmd_args.memory_output,
+        #[cfg(feature = "storage-sql-conformance")]
         check_storage_sql_conformance: cmd_args.check_storage_sql_conformance,
         config_directory,
     };
@@ -968,6 +977,7 @@ fn test_profiling_args() {
     );
 }
 
+#[cfg(feature = "storage-sql-conformance")]
 #[test]
 fn test_check_storage_sql_conformance_flag() {
     assert!(!test_parse("").2.check_storage_sql_conformance);
@@ -976,6 +986,16 @@ fn test_check_storage_sql_conformance_flag() {
             .2
             .check_storage_sql_conformance
     );
+}
+
+#[cfg(not(feature = "storage-sql-conformance"))]
+#[test]
+fn test_check_storage_sql_conformance_flag_needs_the_feature() {
+    let args = ["--check-storage-sql-conformance"];
+    assert!(matches!(
+        parse_command_line_arguments(args.as_slice()),
+        ArgumentParsingResult::ErrorParsing
+    ));
 }
 
 #[test]

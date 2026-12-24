@@ -601,6 +601,11 @@ impl ServoShellWindow {
                         }
                     }
                 },
+                UserInterfaceCommand::Stop => {
+                    if let Some(active_webview) = self.active_webview() {
+                        active_webview.stop();
+                    }
+                },
                 UserInterfaceCommand::Home => {
                     self.set_needs_update();
                     if let Some(active_webview) = self.active_webview() {
