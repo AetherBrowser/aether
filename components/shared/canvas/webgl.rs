@@ -489,8 +489,6 @@ pub enum WebGLCommand {
         format: u32,
         data: TruncatedDebug<GenericSharedMemory>,
     },
-    DrawingBufferWidth(GenericSender<i32>),
-    DrawingBufferHeight(GenericSender<i32>),
     Finish(GenericSender<()>),
     Flush,
     GenerateMipmap(u32),
@@ -1652,7 +1650,7 @@ impl TexDataType {
             TexDataType::UnsignedInt248 => 4,
             TexDataType::Float => 4,
             TexDataType::HalfFloat => 2,
-            TexDataType::Float32UnsignedInt248Rev => 4,
+            TexDataType::Float32UnsignedInt248Rev => 8,
         }
     }
 
@@ -1671,7 +1669,7 @@ impl TexDataType {
             TexDataType::UnsignedInt => 1,
             TexDataType::UnsignedInt10f11f11fRev => 3,
             TexDataType::UnsignedInt2101010Rev => 4,
-            TexDataType::UnsignedInt5999Rev => 4,
+            TexDataType::UnsignedInt5999Rev => 3,
             TexDataType::UnsignedInt248 => 2,
             TexDataType::Float => 1,
             TexDataType::HalfFloat => 1,
@@ -1690,6 +1688,11 @@ impl TexDataType {
             _ => WebGLVersion::WebGL2,
         }
     }
+}
+
+/// Returns the bytes one pixel of `format` and `data_type` takes in client memory.
+pub fn bytes_per_pixel(format: TexFormat, data_type: TexDataType) -> u32 {
+    data_type.element_size() * format.components() / data_type.components_per_element()
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]

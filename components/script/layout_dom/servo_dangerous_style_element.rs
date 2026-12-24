@@ -18,7 +18,7 @@ use script_bindings::root::DomRoot;
 use selectors::Element as _;
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
 use selectors::bloom::{BLOOM_HASH_MASK, BloomFilter};
-use selectors::matching::{ElementSelectorFlags, MatchingContext, VisitedHandlingMode};
+use selectors::matching::{ElementSelectorFlags, MatchingContext};
 use selectors::sink::Push;
 use servo_arc::{Arc, ArcBorrow};
 use style::CaseSensitivityExt;
@@ -431,11 +431,8 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         self.element.is_body_element_of_html_element_root()
     }
 
-    fn synthesize_presentational_hints_for_legacy_attributes<'a, V>(
-        &self,
-        _visited_handling: VisitedHandlingMode,
-        hints: &mut V,
-    ) where
+    fn synthesize_presentational_hints_for_legacy_attributes<'a, V>(&self, hints: &mut V)
+    where
         V: Push<ApplicableDeclarationBlock<'a>>,
     {
         self.element
@@ -564,6 +561,10 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
                 return true;
             }
 
+            if old.get_writing_mode() != new.get_writing_mode() {
+                return true;
+            }
+
             // NOTE: This should be kept in sync with the checks in `impl
             // StyleExt::establishes_block_formatting_context` for `ComputedValues` in
             // `components/layout/style_ext.rs`.
@@ -623,16 +624,15 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         };
 
         let text_shaping_needs_recollect = || {
-            if !old.writing_mode_equals(new) ||
-                !old.direction_equals(new) ||
+            if !old.direction_equals(new) ||
                 !old.unicode_bidi_equals(new) ||
                 !old.text_orientation_equals(new)
             {
                 return true;
             }
 
-            let old_text = old.get_inherited_text().clone();
-            let new_text = new.get_inherited_text().clone();
+            let old_text = old.get_inherited_text();
+            let new_text = new.get_inherited_text();
             if old_text.white_space_collapse != new_text.white_space_collapse ||
                 old_text.text_transform != new_text.text_transform ||
                 old_text.word_break != new_text.word_break ||

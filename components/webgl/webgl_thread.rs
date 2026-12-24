@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::{slice, thread};
 
-use bitflags::bitflags;
 use byteorder::{ByteOrder, NativeEndian, WriteBytesExt};
 use euclid::default::Size2D;
 use glow::{
@@ -44,7 +43,7 @@ use servo_canvas_traits::webgl::{
     WebGLCreateContextResult, WebGLFramebufferBindingRequest, WebGLFramebufferId, WebGLMsg,
     WebGLMsgSender, WebGLProgramId, WebGLQueryId, WebGLRenderbufferId, WebGLSLVersion,
     WebGLSamplerId, WebGLShaderId, WebGLSyncId, WebGLTextureId, WebGLVersion, WebGLVertexArrayId,
-    YAxisTreatment,
+    YAxisTreatment, bytes_per_pixel,
 };
 use surfman::chains::{PreserveBuffer, SwapChains, SwapChainsAPI};
 use surfman::{
@@ -623,15 +622,29 @@ impl WebGLThread {
             device.context_id(&ctx),
         );
 
+        let descriptor = device.context_descriptor(&ctx);
+        let descriptor_attributes = device.context_descriptor_attributes(&descriptor);
+        let gl_version = descriptor_attributes.version;
+
+        // On macOS, OpenGL.framework exports the core vertex array entry points even in
+        // a legacy (GL 2.1) context, where calling them fails with GL_INVALID_OPERATION.
+        // glow only falls back to the *APPLE entry points when the core ones fail to load,
+        // so hand it the APPLE ones under the core names.
+        // <https://github.com/servo/servo/issues/50104>
+        // <https://github.com/grovesNL/glow/issues/377>
+        let use_apple_vertex_array =
+            cfg!(target_os = "macos") && api_type == GlType::Gl && gl_version.major < 3;
         let gl = unsafe {
-            Rc::new(match api_type {
-                GlType::Gl => glow::Context::from_loader_function(|symbol_name| {
-                    device.get_proc_address(&ctx, symbol_name)
-                }),
-                GlType::Gles => glow::Context::from_loader_function(|symbol_name| {
-                    device.get_proc_address(&ctx, symbol_name)
-                }),
-            })
+            Rc::new(glow::Context::from_loader_function(|symbol_name| {
+                let symbol_name = match symbol_name {
+                    "glGenVertexArrays" if use_apple_vertex_array => "glGenVertexArraysAPPLE",
+                    "glBindVertexArray" if use_apple_vertex_array => "glBindVertexArrayAPPLE",
+                    "glDeleteVertexArrays" if use_apple_vertex_array => "glDeleteVertexArraysAPPLE",
+                    "glIsVertexArray" if use_apple_vertex_array => "glIsVertexArrayAPPLE",
+                    symbol_name => symbol_name,
+                };
+                device.get_proc_address(&ctx, symbol_name)
+            }))
         };
 
         let limits = GLLimits::detect(&gl, webgl_version);
@@ -646,9 +659,6 @@ impl WebGLThread {
                 .map_err(|err| format!("Failed to resize swap chain: {:?}", err))?;
         }
 
-        let descriptor = device.context_descriptor(&ctx);
-        let descriptor_attributes = device.context_descriptor_attributes(&descriptor);
-        let gl_version = descriptor_attributes.version;
         let has_alpha = requested_flags.contains(ContextAttributeFlags::ALPHA);
 
         device.make_context_current(&ctx).unwrap();
@@ -1905,22 +1915,6 @@ impl WebGLImpl {
                     levels,
                 );
             },
-            WebGLCommand::DrawingBufferWidth(ref sender) => {
-                let size = device
-                    .context_surface_info(ctx)
-                    .unwrap()
-                    .expect("Where's the front buffer?")
-                    .size;
-                sender.send(size.width).unwrap()
-            },
-            WebGLCommand::DrawingBufferHeight(ref sender) => {
-                let size = device
-                    .context_surface_info(ctx)
-                    .unwrap()
-                    .expect("Where's the front buffer?")
-                    .size;
-                sender.send(size.height).unwrap()
-            },
             WebGLCommand::Finish(ref sender) => Self::finish(gl, sender),
             WebGLCommand::Flush => unsafe { gl.flush() },
             WebGLCommand::GenerateMipmap(target) => unsafe { gl.generate_mipmap(target) },
@@ -2635,14 +2629,6 @@ impl WebGLImpl {
         }
     }
 
-    fn tex_bytes_per_pixel(format: TexFormat, data_type: TexDataType) -> usize {
-        match data_type {
-            TexDataType::Float32UnsignedInt248Rev => 8,
-            _ if data_type.components_per_element() > 1 => data_type.element_size() as usize,
-            _ => (format.components() * data_type.element_size()) as usize,
-        }
-    }
-
     /// Zero-initializes a texture after texStorage allocation using tex_sub_image_2d or tex_sub_image_3d.
     /// This is required by WebGL for security to prevent information leakage
     /// from uninitialized GPU memory without causing state corruption or format incompatibility.
@@ -2663,7 +2649,7 @@ impl WebGLImpl {
             return;
         };
         let unsized_format = internal_format.to_unsized();
-        let bpp = Self::tex_bytes_per_pixel(unsized_format, data_type);
+        let bpp = bytes_per_pixel(unsized_format, data_type) as usize;
 
         let gl_type = if data_type == TexDataType::HalfFloat {
             gl::HALF_FLOAT
@@ -3152,21 +3138,19 @@ fn prepare_pixels(
     }
 
     if let Some(pixel_format) = pixel_format {
-        pixels =
-            image_to_tex_image_data(pixel_format, format, data_type, pixels.into_owned()).into();
+        pixels = image_to_tex_image_data(pixel_format, format, data_type, pixels);
     }
 
     if y_axis_treatment == YAxisTreatment::Flipped {
-        // FINISHME: Consider doing premultiply and flip in a single mutable Vec.
+        // FINISHME: Apply alpha conversion and Y-axis flipping in a single pass.
         pixels = flip_pixels_y(
             format,
             data_type,
             size.width as usize,
             size.height as usize,
             unpacking_alignment as usize,
-            pixels.into_owned(),
-        )
-        .into();
+            pixels,
+        );
     }
 
     pixels
@@ -3174,17 +3158,17 @@ fn prepare_pixels(
 
 /// Translates an image in rgba8 (red in the first byte) format to
 /// the format that was requested of TexImage.
-fn image_to_tex_image_data(
+fn image_to_tex_image_data<'a>(
     pixel_format: PixelFormat,
     format: TexFormat,
     data_type: TexDataType,
-    mut pixels: Vec<u8>,
-) -> Vec<u8> {
+    mut pixels: Cow<'a, [u8]>,
+) -> Cow<'a, [u8]> {
     // hint for vector allocation sizing.
     let pixel_count = pixels.len() / 4;
 
     match pixel_format {
-        PixelFormat::BGRA8 => pixels::rgba8_byte_swap_colors_inplace(&mut pixels),
+        PixelFormat::BGRA8 => pixels::rgba8_byte_swap_colors_inplace(pixels.to_mut()),
         PixelFormat::RGBA8 => {},
         _ => unimplemented!("unsupported pixel format ({:?})", pixel_format),
     }
@@ -3194,6 +3178,7 @@ fn image_to_tex_image_data(
         (TexFormat::RGBAInteger, TexDataType::UnsignedByte) => pixels,
         (TexFormat::RGB, TexDataType::UnsignedByte) |
         (TexFormat::RGBInteger, TexDataType::UnsignedByte) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let rgb = {
                     let rgb = &pixels[i * 4..i * 4 + 3];
@@ -3202,27 +3187,30 @@ fn image_to_tex_image_data(
                 pixels[i * 3..i * 3 + 3].copy_from_slice(&rgb);
             }
             pixels.truncate(pixel_count * 3);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::Alpha, TexDataType::UnsignedByte) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = pixels[i * 4 + 3];
                 pixels[i] = p;
             }
             pixels.truncate(pixel_count);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::Luminance, TexDataType::UnsignedByte) |
         (TexFormat::Red, TexDataType::UnsignedByte) |
         (TexFormat::RedInteger, TexDataType::UnsignedByte) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = pixels[i * 4];
                 pixels[i] = p;
             }
             pixels.truncate(pixel_count);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::LuminanceAlpha, TexDataType::UnsignedByte) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let (lum, a) = {
                     let rgba = &pixels[i * 4..i * 4 + 4];
@@ -3232,10 +3220,11 @@ fn image_to_tex_image_data(
                 pixels[i * 2 + 1] = a;
             }
             pixels.truncate(pixel_count * 2);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::RG, TexDataType::UnsignedByte) |
         (TexFormat::RGInteger, TexDataType::UnsignedByte) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let (r, g) = {
                     let rgba = &pixels[i * 4..i * 4 + 4];
@@ -3245,9 +3234,10 @@ fn image_to_tex_image_data(
                 pixels[i * 2 + 1] = g;
             }
             pixels.truncate(pixel_count * 2);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::RGBA, TexDataType::UnsignedShort4444) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = {
                     let rgba = &pixels[i * 4..i * 4 + 4];
@@ -3259,9 +3249,10 @@ fn image_to_tex_image_data(
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
             pixels.truncate(pixel_count * 2);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::RGBA, TexDataType::UnsignedShort5551) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = {
                     let rgba = &pixels[i * 4..i * 4 + 4];
@@ -3273,9 +3264,10 @@ fn image_to_tex_image_data(
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
             pixels.truncate(pixel_count * 2);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::RGB, TexDataType::UnsignedShort565) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = {
                     let rgb = &pixels[i * 4..i * 4 + 3];
@@ -3286,6 +3278,26 @@ fn image_to_tex_image_data(
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
             pixels.truncate(pixel_count * 2);
+            Cow::Owned(pixels)
+        },
+        // The packed `_REV` types hold the first component in the lowest bits.
+        (TexFormat::RGBA, TexDataType::UnsignedInt2101010Rev) => {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
+                let p = rescale_unorm8(rgba8[0], 10) |
+                    (rescale_unorm8(rgba8[1], 10) << 10) |
+                    (rescale_unorm8(rgba8[2], 10) << 20) |
+                    (rescale_unorm8(rgba8[3], 2) << 30);
+                NativeEndian::write_u32(rgba8, p);
+            }
+            pixels
+        },
+        (TexFormat::RGB, TexDataType::UnsignedInt10f11f11fRev) => {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
+                let p = unorm8_to_ufloat_bits(rgba8[0], 6) |
+                    (unorm8_to_ufloat_bits(rgba8[1], 6) << 11) |
+                    (unorm8_to_ufloat_bits(rgba8[2], 5) << 22);
+                NativeEndian::write_u32(rgba8, p);
+            }
             pixels
         },
         (TexFormat::RGBA, TexDataType::Float) => {
@@ -3304,7 +3316,7 @@ fn image_to_tex_image_data(
                     .write_f32::<NativeEndian>(unorm8_to_float(rgba8[3]))
                     .unwrap();
             }
-            rgbaf32
+            Cow::Owned(rgbaf32)
         },
 
         (TexFormat::RGB, TexDataType::Float) => {
@@ -3320,11 +3332,11 @@ fn image_to_tex_image_data(
                     .write_f32::<NativeEndian>(unorm8_to_float(rgba8[2]))
                     .unwrap();
             }
-            rgbf32
+            Cow::Owned(rgbf32)
         },
 
         (TexFormat::Alpha, TexDataType::Float) => {
-            for rgba8 in pixels.chunks_mut(4) {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
                 let p = unorm8_to_float(rgba8[3]);
                 NativeEndian::write_f32(rgba8, p);
             }
@@ -3332,7 +3344,7 @@ fn image_to_tex_image_data(
         },
 
         (TexFormat::Luminance, TexDataType::Float) | (TexFormat::Red, TexDataType::Float) => {
-            for rgba8 in pixels.chunks_mut(4) {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
                 let p = unorm8_to_float(rgba8[0]);
                 NativeEndian::write_f32(rgba8, p);
             }
@@ -3347,7 +3359,7 @@ fn image_to_tex_image_data(
                 data.write_f32::<NativeEndian>(unorm8_to_float(rgba8[3]))
                     .unwrap();
             }
-            data
+            Cow::Owned(data)
         },
 
         (TexFormat::RG, TexDataType::Float) => {
@@ -3358,7 +3370,7 @@ fn image_to_tex_image_data(
                 data.write_f32::<NativeEndian>(unorm8_to_float(rgba8[1]))
                     .expect("Writing to a Vec cannot fail");
             }
-            data
+            Cow::Owned(data)
         },
 
         (TexFormat::RGBA, TexDataType::HalfFloat) => {
@@ -3377,7 +3389,7 @@ fn image_to_tex_image_data(
                     .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[3])).to_bits())
                     .unwrap();
             }
-            rgbaf16
+            Cow::Owned(rgbaf16)
         },
 
         (TexFormat::RGB, TexDataType::HalfFloat) => {
@@ -3393,27 +3405,29 @@ fn image_to_tex_image_data(
                     .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[2])).to_bits())
                     .unwrap();
             }
-            rgbf16
+            Cow::Owned(rgbf16)
         },
         (TexFormat::Alpha, TexDataType::HalfFloat) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = f16::from_f32(unorm8_to_float(pixels[i * 4 + 3])).to_bits();
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
             pixels.truncate(pixel_count * 2);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::Luminance, TexDataType::HalfFloat) |
         (TexFormat::Red, TexDataType::HalfFloat) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = f16::from_f32(unorm8_to_float(pixels[i * 4])).to_bits();
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
             pixels.truncate(pixel_count * 2);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::LuminanceAlpha, TexDataType::HalfFloat) => {
-            for rgba8 in pixels.chunks_mut(4) {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
                 let lum = f16::from_f32(unorm8_to_float(rgba8[0])).to_bits();
                 let a = f16::from_f32(unorm8_to_float(rgba8[3])).to_bits();
                 NativeEndian::write_u16(&mut rgba8[0..2], lum);
@@ -3422,7 +3436,7 @@ fn image_to_tex_image_data(
             pixels
         },
         (TexFormat::RG, TexDataType::HalfFloat) => {
-            for rgba8 in pixels.chunks_mut(4) {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
                 let r = f16::from_f32(unorm8_to_float(rgba8[0])).to_bits();
                 let g = f16::from_f32(unorm8_to_float(rgba8[1])).to_bits();
                 NativeEndian::write_u16(&mut rgba8[0..2], r);
@@ -3441,6 +3455,20 @@ fn image_to_tex_image_data(
 /// Converts an 8-bit normalized value to a float in `0.0..=1.0`.
 fn unorm8_to_float(value: u8) -> f32 {
     value as f32 / u8::MAX as f32
+}
+
+/// Rescales an 8-bit normalized value to `bits` bits, rounded to nearest.
+fn rescale_unorm8(value: u8, bits: u32) -> u32 {
+    let max = u8::MAX as u32;
+    (value as u32 * ((1 << bits) - 1) + max / 2) / max
+}
+
+/// Encodes an 8-bit normalized value as an unsigned float with the half-float exponent and
+/// `mantissa_bits` mantissa bits, rounded to nearest.
+fn unorm8_to_ufloat_bits(value: u8, mantissa_bits: u32) -> u32 {
+    let half = f16::from_f32(unorm8_to_float(value)).to_bits() as u32;
+    let dropped_bits = f16::MANTISSA_DIGITS - 1 - mantissa_bits;
+    (half + (1 << (dropped_bits - 1))) >> dropped_bits
 }
 
 fn premultiply_inplace(format: TexFormat, data_type: TexDataType, pixels: &mut [u8]) {
@@ -3482,31 +3510,48 @@ fn premultiply_inplace(format: TexFormat, data_type: TexDataType, pixels: &mut [
     }
 }
 
-/// Flips the pixels in the Vec on the Y axis.
-fn flip_pixels_y(
+/// Flips the pixels on the Y axis, reusing the buffer if already owned.
+fn flip_pixels_y<'a>(
     format: TexFormat,
     data_type: TexDataType,
     width: usize,
     height: usize,
     unpacking_alignment: usize,
-    pixels: Vec<u8>,
-) -> Vec<u8> {
-    let cpp = (data_type.element_size() * format.components() / data_type.components_per_element())
-        as usize;
+    pixels: Cow<'a, [u8]>,
+) -> Cow<'a, [u8]> {
+    let row_bytes = width * bytes_per_pixel(format, data_type) as usize;
+    let stride = (row_bytes + unpacking_alignment - 1) & !(unpacking_alignment - 1);
+    let row_padding = stride - row_bytes;
 
-    let stride = (width * cpp + unpacking_alignment - 1) & !(unpacking_alignment - 1);
+    match pixels {
+        Cow::Owned(mut pixels) => {
+            // The input may omit padding after the last row.
+            pixels.resize(height * stride, 0);
 
-    let mut flipped = Vec::<u8>::with_capacity(pixels.len());
+            for row in 0..height / 2 {
+                let top_start = row * stride;
+                let bottom_start = (height - 1 - row) * stride;
+                let (before_bottom, from_bottom) = pixels.split_at_mut(bottom_start);
+                // Swap only the pixel data so padding bytes stay in place.
+                let top = &mut before_bottom[top_start..top_start + row_bytes];
+                let bottom = &mut from_bottom[..row_bytes];
+                top.swap_with_slice(bottom);
+            }
 
-    for y in 0..height {
-        let flipped_y = height - 1 - y;
-        let start = flipped_y * stride;
+            Cow::Owned(pixels)
+        },
+        Cow::Borrowed(pixels) => {
+            let mut flipped = Vec::with_capacity(height * stride);
 
-        flipped.extend_from_slice(&pixels[start..(start + width * cpp)]);
-        flipped.extend(vec![0u8; stride - width * cpp]);
+            for source_row in (0..height).rev() {
+                let start = source_row * stride;
+                flipped.extend_from_slice(&pixels[start..start + row_bytes]);
+                flipped.resize(flipped.len() + row_padding, 0);
+            }
+
+            Cow::Owned(flipped)
+        },
     }
-
-    flipped
 }
 
 // Clamp a size to the current GL context's max viewport
@@ -3574,76 +3619,65 @@ impl SurfmanContextAttributeFlagsConvert for GLContextAttributes {
     }
 }
 
-bitflags! {
-    struct FramebufferRebindingFlags: u8 {
-        const REBIND_READ_FRAMEBUFFER = 0x1;
-        const REBIND_DRAW_FRAMEBUFFER = 0x2;
-    }
-}
-
 struct FramebufferRebindingInfo {
-    flags: FramebufferRebindingFlags,
+    read_framebuffer: Option<gl::Framebuffer>,
+    draw_framebuffer: Option<gl::Framebuffer>,
+    surface_framebuffer: Option<gl::Framebuffer>,
     viewport: [GLint; 4],
 }
 
 impl FramebufferRebindingInfo {
+    /// Snapshot the current READ/DRAW framebuffer bindings, surface FBO, and viewport rectngle.
     fn detect(device: &Device, context: &Context, gl: &Gl) -> FramebufferRebindingInfo {
         unsafe {
             let read_framebuffer = gl.get_parameter_framebuffer(gl::READ_FRAMEBUFFER_BINDING);
             let draw_framebuffer = gl.get_parameter_framebuffer(gl::DRAW_FRAMEBUFFER_BINDING);
-
-            let context_surface_framebuffer = device
+            let surface_framebuffer = device
                 .context_surface_info(context)
                 .unwrap()
                 .unwrap()
                 .framebuffer_object;
 
-            let mut flags = FramebufferRebindingFlags::empty();
-            if context_surface_framebuffer == read_framebuffer {
-                flags.insert(FramebufferRebindingFlags::REBIND_READ_FRAMEBUFFER);
-            }
-            if context_surface_framebuffer == draw_framebuffer {
-                flags.insert(FramebufferRebindingFlags::REBIND_DRAW_FRAMEBUFFER);
-            }
-
             let mut viewport = [0; 4];
             gl.get_parameter_i32_slice(gl::VIEWPORT, &mut viewport);
 
-            FramebufferRebindingInfo { flags, viewport }
+            FramebufferRebindingInfo {
+                read_framebuffer,
+                draw_framebuffer,
+                surface_framebuffer,
+                viewport,
+            }
         }
     }
 
+    /// Restore the saved framebuffer bindings and viewport rectngle.
+    /// Remap old surface FBO binding to the current surface FBO.
     fn apply(self, device: &Device, context: &Context, gl: &Gl) {
-        if self.flags.is_empty() {
-            return;
-        }
-
-        let context_surface_framebuffer = device
+        let current_surface_framebuffer = device
             .context_surface_info(context)
             .unwrap()
             .unwrap()
             .framebuffer_object;
-        if self
-            .flags
-            .contains(FramebufferRebindingFlags::REBIND_READ_FRAMEBUFFER)
-        {
-            unsafe { gl.bind_framebuffer(gl::READ_FRAMEBUFFER, context_surface_framebuffer) };
-        }
-        if self
-            .flags
-            .contains(FramebufferRebindingFlags::REBIND_DRAW_FRAMEBUFFER)
-        {
-            unsafe { gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, context_surface_framebuffer) };
-        }
+        // If previously bound to surface FBO, bind to current one.
+        // Don't change Offscreen FBO.
+        let remap = |framebuffer| {
+            if framebuffer == self.surface_framebuffer {
+                current_surface_framebuffer
+            } else {
+                framebuffer
+            }
+        };
 
         unsafe {
+            gl.bind_framebuffer(gl::READ_FRAMEBUFFER, remap(self.read_framebuffer));
+            gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, remap(self.draw_framebuffer));
             gl.viewport(
                 self.viewport[0],
                 self.viewport[1],
                 self.viewport[2],
                 self.viewport[3],
-            )
-        };
+            );
+        }
     }
 }
 
@@ -3673,80 +3707,95 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_tex_bytes_per_pixel() {
+    fn test_bytes_per_pixel() {
         // Standard uncompressed formats
         assert_eq!(
-            WebGLImpl::tex_bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedByte),
+            bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedByte),
             4
         );
         assert_eq!(
-            WebGLImpl::tex_bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedByte),
+            bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedByte),
             3
         );
+        assert_eq!(bytes_per_pixel(TexFormat::RG, TexDataType::UnsignedByte), 2);
         assert_eq!(
-            WebGLImpl::tex_bytes_per_pixel(TexFormat::RG, TexDataType::UnsignedByte),
-            2
-        );
-        assert_eq!(
-            WebGLImpl::tex_bytes_per_pixel(TexFormat::Red, TexDataType::UnsignedByte),
+            bytes_per_pixel(TexFormat::Red, TexDataType::UnsignedByte),
             1
         );
+        assert_eq!(bytes_per_pixel(TexFormat::RGBA, TexDataType::Float), 16);
+        assert_eq!(bytes_per_pixel(TexFormat::RGBA, TexDataType::HalfFloat), 8);
         assert_eq!(
-            WebGLImpl::tex_bytes_per_pixel(TexFormat::RGBA, TexDataType::Float),
-            16
-        );
-        assert_eq!(
-            WebGLImpl::tex_bytes_per_pixel(TexFormat::RGBA, TexDataType::HalfFloat),
-            8
-        );
-        assert_eq!(
-            WebGLImpl::tex_bytes_per_pixel(TexFormat::DepthComponent, TexDataType::UnsignedShort),
+            bytes_per_pixel(TexFormat::DepthComponent, TexDataType::UnsignedShort),
             2
         );
         assert_eq!(
-            WebGLImpl::tex_bytes_per_pixel(TexFormat::DepthComponent, TexDataType::UnsignedInt),
+            bytes_per_pixel(TexFormat::DepthComponent, TexDataType::UnsignedInt),
             4
         );
         assert_eq!(
-            WebGLImpl::tex_bytes_per_pixel(TexFormat::DepthComponent, TexDataType::Float),
+            bytes_per_pixel(TexFormat::DepthComponent, TexDataType::Float),
             4
         );
 
         // Packed types
         assert_eq!(
-            WebGLImpl::tex_bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedShort565),
+            bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedShort565),
             2
         );
         assert_eq!(
-            WebGLImpl::tex_bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedShort4444),
+            bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedShort4444),
             2
         );
         assert_eq!(
-            WebGLImpl::tex_bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedShort5551),
+            bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedShort5551),
             2
         );
         assert_eq!(
-            WebGLImpl::tex_bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedInt10f11f11fRev),
+            bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedInt10f11f11fRev),
             4
         );
         assert_eq!(
-            WebGLImpl::tex_bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedInt2101010Rev),
+            bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedInt2101010Rev),
             4
         );
         assert_eq!(
-            WebGLImpl::tex_bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedInt5999Rev),
+            bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedInt5999Rev),
             4
         );
         assert_eq!(
-            WebGLImpl::tex_bytes_per_pixel(TexFormat::DepthStencil, TexDataType::UnsignedInt248),
+            bytes_per_pixel(TexFormat::DepthStencil, TexDataType::UnsignedInt248),
             4
         );
         assert_eq!(
-            WebGLImpl::tex_bytes_per_pixel(
+            bytes_per_pixel(
                 TexFormat::DepthStencil,
                 TexDataType::Float32UnsignedInt248Rev
             ),
             8
+        );
+    }
+
+    #[test]
+    fn test_image_to_tex_image_data_packed_rev() {
+        let rgba8 = vec![255, 0, 128, 255];
+        let packed = |format, data_type| {
+            let bytes = image_to_tex_image_data(
+                PixelFormat::RGBA8,
+                format,
+                data_type,
+                rgba8.clone().into(),
+            );
+            NativeEndian::read_u32(&bytes)
+        };
+
+        assert_eq!(
+            packed(TexFormat::RGBA, TexDataType::UnsignedInt2101010Rev),
+            1023 | (514 << 20) | (3 << 30)
+        );
+        // 255 and 128 encode as 1.0 and 0.5: exponent 15 and 14, mantissa 0.
+        assert_eq!(
+            packed(TexFormat::RGB, TexDataType::UnsignedInt10f11f11fRev),
+            (15 << 6) | ((14 << 5) << 22)
         );
     }
 
@@ -3908,7 +3957,7 @@ mod tests {
                 "Data type mismatch for {:?}",
                 sized
             );
-            let bpp = WebGLImpl::tex_bytes_per_pixel(unsized_format, first_type);
+            let bpp = bytes_per_pixel(unsized_format, first_type);
             assert_eq!(bpp, expected_bpp, "Bpp mismatch for {:?}", sized);
         }
     }
@@ -3926,8 +3975,12 @@ mod tests {
         ];
         let white = || vec![u8::MAX; 4];
         for format in formats {
-            let float =
-                image_to_tex_image_data(PixelFormat::RGBA8, format, TexDataType::Float, white());
+            let float = image_to_tex_image_data(
+                PixelFormat::RGBA8,
+                format,
+                TexDataType::Float,
+                white().into(),
+            );
             assert!(
                 float
                     .chunks(4)
@@ -3938,7 +3991,7 @@ mod tests {
                 PixelFormat::RGBA8,
                 format,
                 TexDataType::HalfFloat,
-                white(),
+                white().into(),
             );
             assert!(
                 half.chunks(2)

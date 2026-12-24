@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use dom_struct::dom_struct;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::realm::CurrentRealm;
 use js::rust::CustomAutoRooterGuard;
 use js::typedarray::{ArrayBuffer, ArrayBufferU8};
@@ -24,6 +24,9 @@ use script_bindings::codegen::GenericBindings::ConvolverNodeBinding::{
     ConvolverNodeMethods, ConvolverOptions,
 };
 use script_bindings::codegen::GenericBindings::DelayNodeBinding::{DelayNodeMethods, DelayOptions};
+use script_bindings::codegen::GenericBindings::DynamicsCompressorNodeBinding::{
+    DynamicsCompressorNodeMethods, DynamicsCompressorOptions,
+};
 use script_bindings::codegen::GenericBindings::GainNodeBinding::GainNodeMethods;
 use script_bindings::codegen::GenericBindings::IIRFilterNodeBinding::IIRFilterNodeMethods;
 use script_bindings::codegen::GenericBindings::OscillatorNodeBinding::OscillatorNodeMethods;
@@ -53,6 +56,7 @@ use crate::dom::audio::channelsplitternode::ChannelSplitterNode;
 use crate::dom::audio::constantsourcenode::ConstantSourceNode;
 use crate::dom::audio::convolvernode::ConvolverNode;
 use crate::dom::audio::delaynode::DelayNode;
+use crate::dom::audio::dynamicscompressornode::DynamicsCompressorNode;
 use crate::dom::audio::gainnode::GainNode;
 use crate::dom::audio::iirfilternode::IIRFilterNode;
 use crate::dom::audio::oscillatornode::OscillatorNode;
@@ -188,9 +192,9 @@ impl BaseAudioContext {
         self.state.get() == AudioContextState::Suspended
     }
 
-    fn push_pending_resume_promise(&self, promise: &RootedPromise) {
+    fn push_pending_resume_promise(&self, no_gc: &NoGC, promise: &RootedPromise) {
         self.pending_resume_promises
-            .borrow_mut()
+            .safe_borrow_mut(no_gc)
             .push(promise.to_traced());
     }
 
@@ -204,11 +208,11 @@ impl BaseAudioContext {
     /// Each call to this method must be followed by a call to
     /// `fulfill_in_flight_resume_promises`, to actually fulfill the promises
     /// which were taken and moved to the in-flight queue.
-    fn take_pending_resume_promises(&self, result: ErrorResult) {
+    fn take_pending_resume_promises(&self, no_gc: &NoGC, result: ErrorResult) {
         self.in_flight_resume_promises_queue
-            .borrow_mut()
+            .safe_borrow_mut(no_gc)
             .push_back((
-                std::mem::take(&mut *self.pending_resume_promises.borrow_mut()).into(),
+                std::mem::take(&mut *self.pending_resume_promises.safe_borrow_mut(no_gc)).into(),
                 result,
             ));
     }
@@ -227,7 +231,7 @@ impl BaseAudioContext {
     {
         let (promises, result) = self
             .in_flight_resume_promises_queue
-            .borrow_mut()
+            .safe_borrow_mut(cx.no_gc())
             .pop_front()
             .map(|(promises, result)| {
                 let promises: Vec<RootedPromise> =
@@ -271,7 +275,7 @@ impl BaseAudioContext {
         //
         // Reject any pending resume() promises.
         let pending_resume_promises: Vec<RootedPromise> =
-            std::mem::take(&mut *self.pending_resume_promises.borrow_mut())
+            std::mem::take(&mut *self.pending_resume_promises.safe_borrow_mut(cx.no_gc()))
                 .into_iter()
                 .map(|p| p.root(cx))
                 .collect();
@@ -303,13 +307,13 @@ impl BaseAudioContext {
         }
     }
 
-    pub(crate) fn resume(&self) {
+    pub(crate) fn resume(&self, no_gc: &NoGC) {
         let this = Trusted::new(self);
         // Set the rendering thread state to 'running' and start
         // rendering the audio graph.
         match self.audio_context_impl.lock().unwrap().resume() {
             Some(()) => {
-                self.take_pending_resume_promises(Ok(()));
+                self.take_pending_resume_promises(no_gc, Ok(()));
                 self.global().task_manager().dom_manipulation_task_source().queue(
                     task!(resume_success: move |cx| {
                         let this = this.root();
@@ -326,9 +330,10 @@ impl BaseAudioContext {
                 );
             },
             None => {
-                self.take_pending_resume_promises(Err(Error::Type(
-                    c"Something went wrong".to_owned(),
-                )));
+                self.take_pending_resume_promises(
+                    no_gc,
+                    Err(Error::Type(c"Something went wrong".to_owned())),
+                );
                 self.global()
                     .task_manager()
                     .dom_manipulation_task_source()
@@ -381,7 +386,7 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
             return promise;
         }
 
-        self.push_pending_resume_promise(&promise);
+        self.push_pending_resume_promise(cx.no_gc(), &promise);
 
         // Step 4.
         if !self.is_allowed_to_start() {
@@ -389,7 +394,7 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
         }
 
         // Steps 5 and 6.
-        self.resume();
+        self.resume(cx.no_gc());
 
         // Step 7.
         promise
@@ -460,6 +465,20 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
         let mut options = DelayOptions::empty();
         options.maxDelayTime = max_delay_time;
         DelayNode::Constructor(cx, self.global().as_window(), None, self, &options)
+    }
+
+    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createdynamicscompressor>
+    fn CreateDynamicsCompressor(
+        &self,
+        cx: &mut JSContext,
+    ) -> Fallible<DomRoot<DynamicsCompressorNode>> {
+        DynamicsCompressorNode::Constructor(
+            cx,
+            self.global().as_window(),
+            None,
+            self,
+            &DynamicsCompressorOptions::empty(),
+        )
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createpanner>

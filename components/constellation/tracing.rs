@@ -58,6 +58,7 @@ mod from_embedder {
                 Self::TickAnimation(..) => target!("TickAnimation"),
                 Self::WebDriverCommand(..) => target!("WebDriverCommand"),
                 Self::Reload(..) => target!("Reload"),
+                Self::Stop(..) => target!("Stop"),
                 Self::LogEntry(..) => target!("LogEntry"),
                 Self::NewWebView(..) => target!("NewWebView"),
                 Self::CloseWebView(..) => target!("CloseWebView"),
@@ -138,6 +139,7 @@ mod from_script {
                 Self::DisentanglePorts(..) => target!("DisentanglePorts"),
                 Self::NewBroadcastChannelRouter(..) => target!("NewBroadcastChannelRouter"),
                 Self::RemoveBroadcastChannelRouter(..) => target!("RemoveBroadcastChannelRouter"),
+                Self::NewClientStorageConnection(..) => target!("NewClientStorageConnection"),
                 Self::NewBroadcastChannelNameInRouter(..) => {
                     target!("NewBroadcastChannelNameInRouter")
                 },
@@ -186,6 +188,7 @@ mod from_script {
                 Self::ScriptNewIFrame(..) => target!("ScriptNewIFrame"),
                 Self::CreateAuxiliaryWebView(..) => target!("ScriptNewAuxiliary"),
                 Self::ActivateDocument => target!("ActivateDocument"),
+                Self::TopLevelHeadParsed => target!("TopLevelHeadParsed"),
                 Self::SetFinalUrl(..) => target!("SetFinalUrl"),
                 Self::LogEntry(..) => target!("LogEntry"),
                 Self::DiscardDocument => target!("DiscardDocument"),

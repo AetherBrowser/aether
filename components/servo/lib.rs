@@ -83,6 +83,7 @@ pub use paint::WebRenderDebugOption;
 pub use paint_api::rendering_context::{
     OffscreenRenderingContext, RenderingContext, SoftwareRenderingContext, WindowRenderingContext,
 };
+pub use pixels::{DecodedRasterImage, ImageCodec, ImageFrame, ImageMetadata, PixelFormat};
 // Expose our profile traits for servoshell, so we can instrument code there, but don't
 // add it as an official API.
 #[doc(hidden)]
@@ -91,7 +92,7 @@ pub use profile_traits;
 // See <https://github.com/servo/servo/issues/40950>.
 pub use resources;
 pub use servo_base::generic_channel::GenericSender;
-pub use servo_base::id::WebViewId;
+pub use servo_base::id::{CursorId, WebViewId};
 pub use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption, Opts, OutputOptions};
 pub use servo_config::prefs::{PrefValue, Preferences, UserAgentPlatform};
 pub use servo_config::{opts, pref, prefs};
@@ -115,12 +116,12 @@ pub use crate::gamepad_delegate::{
 pub use crate::geolocation_delegate::{GeolocationDelegate, PositionRequest, PositionWatch};
 pub use crate::network_manager::{CacheEntry, NetworkManager};
 #[cfg(feature = "multiprocess")]
-pub use crate::servo::run_content_process;
+pub use crate::servo::{ContentProcessParameters, run_content_process};
 pub use crate::servo::{Servo, ServoBuilder};
 pub use crate::servo_delegate::{ServoDelegate, ServoError};
 pub use crate::site_data_manager::{SiteData, SiteDataManager, StorageType};
 pub use crate::user_content_manager::UserContentManager;
-pub use crate::webview::{WebView, WebViewBuilder};
+pub use crate::webview::{Cursor, WebView, WebViewBuilder};
 pub use crate::webview_delegate::{
     AlertDialog, AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest,
     ColorPicker, ConfirmDialog, ContextMenu, CreateNewWebViewRequest, EmbedderControl, FilePicker,
@@ -137,6 +138,7 @@ pub mod webxr {
     #[cfg(target_os = "windows")]
     pub use webxr::openxr::{AppInfo as OpenXrAppInfo, OpenXrDiscovery};
     pub use webxr::{Discovery, MainThreadRegistry, WebXrRegistry};
+    pub use webxr_api::Quitter;
 }
 
 // TODO: The protocol handler interface needs to be cleaned and simplified.

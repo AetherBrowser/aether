@@ -198,7 +198,21 @@ impl ApplicationHandler<AppEvent> for App {
         if let Some(window) = state.window(ServoShellWindowId::from(u64::from(window_id))) &&
             let Some(headed_window) = window.platform_window().as_headed_window()
         {
-            headed_window.handle_winit_window_event(state.clone(), window, window_event);
+            headed_window.handle_winit_window_event(
+                state.clone(),
+                event_loop,
+                window,
+                window_event,
+            );
+        } else {
+            #[cfg(feature = "webxr")]
+            for window in state.windows().iter() {
+                if let Some(headed) = window.platform_window().as_headed_window() &&
+                    headed.handle_xr_window_event(window_id, &window_event)
+                {
+                    break;
+                }
+            }
         }
 
         if !self.pump_servo_event_loop(event_loop.into()) {

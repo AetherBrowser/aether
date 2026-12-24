@@ -15,18 +15,20 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{RecvTimeoutError, Sender};
 use euclid::{Angle, Length, Point2D, Rect, Rotation3D, Scale, Size2D, UnknownUnit, Vector3D};
-use log::{debug, info};
+use log::{debug, error, info};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
+#[cfg(feature = "webxr")]
+use servo::webxr::Quitter;
 use servo::{
-    AuthenticationRequest, BluetoothDeviceSelectionRequest, Cursor, DeviceIndependentIntRect,
-    DeviceIndependentPixel, DeviceIntPoint, DeviceIntRect, DeviceIntSize, DevicePixel, DevicePoint,
-    EmbedderControl, EmbedderControlId, ImeEvent, InputEvent, InputEventId, InputEventResult,
-    InputMethodControl, Key, KeyState, KeyboardEvent, MouseButton as ServoMouseButton,
-    MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent,
-    OffscreenRenderingContext, PermissionRequest, RenderingContext, ScreenGeometry, Theme,
-    TouchEvent, TouchEventType, TouchId, TouchPointerType, WebRenderDebugOption, WebView,
-    WebViewId, WheelDelta, WheelEvent, WheelMode, WindowRenderingContext,
-    convert_rect_to_css_pixel,
+    AuthenticationRequest, BluetoothDeviceSelectionRequest, Cursor, CursorId,
+    DeviceIndependentIntRect, DeviceIndependentPixel, DeviceIntPoint, DeviceIntRect, DeviceIntSize,
+    DevicePixel, DevicePoint, EmbedderControl, EmbedderControlId, ImeEvent, InputEvent,
+    InputEventId, InputEventResult, InputMethodControl, Key, KeyState, KeyboardEvent,
+    MouseButton as ServoMouseButton, MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent,
+    MouseMoveEvent, NamedCursor, OffscreenRenderingContext, PermissionRequest, RenderingContext,
+    ScreenGeometry, Theme, TouchEvent, TouchEventType, TouchId, TouchPointerType,
+    WebRenderDebugOption, WebView, WebViewId, WheelDelta, WheelEvent, WheelMode,
+    WindowRenderingContext, convert_rect_to_css_pixel,
 };
 use url::Url;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -39,6 +41,7 @@ use winit::keyboard::{Key as LogicalKey, ModifiersState, NamedKey as WinitNamedK
 use winit::platform::wayland::WindowAttributesExtWayland;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use winit::window::Icon;
+use winit::window::{Cursor as WinitCursor, CursorIcon, CustomCursor};
 #[cfg(target_os = "macos")]
 use {
     objc2_app_kit::{NSColorSpace, NSView},
@@ -48,6 +51,7 @@ use {
 use super::geometry::{winit_position_to_euclid_point, winit_size_to_euclid_size};
 use super::keyutils::{keyboard_event_from_winit, keyboard_modifiers_from_winit_modifiers};
 use crate::desktop::accelerated_gl_media::setup_gl_accelerated_media;
+use crate::desktop::bookmarks_bar::BookmarksBarAction;
 use crate::desktop::dialog::Dialog;
 use crate::desktop::event_loop::{AppEvent, RepaintEventLoopWaker};
 use crate::desktop::gui::Gui;
@@ -124,6 +128,12 @@ impl Drop for TooltipTimer {
     }
 }
 
+struct CachedCustomCursor {
+    id: CursorId,
+
+    cursor: CustomCursor,
+}
+
 pub struct HeadedWindow {
     /// The [`EventLoopProxy`] for this [`HeadedWindow`].
     event_loop_proxy: EventLoopProxy<AppEvent>,
@@ -138,6 +148,8 @@ pub struct HeadedWindow {
     fullscreen: Cell<bool>,
     fullscreen_from_document: Cell<bool>,
     device_pixel_ratio_override: Option<f32>,
+    #[cfg(feature = "webxr")]
+    xr_window: RefCell<Option<Rc<XRWindow>>>,
     xr_window_poses: RefCell<Vec<Rc<XRWindowPose>>>,
     modifiers_state: Cell<ModifiersState>,
     /// The `RenderingContext` of Servo itself. This is used to render Servo results
@@ -168,8 +180,13 @@ pub struct HeadedWindow {
     visible_input_method: Cell<Option<EmbedderControlId>>,
     /// The position of the mouse cursor after the most recent `MouseMove` event.
     last_mouse_position: Cell<Option<Point2D<f32, DeviceIndependentPixel>>>,
-
     tooltip_timer: TooltipTimer,
+    /// The current cursor used for this window.
+    current_cursor: RefCell<Cursor>,
+    /// Whether or not the cursor should be updated during the next repaint.
+    cursor_updated: Cell<bool>,
+    /// A cached custom cursor, to prevent having to send custom cursors to winit constantly.
+    current_custom_cursor: RefCell<Option<CachedCustomCursor>>,
 }
 
 impl Drop for HeadedWindow {
@@ -284,6 +301,8 @@ impl HeadedWindow {
             inner_size: Cell::new(inner_size),
             screen_size,
             device_pixel_ratio_override: servoshell_preferences.device_pixel_ratio_override,
+            #[cfg(feature = "webxr")]
+            xr_window: RefCell::new(None),
             xr_window_poses: RefCell::new(vec![]),
             modifiers_state: Cell::new(ModifiersState::empty()),
             window_rendering_context,
@@ -297,11 +316,112 @@ impl HeadedWindow {
             visible_input_method: Default::default(),
             last_mouse_position: Default::default(),
             tooltip_timer,
+            current_cursor: Default::default(),
+            cursor_updated: Default::default(),
+            current_custom_cursor: Default::default(),
         })
     }
 
     pub(crate) fn winit_window(&self) -> &winit::window::Window {
         &self.winit_window
+    }
+
+    fn set_winit_window_cursor(&self, cursor: impl Into<WinitCursor>) {
+        self.winit_window.set_cursor(cursor);
+        self.winit_window.set_cursor_visible(true);
+    }
+
+    fn reset_cursor(&self) {
+        let cursor = CursorIcon::Default;
+        *self.current_cursor.borrow_mut() = Cursor::default();
+        *self.current_custom_cursor.borrow_mut() = None;
+        self.cursor_updated.set(false);
+        self.winit_window.set_cursor(cursor);
+        self.winit_window.set_cursor_visible(true);
+    }
+
+    fn apply_cursor(&self, event_loop: &ActiveEventLoop) {
+        let mut failed_to_apply = false;
+        match &*self.current_cursor.borrow() {
+            Cursor::Named(named_cursor) => match named_cursor {
+                NamedCursor::Default => self.set_winit_window_cursor(CursorIcon::Default),
+                NamedCursor::Pointer => self.set_winit_window_cursor(CursorIcon::Pointer),
+                NamedCursor::ContextMenu => self.set_winit_window_cursor(CursorIcon::ContextMenu),
+                NamedCursor::Help => self.set_winit_window_cursor(CursorIcon::Help),
+                NamedCursor::Progress => self.set_winit_window_cursor(CursorIcon::Progress),
+                NamedCursor::Wait => self.set_winit_window_cursor(CursorIcon::Wait),
+                NamedCursor::Cell => self.set_winit_window_cursor(CursorIcon::Cell),
+                NamedCursor::Crosshair => self.set_winit_window_cursor(CursorIcon::Crosshair),
+                NamedCursor::Text => self.set_winit_window_cursor(CursorIcon::Text),
+                NamedCursor::VerticalText => self.set_winit_window_cursor(CursorIcon::VerticalText),
+                NamedCursor::Alias => self.set_winit_window_cursor(CursorIcon::Alias),
+                NamedCursor::Copy => self.set_winit_window_cursor(CursorIcon::Copy),
+                NamedCursor::Move => self.set_winit_window_cursor(CursorIcon::Move),
+                NamedCursor::NoDrop => self.set_winit_window_cursor(CursorIcon::NoDrop),
+                NamedCursor::NotAllowed => self.set_winit_window_cursor(CursorIcon::NotAllowed),
+                NamedCursor::Grab => self.set_winit_window_cursor(CursorIcon::Grab),
+                NamedCursor::Grabbing => self.set_winit_window_cursor(CursorIcon::Grabbing),
+                NamedCursor::EResize => self.set_winit_window_cursor(CursorIcon::EResize),
+                NamedCursor::NResize => self.set_winit_window_cursor(CursorIcon::NResize),
+                NamedCursor::NeResize => self.set_winit_window_cursor(CursorIcon::NeResize),
+                NamedCursor::NwResize => self.set_winit_window_cursor(CursorIcon::NwResize),
+                NamedCursor::SResize => self.set_winit_window_cursor(CursorIcon::SResize),
+                NamedCursor::SeResize => self.set_winit_window_cursor(CursorIcon::SeResize),
+                NamedCursor::SwResize => self.set_winit_window_cursor(CursorIcon::SwResize),
+                NamedCursor::WResize => self.set_winit_window_cursor(CursorIcon::WResize),
+                NamedCursor::EwResize => self.set_winit_window_cursor(CursorIcon::EwResize),
+                NamedCursor::NsResize => self.set_winit_window_cursor(CursorIcon::NsResize),
+                NamedCursor::NeswResize => self.set_winit_window_cursor(CursorIcon::NeswResize),
+                NamedCursor::NwseResize => self.set_winit_window_cursor(CursorIcon::NwseResize),
+                NamedCursor::ColResize => self.set_winit_window_cursor(CursorIcon::ColResize),
+                NamedCursor::RowResize => self.set_winit_window_cursor(CursorIcon::RowResize),
+                NamedCursor::AllScroll => self.set_winit_window_cursor(CursorIcon::AllScroll),
+                NamedCursor::ZoomIn => self.set_winit_window_cursor(CursorIcon::ZoomIn),
+                NamedCursor::ZoomOut => self.set_winit_window_cursor(CursorIcon::ZoomOut),
+                NamedCursor::None => self.winit_window.set_cursor_visible(false),
+            },
+            // For the url case, we can only set the winit cursor with the event loop.
+            Cursor::Image(custom_cursor) => {
+                // If the cursor matches the current cached custom cursor, use that.
+                if let Some(cached_custom_cursor) = &*self.current_custom_cursor.borrow() &&
+                    cached_custom_cursor.id == custom_cursor.id()
+                {
+                    return self.set_winit_window_cursor(cached_custom_cursor.cursor.clone());
+                }
+
+                let hotspot = custom_cursor.metadata().hotspot;
+                let hotspot = (
+                    hotspot.0.min(u16::MAX as u32) as u16,
+                    hotspot.1.min(u16::MAX as u32) as u16,
+                );
+
+                let cursor_image = custom_cursor.image();
+                match CustomCursor::from_rgba(
+                    cursor_image.unmultiply_data(),
+                    cursor_image.width as u16,
+                    cursor_image.height as u16,
+                    hotspot.0,
+                    hotspot.1,
+                ) {
+                    Ok(source) => {
+                        let cursor = event_loop.create_custom_cursor(source);
+                        let cached_custom_cursor = CachedCustomCursor {
+                            id: custom_cursor.id(),
+                            cursor: cursor.clone(),
+                        };
+                        *self.current_custom_cursor.borrow_mut() = Some(cached_custom_cursor);
+                        self.set_winit_window_cursor(cursor);
+                    },
+                    Err(error) => {
+                        error!("Error reading image data for custom cursor image: {error}");
+                        failed_to_apply = true;
+                    },
+                }
+            },
+        };
+        if failed_to_apply {
+            self.reset_cursor();
+        }
     }
 
     fn handle_keyboard_input(
@@ -417,7 +537,7 @@ impl HeadedWindow {
     /// The menu is painted over the page, so a pointer resting on it must not keep the page
     /// hovered or change the cursor to whatever is underneath.
     fn clear_page_hover_under_menu(&self, window: &ServoShellWindow) {
-        self.set_cursor(Cursor::Default);
+        self.set_cursor(Cursor::default());
         let Some(webview) = window.active_webview() else {
             return;
         };
@@ -548,6 +668,7 @@ impl HeadedWindow {
             BrowserAction::ExitDocumentFullscreen => webview.exit_fullscreen(),
             BrowserAction::History => window.activate_or_open_tab(history_url()),
             BrowserAction::Bookmarks => window.activate_or_open_tab(bookmarks_url()),
+            BrowserAction::ToggleBookmarksBar => state.toggle_bookmarks_bar(webview.url().as_ref()),
             BrowserAction::Downloads => window.activate_or_open_tab(downloads_url()),
             BrowserAction::Settings => window.activate_or_open_tab(settings_url()),
             BrowserAction::Processes => window.activate_or_open_tab(processes_url()),
@@ -641,7 +762,7 @@ impl HeadedWindow {
         // If a dialog is open, clear any Servo cursor. TODO: This should restore the
         // cursor too, when all dialogs close. In general, we need a better cursor
         // management strategy.
-        self.set_cursor(Cursor::Default);
+        self.set_cursor(Cursor::default());
         dialogs.retain_mut(callback);
     }
 
@@ -675,6 +796,7 @@ impl HeadedWindow {
     pub(crate) fn handle_winit_window_event(
         &self,
         state: Rc<RunningAppState>,
+        event_loop: &ActiveEventLoop,
         window: Rc<ServoShellWindow>,
         event: WindowEvent,
     ) {
@@ -693,12 +815,20 @@ impl HeadedWindow {
         // contents are available to the window manager.
         if event == WindowEvent::RedrawRequested || resized {
             let mut gui = self.gui.borrow_mut();
+            if self.cursor_updated.get() {
+                self.apply_cursor(event_loop);
+                self.cursor_updated.set(false);
+            }
             gui.update(&state, &window, self);
             gui.paint(&self.winit_window);
         }
         let app_menu_action = self.gui.borrow_mut().take_app_menu_action();
         if let Some(action) = app_menu_action {
             self.perform_browser_action(&state, &window, action);
+        }
+        let bookmarks_bar_action = self.gui.borrow_mut().take_bookmarks_bar_action();
+        if let Some(action) = bookmarks_bar_action {
+            perform_bookmarks_bar_action(&state, &window, action);
         }
 
         if let WindowEvent::CursorMoved { position, .. } = event {
@@ -714,8 +844,9 @@ impl HeadedWindow {
             {
                 return true;
             }
-            // The app menu overlays the page, so it must receive pointer events while open.
-            if self.gui.borrow().is_app_menu_open() {
+            // The app menu overlays the page, so it must receive pointer events while open, and
+            // an item dragged from the bookmarks bar must get its release over the page.
+            if self.gui.borrow().is_menu_open() || self.gui.borrow().is_dragging() {
                 return true;
             }
             // Otherwise, if the cursor is over the egui interface, forward the event.
@@ -728,7 +859,19 @@ impl HeadedWindow {
             event: ref key_event,
             ..
         } = event &&
-            (self.gui.borrow().has_keyboard_focus() || self.gui.borrow().is_app_menu_open()) &&
+            key_event.state == ElementState::Pressed &&
+            key_event.logical_key == LogicalKey::Named(WinitNamedKey::Escape) &&
+            self.gui.borrow_mut().cancel_bookmark_drag()
+        {
+            self.winit_window.request_redraw();
+            return;
+        }
+
+        if let WindowEvent::KeyboardInput {
+            event: ref key_event,
+            ..
+        } = event &&
+            (self.gui.borrow().has_keyboard_focus() || self.gui.borrow().is_menu_open()) &&
             self.handle_browser_interface_key_bindings(&state, &window, key_event)
         {
             return;
@@ -775,9 +918,9 @@ impl HeadedWindow {
                 window.queue_user_interface_command(UserInterfaceCommand::Back);
                 consumed = true;
             },
-            WindowEvent::KeyboardInput { .. }
+            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
                 if self.gui.borrow().webview_widget_focused() &&
-                    !self.gui.borrow().is_app_menu_open() =>
+                    !self.gui.borrow().is_menu_open() =>
             {
                 // Keyboard events should go to the WebView unless some other GUI
                 // component has keyboard focus.
@@ -822,12 +965,12 @@ impl HeadedWindow {
                 }
                 // Clicks, hover, and Escape while the menu is open must not reach the page.
                 // Cursor moves are still delivered to egui above so menu rows can highlight.
-                if self.gui.borrow().is_app_menu_open() {
+                if self.gui.borrow().is_menu_open() {
                     match event {
                         WindowEvent::MouseInput { .. } => consumed = true,
                         WindowEvent::CursorMoved { .. }
                             if self.last_mouse_position.get().is_some_and(|point| {
-                                self.gui.borrow().app_menu_contains_pointer(point)
+                                self.gui.borrow().menu_contains_pointer(point)
                             }) =>
                         {
                             consumed = true;
@@ -995,6 +1138,29 @@ impl HeadedWindow {
     pub(crate) fn is_fullscreen_from_document(&self) -> bool {
         self.fullscreen_from_document.get()
     }
+
+    #[cfg(feature = "webxr")]
+    pub(crate) fn handle_xr_window_event(
+        &self,
+        window_id: winit::window::WindowId,
+        event: &WindowEvent,
+    ) -> bool {
+        let Some(xr_window) = &*self.xr_window.borrow() else {
+            return false;
+        };
+        if xr_window.winit_window.id() != window_id {
+            return false;
+        }
+        match event {
+            WindowEvent::CloseRequested | WindowEvent::Destroyed => {
+                xr_window.close();
+                true
+            },
+            // This could be extended to support basic input while in a GlWindow WebXR session,
+            // see <https://github.com/servo/servo/issues/24774>
+            _ => false,
+        }
+    }
 }
 
 impl PlatformWindow for HeadedWindow {
@@ -1134,50 +1300,22 @@ impl PlatformWindow for HeadedWindow {
     }
 
     fn set_cursor(&self, cursor: Cursor) {
-        use winit::window::CursorIcon;
+        let mut current_cursor = self.current_cursor.borrow_mut();
+        if *current_cursor != cursor {
+            *current_cursor = cursor;
+            self.cursor_updated.set(true);
+            self.winit_window.request_redraw();
+        }
+    }
 
-        let winit_cursor = match cursor {
-            Cursor::Default => CursorIcon::Default,
-            Cursor::Pointer => CursorIcon::Pointer,
-            Cursor::ContextMenu => CursorIcon::ContextMenu,
-            Cursor::Help => CursorIcon::Help,
-            Cursor::Progress => CursorIcon::Progress,
-            Cursor::Wait => CursorIcon::Wait,
-            Cursor::Cell => CursorIcon::Cell,
-            Cursor::Crosshair => CursorIcon::Crosshair,
-            Cursor::Text => CursorIcon::Text,
-            Cursor::VerticalText => CursorIcon::VerticalText,
-            Cursor::Alias => CursorIcon::Alias,
-            Cursor::Copy => CursorIcon::Copy,
-            Cursor::Move => CursorIcon::Move,
-            Cursor::NoDrop => CursorIcon::NoDrop,
-            Cursor::NotAllowed => CursorIcon::NotAllowed,
-            Cursor::Grab => CursorIcon::Grab,
-            Cursor::Grabbing => CursorIcon::Grabbing,
-            Cursor::EResize => CursorIcon::EResize,
-            Cursor::NResize => CursorIcon::NResize,
-            Cursor::NeResize => CursorIcon::NeResize,
-            Cursor::NwResize => CursorIcon::NwResize,
-            Cursor::SResize => CursorIcon::SResize,
-            Cursor::SeResize => CursorIcon::SeResize,
-            Cursor::SwResize => CursorIcon::SwResize,
-            Cursor::WResize => CursorIcon::WResize,
-            Cursor::EwResize => CursorIcon::EwResize,
-            Cursor::NsResize => CursorIcon::NsResize,
-            Cursor::NeswResize => CursorIcon::NeswResize,
-            Cursor::NwseResize => CursorIcon::NwseResize,
-            Cursor::ColResize => CursorIcon::ColResize,
-            Cursor::RowResize => CursorIcon::RowResize,
-            Cursor::AllScroll => CursorIcon::AllScroll,
-            Cursor::ZoomIn => CursorIcon::ZoomIn,
-            Cursor::ZoomOut => CursorIcon::ZoomOut,
-            Cursor::None => {
-                self.winit_window.set_cursor_visible(false);
-                return;
-            },
-        };
-        self.winit_window.set_cursor(winit_cursor);
-        self.winit_window.set_cursor_visible(true);
+    fn clear_custom_cursors(&self, cursors: &[CursorId]) {
+        let mut current = self.current_custom_cursor.borrow_mut();
+        if current
+            .as_ref()
+            .is_some_and(|current| cursors.contains(&current.id))
+        {
+            *current = None;
+        }
     }
 
     fn id(&self) -> ServoShellWindowId {
@@ -1203,7 +1341,14 @@ impl PlatformWindow for HeadedWindow {
             xr_translation: Cell::new(Vector3D::zero()),
         });
         self.xr_window_poses.borrow_mut().push(pose.clone());
-        Rc::new(XRWindow { winit_window, pose })
+
+        let xr_window = Rc::new(XRWindow {
+            winit_window,
+            pose,
+            quitter: RefCell::new(None),
+        });
+        *self.xr_window.borrow_mut() = Some(xr_window.clone());
+        xr_window
     }
 
     fn rendering_context(&self) -> Rc<dyn RenderingContext> {
@@ -1351,6 +1496,35 @@ impl PlatformWindow for HeadedWindow {
     }
 }
 
+fn perform_bookmarks_bar_action(
+    state: &RunningAppState,
+    window: &ServoShellWindow,
+    action: BookmarksBarAction,
+) {
+    let open_page_at = |fragment: String| {
+        let mut url = bookmarks_url();
+        url.set_fragment(Some(&fragment));
+        window.activate_or_open_tab(url);
+    };
+    match action {
+        BookmarksBarAction::Open(url) => {
+            window.queue_user_interface_command(UserInterfaceCommand::Go(url.into()))
+        },
+        BookmarksBarAction::OpenInNewTab(url) => {
+            window.queue_user_interface_command(UserInterfaceCommand::GoInNewTab(url.into()))
+        },
+        BookmarksBarAction::Edit(id) => open_page_at(format!("edit={id}")),
+        BookmarksBarAction::Apply(edit) => state.edit_bookmarks(edit),
+        BookmarksBarAction::ConfirmDelete(id) => open_page_at(format!("delete={id}")),
+        BookmarksBarAction::NewFolder => open_page_at("new-folder".to_owned()),
+        BookmarksBarAction::Manage(Some(id)) => open_page_at(format!("folder={id}")),
+        BookmarksBarAction::Manage(None) => window.activate_or_open_tab(bookmarks_url()),
+        BookmarksBarAction::SetVisibility(visibility) => {
+            state.set_bookmarks_bar_visibility(visibility)
+        },
+    }
+}
+
 fn winit_phase_to_touch_event_type(phase: TouchPhase) -> TouchEventType {
     match phase {
         TouchPhase::Started => TouchEventType::Down,
@@ -1379,6 +1553,17 @@ fn load_icon(icon_bytes: &[u8]) -> Icon {
 struct XRWindow {
     winit_window: winit::window::Window,
     pose: Rc<XRWindowPose>,
+    quitter: RefCell<Option<Quitter>>,
+}
+
+#[cfg(feature = "webxr")]
+impl XRWindow {
+    fn close(&self) {
+        if let Some(quitter) = self.quitter.borrow().as_ref() {
+            quitter.quit();
+        }
+        self.winit_window.set_visible(false);
+    }
 }
 
 struct XRWindowPose {
@@ -1434,6 +1619,10 @@ impl servo::webxr::GlWindow for XRWindow {
         self.winit_window
             .display_handle()
             .expect("Every window should have a display handle")
+    }
+
+    fn set_quitter(&self, quitter: Quitter) {
+        *self.quitter.borrow_mut() = Some(quitter);
     }
 }
 

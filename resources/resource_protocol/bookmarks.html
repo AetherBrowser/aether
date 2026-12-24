@@ -60,6 +60,15 @@
         background: var(--surface);
       }
 
+      #settings {
+        margin-bottom: 24px;
+      }
+
+      #settings label {
+        display: block;
+        margin-bottom: 6px;
+      }
+
       .list-header {
         display: flex;
         align-items: center;
@@ -331,6 +340,15 @@
       <main>
         <div class="content">
           <input id="search" type="search" placeholder="Search bookmarks" aria-label="Search bookmarks" />
+          <div id="settings" class="card" hidden>
+            <h2>Settings</h2>
+            <label for="bar-visibility">Bookmarks bar</label>
+            <select id="bar-visibility">
+              <option value="always">Always show</option>
+              <option value="newtab">Only show on new tab</option>
+              <option value="never">Never show</option>
+            </select>
+          </div>
           <div class="list-header">
             <p id="path"></p>
             <button type="button" class="secondary" id="new-folder">New folder</button>
@@ -412,6 +430,8 @@
       const moveDialog = byId("move-dialog");
       const moveFolder = byId("move-folder");
       const deleteDialog = byId("delete-dialog");
+      const settings = byId("settings");
+      const barVisibility = byId("bar-visibility");
 
       let tree = [];
       let canOpenTabs = false;
@@ -420,7 +440,7 @@
       let currentFolder = ROOT;
       // A press on a row, which becomes a drag once it moves.
       let press = null;
-      let renderAfterPress = false;
+      let refreshWhenIdle = false;
       // Whether the click that ends a drag or a held touch must not open its row.
       let ignoreClick = false;
       let menuTrigger = null;
@@ -484,6 +504,10 @@
             return data.error;
           }
           if (answer !== shownAnswer) {
+            if (press) {
+              refreshWhenIdle = true;
+              return null;
+            }
             shownAnswer = answer;
             tree = data.tree;
             canOpenTabs = data.canOpenTabs;
@@ -542,11 +566,7 @@
         if (current) {
           button.setAttribute("aria-current", "page");
         }
-        button.addEventListener("click", () => {
-          search.value = "";
-          currentFolder = id;
-          render();
-        });
+        button.addEventListener("click", () => openFolder(id));
         return button;
       }
 
@@ -569,11 +589,7 @@
         if (isFolder(node)) {
           const open = element("button", "name", node.title);
           open.type = "button";
-          open.addEventListener("click", () => {
-            search.value = "";
-            currentFolder = node.id;
-            render();
-          });
+          open.addEventListener("click", () => openFolder(node.id));
           row.append(open, element("span", "detail", countLabel(node.children.length)));
         } else {
           const link = element("a", "name", nameOf(node));
@@ -613,10 +629,6 @@
       }
 
       function render() {
-        if (press) {
-          renderAfterPress = true;
-          return;
-        }
         if (currentFolder !== ROOT && !findNode(currentFolder)) {
           currentFolder = ROOT;
         }
@@ -643,8 +655,16 @@
         }
       }
 
+      function openFolder(id) {
+        search.value = "";
+        currentFolder = id;
+        render();
+        folders.querySelector("[aria-current]").focus();
+      }
+
       function closeMenu() {
         menu.hidden = true;
+        refreshIfIdle();
       }
 
       const pointRect = (event) => new DOMRect(event.clientX, event.clientY, 0, 0);
@@ -722,8 +742,15 @@
         ]);
       }
 
+      const dialogs = [editDialog, moveDialog, deleteDialog];
+
       function openDialog(dialog) {
         closeMenu();
+        for (const other of dialogs) {
+          if (other !== dialog && other.open) {
+            other.close();
+          }
+        }
         backdrop.hidden = false;
         dialog.showModal();
       }
@@ -818,7 +845,17 @@
         byId("delete-hint").textContent = count
           ? `This folder and its ${countLabel(count)} will be deleted.`
           : "This folder will be deleted.";
-        confirmDelete = () => {
+        confirmDelete = async () => {
+          await request();
+          if (!deleteDialog.open) {
+            return;
+          }
+          const folder = findNode(node.id);
+          if (folder && [...walk(folder.children)].length !== count) {
+            showDeleteDialog(folder);
+            byId("delete-hint").prepend("The content of this folder has changed. ");
+            return;
+          }
           deleteDialog.close();
           change({ action: "delete", id: node.id });
         };
@@ -913,10 +950,7 @@
         dragLabel.hidden = true;
         clearDropMarks();
         press = null;
-        if (renderAfterPress) {
-          renderAfterPress = false;
-          render();
-        }
+        refreshIfIdle();
       }
 
       // A folder cannot be dropped on itself or on one of its subfolders.
@@ -953,6 +987,25 @@
         };
       }
 
+      function requestBar(parameters) {
+        lastRequest = lastRequest.then(() => sendBar(parameters));
+        return lastRequest;
+      }
+
+      // Only the desktop browser has a bookmarks bar, and answers this request.
+      async function sendBar(parameters) {
+        const query = parameters ? `?${new URLSearchParams(parameters)}` : "";
+        try {
+          const response = await fetch(`about:bookmarks-bar${query}`);
+          const data = await response.json();
+          if (data.visibility) {
+            barVisibility.value = data.visibility;
+            settings.hidden = false;
+          }
+        } catch (error) {}
+      }
+
+      barVisibility.addEventListener("change", () => requestBar({ visibility: barVisibility.value }));
       byId("new-folder").addEventListener("click", showNewFolderDialog);
       editSave.addEventListener("click", submitEdit);
       byId("move-save").addEventListener("click", () => confirmMove());
@@ -992,9 +1045,10 @@
         });
       }
 
-      for (const dialog of [editDialog, moveDialog, deleteDialog]) {
+      for (const dialog of dialogs) {
         dialog.addEventListener("close", () => {
-          backdrop.hidden = true;
+          backdrop.hidden = !dialogs.some((other) => other.open);
+          refreshIfIdle();
         });
         dialog.addEventListener("keydown", (event) => {
           if (event.key === "Escape") {
@@ -1033,7 +1087,14 @@
 
       // Shows the changes made from the star or the bookmarks bar since the last request.
       function refresh() {
-        if (!isBusy()) {
+        requestBar();
+        refreshWhenIdle = true;
+        refreshIfIdle();
+      }
+
+      function refreshIfIdle() {
+        if (refreshWhenIdle && !isBusy()) {
+          refreshWhenIdle = false;
           request().then((error) => showMessage(error, Boolean(error)));
         }
       }
@@ -1041,23 +1102,29 @@
       window.addEventListener("focus", refresh);
       document.addEventListener("visibilitychange", refresh);
 
+      // Opens what the bookmarks bar asks for. Web pages can link here too, so a link only opens a
+      // dialog and never changes the bookmarks by itself.
       function followHash() {
         const [name, value] = location.hash.slice(1).split("=");
         const node = findNode(Number(value));
-        if (!node) {
+        if (name === "new-folder") {
+          openFolder(ROOT);
+          showNewFolderDialog();
+        } else if (name === "edit" && node) {
+          showEditDialog(node);
+        } else if (name === "delete" && node && isFolder(node)) {
+          showDeleteDialog(node);
+        } else if (name === "folder" && node && isFolder(node)) {
+          openFolder(node.id);
+        } else {
           return;
         }
-        if (name === "edit") {
-          showEditDialog(node);
-        } else if (name === "folder" && isFolder(node)) {
-          search.value = "";
-          currentFolder = node.id;
-          render();
-        }
+        history.replaceState(null, "", location.href.split("#")[0]);
       }
 
-      window.addEventListener("hashchange", followHash);
+      window.addEventListener("hashchange", () => request().then(followHash));
 
+      requestBar();
       request().then((error) => {
         showMessage(error, Boolean(error));
         followHash();

@@ -13,7 +13,7 @@ use euclid::Scale;
 use log::warn;
 use servo::{
     AuthenticationRequest, BluetoothDeviceSelectionRequest, ConsoleLogLevel,
-    CreateNewWebViewRequest, Cursor, DeviceIndependentIntRect, DeviceIndependentPixel,
+    CreateNewWebViewRequest, Cursor, CursorId, DeviceIndependentIntRect, DeviceIndependentPixel,
     DeviceIntPoint, DeviceIntSize, DevicePixel, EmbedderControl, EmbedderControlId, InputEventId,
     InputEventResult, NavigationType, PermissionRequest, RenderingContext, ScreenGeometry,
     ServoUrl, WebView, WebViewBuilder, WebViewId,
@@ -399,12 +399,15 @@ impl ServoShellWindow {
                 .url()
                 .is_some_and(|shown| shown.scheme() == url.scheme() && shown.path() == url.path())
         };
-        if let Some((id, _)) = self
+        if let Some((id, webview)) = self
             .webviews()
             .into_iter()
             .find(|(_, webview)| shows_url(webview))
         {
             self.activate_webview(id);
+            if url.fragment().is_some() {
+                webview.load(url);
+            }
         } else {
             self.queue_user_interface_command(UserInterfaceCommand::NewWebView(
                 TopLevelWebViewCreationRequest::WithUrl(url),
@@ -598,6 +601,11 @@ impl ServoShellWindow {
                         }
                     }
                 },
+                UserInterfaceCommand::Stop => {
+                    if let Some(active_webview) = self.active_webview() {
+                        active_webview.stop();
+                    }
+                },
                 UserInterfaceCommand::Home => {
                     self.set_needs_update();
                     if let Some(active_webview) = self.active_webview() {
@@ -681,6 +689,7 @@ pub(crate) trait PlatformWindow {
     fn set_position(&self, _point: DeviceIntPoint) {}
     fn set_fullscreen(&self, _state: bool) {}
     fn set_cursor(&self, _cursor: Cursor) {}
+    fn clear_custom_cursors(&self, _cursors: &[CursorId]) {}
     #[cfg(all(
         feature = "webxr",
         not(any(target_os = "android", target_env = "ohos"))

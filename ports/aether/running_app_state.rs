@@ -31,17 +31,19 @@ use log::{error, info, warn};
 use servo::GamepadIndex;
 use servo::{
     AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest, CSSPixel,
-    ConsoleLogLevel, CreateNewWebViewRequest, DeviceIntPoint, DeviceIntSize, EmbedderControl,
-    EmbedderControlId, EventLoopWaker, GenericSender, InputEvent, InputEventId, InputEventResult,
-    JSValue, LoadStatus, NavigationType, PermissionRequest, PrefValue, Preferences,
-    ScreenshotCaptureError, Servo, ServoDelegate, ServoError, UserContentManager,
-    WebDriverCommandMsg, WebDriverJSResult, WebDriverLoadStatus, WebDriverLoadStatusMessage,
-    WebDriverScriptCommand, WebDriverSenders, WebView, WebViewDelegate, WebViewId,
+    ConsoleLogLevel, CreateNewWebViewRequest, Cursor, CursorId, DeviceIntPoint, DeviceIntSize,
+    EmbedderControl, EmbedderControlId, EventLoopWaker, GenericSender, InputEvent, InputEventId,
+    InputEventResult, JSValue, LoadStatus, NavigationType, PermissionRequest, PrefValue,
+    Preferences, ScreenshotCaptureError, Servo, ServoDelegate, ServoError, UserContentManager,
+    WebDriverCommandMsg, WebDriverJSResult, WebDriverLoadStatusMessage, WebDriverScriptCommand,
+    WebDriverSenders, WebView, WebViewDelegate, WebViewId,
 };
 use url::Url;
 
 use crate::bookmarks::{Bookmarks, can_bookmark, icon_png};
 use crate::content_filter::ContentFilterService;
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
+use crate::desktop::bookmarks_bar::{BarVisibility, BookmarksBarState};
 #[cfg(all(
     feature = "gamepad",
     not(any(target_os = "android", target_env = "ohos"))
@@ -200,6 +202,7 @@ pub(crate) enum UserInterfaceCommand {
     Forward,
     Reload,
     ReloadAll,
+    Stop,
     Home,
     NewWebView(TopLevelWebViewCreationRequest),
     CloseWebView(WebViewId),
@@ -256,9 +259,17 @@ pub(crate) struct RunningAppState {
     /// The bookmarks of the profile, once the places database has sent them.
     bookmarks: RefCell<Option<Bookmarks>>,
 
+    /// The bookmarks bar shared by the windows.
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+    bookmarks_bar: BookmarksBarState,
+
     /// Whether or not program exit has been triggered. This means that all windows
     /// will be destroyed and shutdown will start at the end of the current event loop.
     exit_scheduled: Cell<bool>,
+
+    /// The running storage SQL conformance check, joined before exiting.
+    #[cfg(feature = "storage-sql-conformance")]
+    storage_sql_check: Cell<Option<std::thread::JoinHandle<()>>>,
 
     /// Whether the user has enabled experimental preferences.
     experimental_preferences_enabled: Cell<bool>,
@@ -316,6 +327,8 @@ impl RunningAppState {
         default_preferences: Preferences,
         places: PlacesService,
         content_filter: ContentFilterService,
+        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+        bookmarks_bar: BookmarksBarState,
         #[cfg(all(
             feature = "gamepad",
             not(any(target_os = "android", target_env = "ohos"))
@@ -323,6 +336,12 @@ impl RunningAppState {
         gamepad_delegate: Option<Rc<ServoshellGamepadDelegate>>,
     ) -> Self {
         servo.set_delegate(Rc::new(ServoShellServoDelegate));
+
+        // Logging is set up by now on all platforms.
+        #[cfg(feature = "storage-sql-conformance")]
+        let storage_sql_check = servoshell_preferences
+            .check_storage_sql_conformance
+            .then(|| servo.check_storage_sql_conformance());
 
         let webdriver_receiver = servoshell_preferences.webdriver_port.get().map(|port| {
             let (embedder_sender, embedder_receiver) = unbounded();
@@ -354,10 +373,14 @@ impl RunningAppState {
             servo,
             achieved_stable_image: Default::default(),
             exit_scheduled: Default::default(),
+            #[cfg(feature = "storage-sql-conformance")]
+            storage_sql_check: Cell::new(storage_sql_check),
             user_content_manager,
             places,
             content_filter,
             bookmarks: Default::default(),
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            bookmarks_bar,
             experimental_preferences_enabled,
             accessibility_active: Cell::new(false),
         }
@@ -528,7 +551,39 @@ impl RunningAppState {
         } else {
             self.places.remove_bookmark(url, revision);
         }
-        self.refresh_bookmark_stars();
+        self.refresh_bookmarks_interface();
+    }
+
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+    pub(crate) fn bookmarks_bar(&self) -> &BookmarksBarState {
+        &self.bookmarks_bar
+    }
+
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+    pub(crate) fn set_bookmarks_bar_visibility(&self, visibility: BarVisibility) {
+        self.bookmarks_bar.set_visibility(visibility);
+        self.update_bookmarks_bar();
+    }
+
+    /// Hides the bookmarks bar where it shows, as Ctrl+Shift+B, for a window showing `url`.
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+    pub(crate) fn toggle_bookmarks_bar(&self, url: Option<&Url>) {
+        self.bookmarks_bar.toggle(url);
+        self.update_bookmarks_bar();
+    }
+
+    /// Shows the visibility of the bookmarks bar last chosen, from the bar or from a page.
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+    fn update_bookmarks_bar(&self) {
+        if self.bookmarks_bar.update_visibility() {
+            self.refresh_bookmarks_interface();
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+    pub(crate) fn edit_bookmarks(&self, edit: aether_places::BookmarkEdit) {
+        // The places thread publishes the new tree, so the reply is not needed.
+        drop(self.places.bookmarks_editor().edit(edit));
     }
 
     /// Saves the icon of the page shown in `webview`, unless that page is known not to be
@@ -566,11 +621,13 @@ impl RunningAppState {
             for webview in &not_bookmarked {
                 self.save_bookmark_icon(webview);
             }
-            self.refresh_bookmark_stars();
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            self.bookmarks_bar.set_tree(saved.tree);
+            self.refresh_bookmarks_interface();
         }
     }
 
-    fn refresh_bookmark_stars(&self) {
+    fn refresh_bookmarks_interface(&self) {
         for window in self.windows().iter() {
             window.set_needs_update();
             window.set_needs_repaint();
@@ -681,6 +738,8 @@ impl RunningAppState {
 
         self.servo.spin_event_loop();
         self.update_bookmarks();
+        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+        self.update_bookmarks_bar();
 
         for window in self.windows.borrow().iter() {
             window.update_and_request_repaint_if_necessary(self);
@@ -707,6 +766,15 @@ impl RunningAppState {
             self.windows.borrow().is_empty()
         {
             self.schedule_exit()
+        }
+
+        // Wait for the check, so that `-x` does not cut it off.
+        #[cfg(feature = "storage-sql-conformance")]
+        if self.exit_scheduled.get() &&
+            let Some(check) = self.storage_sql_check.take() &&
+            check.join().is_err()
+        {
+            error!("The storage SQL conformance check panicked");
         }
 
         !self.exit_scheduled.get()
@@ -1057,9 +1125,14 @@ impl WebViewDelegate for RunningAppState {
         }
     }
 
-    fn notify_cursor_changed(&self, webview: WebView, cursor: servo::Cursor) {
+    fn notify_cursor_changed(&self, webview: WebView, cursor: Cursor) {
         self.platform_window_for_webview(&webview)
             .set_cursor(cursor);
+    }
+
+    fn notify_custom_cursors_removed(&self, webview: WebView, cursors: &[CursorId]) {
+        self.platform_window_for_webview(&webview)
+            .clear_custom_cursors(cursors);
     }
 
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
@@ -1107,7 +1180,7 @@ impl WebViewDelegate for RunningAppState {
                 {
                     let _ = sender.send(WebDriverLoadStatusMessage {
                         webview_id: webview.id(),
-                        status: WebDriverLoadStatus::Blocked,
+                        status: LoadStatus::Stopped,
                     });
                 };
             }

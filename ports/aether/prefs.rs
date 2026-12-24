@@ -121,6 +121,9 @@ pub(crate) struct ServoShellPreferences {
     /// Enable memory output if tracing is enabled.
     #[allow(unused)]
     pub memory_output: bool,
+    /// Whether to check the SQL implementation used for storage at startup.
+    #[cfg(feature = "storage-sql-conformance")]
+    pub check_storage_sql_conformance: bool,
     /// Directory of `prefs.json`, `search.json`, `home.json`, and filter lists.
     pub config_directory: Option<PathBuf>,
 }
@@ -151,6 +154,8 @@ impl Default for ServoShellPreferences {
             log_to_file: false,
             experimental_preferences_enabled: false,
             memory_output: false,
+            #[cfg(feature = "storage-sql-conformance")]
+            check_storage_sql_conformance: false,
             config_directory: None,
         }
     }
@@ -444,6 +449,10 @@ struct CmdArgs {
     ///  Whether or not to enable experimental web platform features.
     #[bpaf(long)]
     enable_experimental_web_platform_features: bool,
+
+    /// Check the storage SQL provider conformance at startup.
+    #[bpaf(long)]
+    check_storage_sql_conformance: bool,
 
     // Exit after Servo has loaded the page and detected a stable output image.
     #[bpaf(short('x'), long)]
@@ -741,6 +750,12 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         log::error!("Memory reporting only works with tracing and tracing-hitrace enabled.");
     }
 
+    if cmd_args.check_storage_sql_conformance && !cfg!(feature = "storage-sql-conformance") {
+        log::error!("--check-storage-sql-conformance needs the `storage-sql-conformance` feature");
+        eprintln!("--check-storage-sql-conformance needs the `storage-sql-conformance` feature");
+        return ArgumentParsingResult::ErrorParsing;
+    }
+
     // Argument-parsing tests must not depend on a search.json or home.json on this machine.
     let search_engines = if cfg!(test) {
         SearchEngines::builtin()
@@ -779,6 +794,8 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         #[cfg(target_env = "ohos")]
         log_to_file: cmd_args.log_to_file,
         memory_output: cmd_args.memory_output,
+        #[cfg(feature = "storage-sql-conformance")]
+        check_storage_sql_conformance: cmd_args.check_storage_sql_conformance,
         config_directory,
     };
 
@@ -958,6 +975,27 @@ fn test_profiling_args() {
         test_parse("-p foo.txt").0.time_profiling.unwrap(),
         OutputOptions::FileName(String::from("foo.txt"))
     );
+}
+
+#[cfg(feature = "storage-sql-conformance")]
+#[test]
+fn test_check_storage_sql_conformance_flag() {
+    assert!(!test_parse("").2.check_storage_sql_conformance);
+    assert!(
+        test_parse("--check-storage-sql-conformance")
+            .2
+            .check_storage_sql_conformance
+    );
+}
+
+#[cfg(not(feature = "storage-sql-conformance"))]
+#[test]
+fn test_check_storage_sql_conformance_flag_needs_the_feature() {
+    let args = ["--check-storage-sql-conformance"];
+    assert!(matches!(
+        parse_command_line_arguments(args.as_slice()),
+        ArgumentParsingResult::ErrorParsing
+    ));
 }
 
 #[test]

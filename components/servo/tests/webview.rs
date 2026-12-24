@@ -12,9 +12,10 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use dpi::PhysicalSize;
-use embedder_traits::{RefreshDriver, UrlRequest};
+use embedder_traits::{NamedCursor, RefreshDriver, UrlRequest};
 use euclid::default::Size2D as UntypedSize2D;
 use euclid::{Point2D, Size2D};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -24,7 +25,7 @@ use hyper::body::{Bytes, Frame, Incoming};
 use hyper::{Request as HyperRequest, Response as HyperResponse};
 use image::RgbaImage;
 use itertools::Itertools;
-use net::test_util::{make_body, make_server, replace_host_table};
+use net::test_util::{make_body, make_never_ending_body, make_server, replace_host_table};
 use servo::JSValue::Boolean;
 use servo::profile_traits::mem::MemoryReportResult;
 use servo::{
@@ -41,7 +42,7 @@ use url::Url;
 use webrender_api::units::{DeviceIntRect, DeviceIntSize, DevicePoint, DeviceVector2D};
 
 use crate::common::{
-    ServoTest, WebViewDelegateImpl, click_at_point, evaluate_javascript,
+    ServoTest, SimpleClipboardDelegate, WebViewDelegateImpl, click_at_point, evaluate_javascript,
     show_webview_and_wait_for_rendering_to_be_ready, wait_for_webview_scene_to_be_up_to_date,
 };
 
@@ -235,6 +236,66 @@ fn test_create_webview_http_custom_host() {
 }
 
 #[test]
+fn test_stop_navigation_in_webview() {
+    let servo_test = ServoTest::new();
+
+    let handler =
+        move |request: HyperRequest<Incoming>,
+              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            if request.uri().path() == "/hang.js" {
+                *response.body_mut() = make_never_ending_body();
+                return;
+            }
+
+            response.headers_mut().insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html"),
+            );
+            *response.body_mut() = make_body(
+                b"<!DOCTYPE html> \
+                    <div id=\"expected\">expected</div> \
+                    <script src=\"hang.js\"></script> \
+                    <div id=\"unexpected\">expected</div> \
+                "
+                .to_vec(),
+            );
+        };
+    let (server, url) = make_server(handler);
+
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(url.as_url().clone())
+        .build();
+
+    servo_test.spin(|| webview.load_status() != LoadStatus::HeadParsed);
+    webview.stop();
+    servo_test.spin(|| webview.load_status() != LoadStatus::Stopped);
+
+    // The content of the page up to the `<script>` tag should be processed.
+    assert_eq!(
+        evaluate_javascript(
+            &servo_test,
+            webview.clone(),
+            "document.getElementById('expected') != undefined"
+        ),
+        Ok(JSValue::Boolean(true))
+    );
+
+    // The content of the page after the `<script>` tag should not be processed.
+    assert_eq!(
+        evaluate_javascript(
+            &servo_test,
+            webview.clone(),
+            "document.getElementById('unexpected') == undefined"
+        ),
+        Ok(JSValue::Boolean(true))
+    );
+
+    let _ = server.close();
+}
+
+#[test]
 fn test_create_webview_and_immediately_drop_webview_before_shutdown() {
     let servo_test = ServoTest::new();
     WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone()).build();
@@ -397,7 +458,7 @@ fn test_cursor_change() {
     )));
 
     servo_test.spin(|| !delegate.cursor_changed.get());
-    assert_eq!(webview.cursor(), Cursor::Crosshair);
+    assert_eq!(webview.cursor(), Cursor::Named(NamedCursor::Crosshair));
 
     delegate.reset();
     webview.notify_input_event(InputEvent::MouseLeftViewport(
@@ -405,7 +466,7 @@ fn test_cursor_change() {
     ));
 
     servo_test.spin(|| !delegate.cursor_changed.get());
-    assert_eq!(webview.cursor(), Cursor::Default);
+    assert_eq!(webview.cursor(), Cursor::default());
 }
 
 // A test to ensure that the cursor doesn't change when hovering over a input with type color
@@ -431,7 +492,7 @@ fn test_cursor_unchanged_input_color() {
 
     let captured_delegate = delegate.clone();
     servo_test.spin(move || !captured_delegate.cursor_changed.get());
-    assert_eq!(webview.cursor(), Cursor::Text);
+    assert_eq!(webview.cursor(), Cursor::Named(NamedCursor::Text));
 
     delegate.reset();
     webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(
@@ -440,7 +501,7 @@ fn test_cursor_unchanged_input_color() {
 
     let captured_delegate = delegate.clone();
     servo_test.spin(move || !captured_delegate.cursor_changed.get());
-    assert_eq!(webview.cursor(), Cursor::Default);
+    assert_eq!(webview.cursor(), Cursor::default());
 }
 
 #[test]
@@ -469,7 +530,7 @@ fn test_cursor_vertical_writing_modes() {
     )));
     let captured_delegate = delegate.clone();
     servo_test.spin(move || !captured_delegate.cursor_changed.get());
-    assert_eq!(webview.cursor(), Cursor::VerticalText);
+    assert_eq!(webview.cursor(), Cursor::Named(NamedCursor::VerticalText));
 }
 
 /// A test that ensure that negative resize requests do not get passed to the embedder.
@@ -591,7 +652,176 @@ fn test_webview_resize_interactivity() {
 
     let captured_delegate = delegate.clone();
     servo_test.spin(move || !captured_delegate.cursor_changed.get());
-    assert_eq!(webview.cursor(), Cursor::Crosshair);
+    assert_eq!(webview.cursor(), Cursor::Named(NamedCursor::Crosshair));
+}
+
+const CURSOR_HTML: &str = "data:text/html,<!DOCTYPE html>\
+    <style>\
+        div {\
+            width: 100px;\
+            height: 100px;\
+            cursor: url(\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVQIW2P8z8AARAwMjDAGACwBA/+8RVWvAAAAAElFTkSuQmCC\"), default;\
+        }\
+    </style>\
+    <body><div></div></body>\
+";
+
+/// This test tests that moving a cursor into a custom cursor area will change to a custom cursor.
+/// It then confirms that moving out of the area will revert to the default cursor.
+#[test]
+fn test_webview_custom_cursor() {
+    let servo_test = ServoTest::new();
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(Url::parse(CURSOR_HTML).unwrap())
+        .build();
+
+    show_webview_and_wait_for_rendering_to_be_ready(&servo_test, &webview, &delegate);
+
+    // First put the mouse an area not covered by the cursor. The WebView is initialized to have
+    // Pointer as the cursor. The hit test will return a default cursor, so need to detect this
+    // cursor change.
+    webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(
+        DevicePoint::new(150., 100.).into(),
+    )));
+    let captured_delegate = delegate.clone();
+    servo_test.spin(move || !captured_delegate.cursor_changed.get());
+    assert!(matches!(
+        webview.cursor(),
+        Cursor::Named(NamedCursor::Default)
+    ));
+
+    // Now move into the cursor area
+    delegate.cursor_changed.set(false);
+    webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(
+        DevicePoint::new(50., 50.).into(),
+    )));
+
+    // Wait until cursor changes to custom
+    let captured_delegate = delegate.clone();
+    servo_test.spin(move || !captured_delegate.cursor_changed.get());
+    assert!(matches!(webview.cursor(), Cursor::Image(_)));
+
+    // Move back to non-cursor area
+    delegate.cursor_changed.set(false);
+    webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(
+        DevicePoint::new(150., 100.).into(),
+    )));
+    let captured_delegate = delegate.clone();
+    servo_test.spin(move || !captured_delegate.cursor_changed.get());
+    assert!(matches!(
+        webview.cursor(),
+        Cursor::Named(NamedCursor::Default)
+    ));
+}
+
+/// This test checks if we correctly handle moving the cursor out of the custom cursor area before
+/// the custom cursor image fetch is finished.
+#[test]
+fn test_webview_custom_cursor_quick_move_out_of_cursor_area() {
+    let servo_test = ServoTest::new();
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(Url::parse(CURSOR_HTML).unwrap())
+        .build();
+
+    show_webview_and_wait_for_rendering_to_be_ready(&servo_test, &webview, &delegate);
+
+    webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(
+        DevicePoint::new(100., 100.).into(),
+    )));
+
+    webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(
+        DevicePoint::new(150., 100.).into(),
+    )));
+
+    // Spin until the cursor is set to the default cursor.
+    let captured_delegate = delegate.clone();
+    servo_test.spin(move || !captured_delegate.cursor_changed.get());
+
+    // Spin for 100 milliseconds to make sure we didn't switch back to the custom cursor.
+    for _ in 0..100 {
+        servo_test.servo.spin_event_loop();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    assert!(matches!(
+        webview.cursor(),
+        Cursor::Named(NamedCursor::Default)
+    ));
+
+    // Move cursor back into the cursor area
+    delegate.cursor_changed.set(false);
+    webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(
+        DevicePoint::new(100., 100.).into(),
+    )));
+
+    let captured_delegate = delegate.clone();
+    servo_test.spin(move || !captured_delegate.cursor_changed.get());
+    assert!(matches!(webview.cursor(), Cursor::Image(_)));
+}
+
+/// A resize lays out the visible `WebView` only, and a hidden one gets its new size when shown,
+/// so that a window with many tabs is not slowed down by the tabs in the background.
+#[test]
+fn test_hidden_webview_gets_its_new_size_when_shown() {
+    let servo_test = ServoTest::new();
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    let build = || {
+        WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+            .delegate(delegate.clone())
+            .url(Url::parse("data:text/html,<!DOCTYPE html><body>hello</body>").unwrap())
+            .build()
+    };
+    let visible = build();
+    let hidden = build();
+    show_webview_and_wait_for_rendering_to_be_ready(&servo_test, &visible, &delegate);
+    show_webview_and_wait_for_rendering_to_be_ready(&servo_test, &hidden, &delegate);
+    hidden.hide();
+    let width_is = |webview: &WebView, width: f64| {
+        matches!(
+            evaluate_javascript(&servo_test, webview.clone(), "innerWidth"),
+            Ok(JSValue::Number(value)) if value == width
+        )
+    };
+
+    visible.resize(PhysicalSize::new(600, 600));
+    servo_test.spin(|| !width_is(&visible, 600.));
+    wait_for_webview_scene_to_be_up_to_date(&servo_test, &visible);
+    assert!(width_is(&hidden, 500.));
+
+    hidden.show();
+    servo_test.spin(|| !width_is(&hidden, 600.));
+}
+
+#[test]
+fn test_page_loaded_while_hidden_gets_its_visual_viewport_when_shown() {
+    let servo_test = ServoTest::new_with_builder(|builder| {
+        let mut preferences = Preferences::default();
+        preferences.dom_visual_viewport_enabled = true;
+        builder.preferences(preferences)
+    });
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(Url::parse("data:text/html,<!DOCTYPE html><title>first</title>").unwrap())
+        .build();
+    show_webview_and_wait_for_rendering_to_be_ready(&servo_test, &webview, &delegate);
+    let evaluates_to = |script: &str, expected: JSValue| {
+        evaluate_javascript(&servo_test, webview.clone(), script) == Ok(expected)
+    };
+
+    webview.hide();
+    webview.resize(PhysicalSize::new(600, 600));
+    webview.load(Url::parse("data:text/html,<!DOCTYPE html><title>second</title>").unwrap());
+    servo_test.spin(|| !evaluates_to("document.title", JSValue::String("second".into())));
+    assert!(evaluates_to("visualViewport.width", JSValue::Number(500.)));
+
+    webview.show();
+    servo_test.spin(|| !evaluates_to("innerWidth", JSValue::Number(600.)));
+    servo_test.spin(|| !evaluates_to("visualViewport.width", JSValue::Number(600.)));
 }
 
 #[test]
@@ -1520,6 +1750,39 @@ fn test_about_memory_page_loads() {
             value => panic!("unexpected JSValue: {value:?}"),
         }
     });
+}
+
+#[test]
+fn test_about_memory_copy_button() {
+    let servo_test = ServoTest::new();
+    let clipboard_delegate = Rc::new(SimpleClipboardDelegate::default());
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(Rc::new(WebViewDelegateImpl::default()))
+        .url(Url::parse("about:memory").unwrap())
+        .clipboard_delegate(clipboard_delegate.clone())
+        .build();
+    evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "document.querySelector('#startButton').click();",
+    )
+    .expect("failed to click Measure");
+    servo_test.spin(|| {
+        evaluate_javascript(
+            &servo_test,
+            webview.clone(),
+            "document.querySelector('#copyButton').disabled",
+        ) != Ok(JSValue::Boolean(false))
+    });
+
+    evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "document.querySelector('#copyButton').click();",
+    )
+    .expect("failed to click Copy");
+    servo_test.spin(|| clipboard_delegate.data().is_empty());
+    assert!(clipboard_delegate.data().starts_with('['));
 }
 
 #[test]

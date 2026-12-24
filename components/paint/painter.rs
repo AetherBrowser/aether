@@ -11,7 +11,7 @@ use crossbeam_channel::Sender;
 use dpi::PhysicalSize;
 use embedder_traits::{
     InputEvent, InputEventAndId, InputEventId, InputEventResult, PaintHitTestResult,
-    ScreenshotCaptureError, Scroll, ViewportDetails, WebViewPoint, WebViewRect,
+    ScreenshotCaptureError, Scroll, TouchAction, ViewportDetails, WebViewPoint, WebViewRect,
 };
 use euclid::{Point2D, Rect, Scale, Size2D};
 use gleam::gl::RENDERER;
@@ -284,7 +284,7 @@ impl Painter {
             rendering_context,
             needs_repaint: Cell::default(),
             pending_frames: Default::default(),
-            screenshot_taker: Default::default(),
+            screenshot_taker: ScreenshotTaker::new(paint.pending_callbacks.clone()),
             refresh_driver,
             animation_refresh_driver_observer,
             webrender_renderer: Some(webrender_renderer),
@@ -632,6 +632,7 @@ impl Painter {
                     pipeline_id,
                     point_in_viewport: Point2D::from_untyped(item.point_in_viewport.to_untyped()),
                     external_scroll_id,
+                    touch_action: TouchAction::decode(item.tag.1),
                 }
             })
             .collect()
@@ -1131,9 +1132,11 @@ impl Painter {
     }
 
     pub(crate) fn generate_frame_for_script(&mut self) {
+        // If canvas images for this rendering update are still in flight,
+        // return and let `update_images` generate the frame.
         self.frame_delayer.set_pending_frame(true);
 
-        if !self.frame_delayer.needs_new_frame() {
+        if !self.frame_delayer.ready_to_generate_frame() {
             return;
         }
 
@@ -1214,7 +1217,7 @@ impl Painter {
             }
         }
 
-        if self.frame_delayer.needs_new_frame() {
+        if self.frame_delayer.ready_to_generate_frame() {
             self.frame_delayer.set_pending_frame(false);
             self.generate_frame(&mut txn, RenderReasons::SCENE);
             let waiting_pipelines = self.frame_delayer.take_waiting_pipelines();
@@ -1344,6 +1347,8 @@ impl Painter {
     }
 
     pub(crate) fn remove_webview(&mut self, webview_id: WebViewId) {
+        self.screenshot_taker
+            .fail_requests_for_removed_webview(webview_id);
         let Some(webview_renderer) = self.webview_renderers.remove(&webview_id) else {
             warn!("Tried removing unknown WebView: {webview_id:?}");
             return;
@@ -1667,7 +1672,10 @@ impl FrameDelayer {
         self.waiting_pipelines.insert(pipeline_id);
     }
 
-    pub(crate) fn needs_new_frame(&self) -> bool {
+    /// Whether it is time to request WebRender to build a frame. This is true
+    /// when there is a frame pending to generate and the `Painter` is not waiting on
+    /// any pending canvas results.
+    pub(crate) fn ready_to_generate_frame(&self) -> bool {
         self.pending_frame && self.pending_canvas_images.is_empty()
     }
 

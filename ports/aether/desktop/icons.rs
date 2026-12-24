@@ -101,7 +101,10 @@ pub(crate) enum ToolbarIcon {
     ChevronRight,
     ChevronUp,
     Close,
+    DoubleArrowRight,
+    Folder,
     Forward,
+    Globe,
     Home,
     Menu,
     Plus,
@@ -120,7 +123,12 @@ impl ToolbarIcon {
             Self::ChevronRight => include_bytes!("../../../resources/icons/chevron-right.svg"),
             Self::ChevronUp => include_bytes!("../../../resources/icons/chevron-up.svg"),
             Self::Close => include_bytes!("../../../resources/icons/close.svg"),
+            Self::DoubleArrowRight => {
+                include_bytes!("../../../resources/icons/double-arrow-right.svg")
+            },
+            Self::Folder => include_bytes!("../../../resources/icons/folder.svg"),
             Self::Forward => include_bytes!("../../../resources/icons/forward.svg"),
+            Self::Globe => include_bytes!("../../../resources/icons/globe.svg"),
             Self::Home => include_bytes!("../../../resources/icons/home.svg"),
             Self::Menu => include_bytes!("../../../resources/icons/menu.svg"),
             Self::Plus => include_bytes!("../../../resources/icons/plus.svg"),
@@ -139,7 +147,10 @@ impl ToolbarIcon {
             Self::ChevronRight => "toolbar-chevron-right",
             Self::ChevronUp => "toolbar-chevron-up",
             Self::Close => "toolbar-close",
+            Self::DoubleArrowRight => "toolbar-double-arrow-right",
+            Self::Folder => "toolbar-folder",
             Self::Forward => "toolbar-forward",
+            Self::Globe => "toolbar-globe",
             Self::Home => "toolbar-home",
             Self::Menu => "toolbar-menu",
             Self::Plus => "toolbar-plus",
@@ -219,7 +230,7 @@ impl ToolbarIconCache {
         self.sized_image(ui, icon, TOOLBAR_ICON_SIZE)
     }
 
-    fn sized_image(
+    pub(crate) fn sized_image(
         &mut self,
         ui: &egui::Ui,
         icon: ToolbarIcon,
@@ -273,7 +284,7 @@ fn prepare_toolbar_svg(svg: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 
 pub(crate) fn rasterize_svg(svg: &[u8], size_px: u32) -> Option<egui::ColorImage> {
     let svg = prepare_toolbar_svg(svg);
-    let tree = usvg::Tree::from_data(&svg, &usvg::Options::default())
+    let tree = usvg::Tree::from_data(&svg, &usvg::Options::default(), &usvg::Resolvers::default())
         .map_err(|error| {
             warn!("Failed to parse toolbar SVG: {error}");
             error
@@ -433,6 +444,21 @@ mod tests {
             image.pixels().iter().any(|pixel| pixel.a() > 0),
             "context-fill should be treated as an opaque white fill"
         );
+    }
+
+    #[test]
+    fn bookmarks_bar_svgs_rasterize() {
+        for icon in [
+            ToolbarIcon::DoubleArrowRight,
+            ToolbarIcon::Folder,
+            ToolbarIcon::Globe,
+        ] {
+            let image = rasterize_svg(icon.svg_bytes(), 32).expect("icon should rasterize");
+            assert!(
+                image.pixels().iter().any(|pixel| pixel.a() > 0),
+                "icon should not be fully transparent"
+            );
+        }
     }
 
     #[test]

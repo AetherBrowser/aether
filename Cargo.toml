@@ -5,6 +5,8 @@ members = [
     "components/media/backends/mpv",
     "components/media/examples",
     "components/svg",
+    "components/vedro/backends/sqlite",
+    "components/vedro/sql",
     "components/xpath",
     "ffi/capi",
     "ports/aether",
@@ -30,7 +32,7 @@ publish = true
 # Please also note, that the **default** Rust version in rust-toolchain.toml may be
 # bumped freely.
 # Skip 1.90 which causes mis-compilation: https://github.com/rust-lang/rust/issues/147265
-rust-version = "1.88.0"
+rust-version = "1.89.0"
 
 [workspace.dependencies]
 accesskit = { version = "0.25", features = ["serde"] }
@@ -121,7 +123,7 @@ gstreamer-sys = "0.25"
 gstreamer-video = "0.25"
 gstreamer-webrtc = { version = "0.25", features = ["v1_18"] }
 half = "2"
-hashlink = "0.11"
+hashlink = "0.12"
 harfrust = "0.15"
 headers = "0.4"
 hilog = "0.2.2"
@@ -138,22 +140,23 @@ icu_casemap = "2.1.0"
 icu_locale_core = "2.1.0"
 icu_properties = "2.1.0"
 icu_segmenter = "2.1.0"
+ico = "0.6"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "rayon", "webp"] }
 imsz = "0.4"
 indexmap = { version = "2.14.0", features = ["std"] }
 inventory = "0.3.24"
 ipc-channel = "0.23"
-itertools = "0.15"
+itertools = "0.16"
 jiff = "1.0.0"
 jni = "0.22"
-js = { package = "mozjs", version = "=0.28.0", default-features = false, features = ["intl", "libz-sys"] }
+js = { package = "mozjs", version = "=0.29.2", default-features = false, features = ["intl", "libz-sys"] }
 k12 = "0.5"
 keccak = "0.2"
 keyboard-types = { version = "0.8.3", features = ["serde", "webdriver"] }
 kurbo = { version = "0.13.1", features = ["euclid"] }
 libc = "0.2"
 log = "0.4.32"
-mach2 = "0.7"
+mach2 = "0.8"
 malloc_size_of_derive = "0.1"
 markup5ever = "0.40"
 memmap2 = "0.9.10"
@@ -206,6 +209,7 @@ phf_shared = "0.14"
 pkcs8 = "0.11"
 pkg-config = "0.3"
 postcard = { version = "1.1.3", default-features = false, features = ["use-std"] }
+precis-profiles = "0.2.0"
 prettyplease = "0.2.32"
 proc-macro2 = "1"
 quick_cache = { version = "0.7.0", default-features = false, features = ["custom-hasher"] }
@@ -217,25 +221,24 @@ rayon = "1"
 read-fonts = "0.46"
 realfft = "3.5.0"
 regex = "1.12"
-resvg = "0.50.0"
+resvg = "0.51.0"
 rfd = "0.18.0"
 rsa = { version = "0.10", features = ["pkcs1v15"] }
-rusqlite = { version = "0.38", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 rustc-demangle = "0.1"
 rustc-hash = "2.1.2"
 rustls = { version = "0.23.45", default-features = false, features = ["logging", "std", "tls12"] }
 rustls-pki-types = "1.14"
 rustls-platform-verifier = "0.7.0"
 sea-query = { version = "1.0.1", default-features = false, features = ["backend-sqlite", "derive"] }
-sea-query-rusqlite = "0.8.0"
-selectors = { git = "https://github.com/servo/stylo", rev = "b147f0d9f0eeb12c0764101a8ebaf38f40bf9e24" }
+selectors = { git = "https://github.com/servo/stylo", rev = "231ee85f1069496d2f00133776692c2101f7fc7a" }
 serde = "1.0.228"
 serde_bytes = "0.11"
 serde_core = "1.0.226"
 serde_json = "1.0"
 serde_test = "1.0"
 serde_with = "3.13"
-servo_arc = { git = "https://github.com/servo/stylo", rev = "b147f0d9f0eeb12c0764101a8ebaf38f40bf9e24" }
+servo_arc = { git = "https://github.com/servo/stylo", rev = "231ee85f1069496d2f00133776692c2101f7fc7a" }
 sha1 = "0.11"
 sha2 = "0.11"
 sha3 = "0.12"
@@ -246,19 +249,19 @@ speexdsp-resampler = "0.1.0"
 sponge-cursor = "0.1"
 string_cache = "0.11"
 strum = { version = "0.28", features = ["derive"] }
-stylo = { git = "https://github.com/servo/stylo", rev = "b147f0d9f0eeb12c0764101a8ebaf38f40bf9e24" }
-stylo_atoms = { git = "https://github.com/servo/stylo", rev = "b147f0d9f0eeb12c0764101a8ebaf38f40bf9e24" }
-stylo_dom = { git = "https://github.com/servo/stylo", rev = "b147f0d9f0eeb12c0764101a8ebaf38f40bf9e24" }
-stylo_malloc_size_of = { git = "https://github.com/servo/stylo", rev = "b147f0d9f0eeb12c0764101a8ebaf38f40bf9e24" }
-stylo_static_prefs = { git = "https://github.com/servo/stylo", rev = "b147f0d9f0eeb12c0764101a8ebaf38f40bf9e24" }
-stylo_traits = { git = "https://github.com/servo/stylo", rev = "b147f0d9f0eeb12c0764101a8ebaf38f40bf9e24" }
+stylo = { git = "https://github.com/servo/stylo", rev = "231ee85f1069496d2f00133776692c2101f7fc7a" }
+stylo_atoms = { git = "https://github.com/servo/stylo", rev = "231ee85f1069496d2f00133776692c2101f7fc7a" }
+stylo_dom = { git = "https://github.com/servo/stylo", rev = "231ee85f1069496d2f00133776692c2101f7fc7a" }
+stylo_malloc_size_of = { git = "https://github.com/servo/stylo", rev = "231ee85f1069496d2f00133776692c2101f7fc7a" }
+stylo_static_prefs = { git = "https://github.com/servo/stylo", rev = "231ee85f1069496d2f00133776692c2101f7fc7a" }
+stylo_traits = { git = "https://github.com/servo/stylo", rev = "231ee85f1069496d2f00133776692c2101f7fc7a" }
 surfman = "0.14.0"
 svgtypes = "0.16"
 swapper = "0.1"
 syn = { version = "2", default-features = false, features = ["clone-impls", "derive", "parsing"] }
 synstructure = "0.13"
 sys-locale = "0.3"
-taffy = { version = "0.16.1", default-features = false, features = ["calc", "grid", "std"] }
+taffy = { version = "0.17.0", default-features = false, features = ["calc", "grid", "std"] }
 tempfile = "3"
 tendril = { version = "0.5", features = ["encoding_rs"] }
 tikv-jemalloc-sys = "0.8"
@@ -280,9 +283,9 @@ unicode-script = "0.5"
 unicode-segmentation = "1.13.3"
 unicode_categories = "0.1.1"
 url = "2.5"
-urlpattern = "0.3"
+urlpattern = "0.6"
 uuid = { version = "1.23.3", features = ["v4", "v5"] }
-vello_cpu = { version = "0.2.0", features = ["multithreading"] }
+vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "multithreading", "text", "u8_pipeline"] }
 walkdir = "2.5"
 warp = "0.4.2"
 web_atoms = "0.3.0"
@@ -344,6 +347,7 @@ script_bindings = { package = "servo-script-bindings", version = "=0.9.0", path 
 script_traits = { package = "servo-script-traits", version = "=0.9.0", path = "components/shared/script" }
 script_webcrypto = { package = "servo-script-webcrypto", version = "=0.9.0", path = "components/script_webcrypto" }
 script_webgpu = { package = "servo-script-webgpu", version = "=0.9.0", path = "components/script_webgpu" }
+sea-query-rusqlite = { package = "servo-sea-query-rusqlite", version = "=0.9.0", path = "third_party/sea-query-rusqlite" }
 servo = { version = "=0.9.0", path = "components/servo", default-features = false }
 servo-allocator = { version = "=0.9.0", path = "components/allocator" }
 servo-background-hang-monitor = { version = "=0.9.0", path = "components/background_hang_monitor" }
@@ -382,6 +386,8 @@ speech_traits = { package = "servo-speech-traits", version = "=0.9.0", path = "c
 storage_traits = { package = "servo-storage-traits", version = "=0.9.0", path = "components/shared/storage" }
 timers = { package = "servo-timers", version = "=0.9.0", path = "components/timers" }
 vedro = { version = "=0.9.0", path = "components/vedro/vedro" }
+vedro-sql = { version = "=0.9.0", path = "components/vedro/sql" }
+vedro-sqlite = { version = "=0.9.0", path = "components/vedro/backends/sqlite" }
 vedro-types = { version = "=0.9.0", path = "components/vedro/types" }
 webdriver_server = { package = "servo-webdriver-server", version = "=0.9.0", path = "components/webdriver_server" }
 webgl = { package = "servo-webgl", version = "=0.9.0", path = "components/webgl", default-features = false }
@@ -493,6 +499,8 @@ codegen-units = 1
 #
 # Or for mozjs:
 #
+# mozjs = { path = "../mozjs/mozjs" }
+# mozjs_sys = { path = "../mozjs/mozjs-sys" }
 #
 # Or for CSP crate:
 # content-security-policy = { path = "../rust-content-security-policy" }

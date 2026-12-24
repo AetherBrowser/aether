@@ -21,6 +21,7 @@ use euclid::default::Size2D as UntypedSize2D;
 use fonts_traits::SystemFontServiceProxySender;
 use http::{HeaderMap, Method};
 use malloc_size_of_derive::MallocSizeOf;
+use net_traits::image_cache::ImageCacheFactory;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
     Destination, InsecureRequestsPolicy, Referrer, RequestBody, UpgradeInsecureNavigations,
@@ -43,6 +44,7 @@ use servo_canvas_traits::canvas::{CanvasId, CanvasMsg};
 use servo_canvas_traits::webgl::WebGLChan;
 use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
 use storage_traits::StorageThreads;
+use storage_traits::client_storage::connection::ToClient;
 use storage_traits::webstorage_thread::WebStorageType;
 use strum::IntoStaticStr;
 #[cfg(feature = "webgpu")]
@@ -96,6 +98,13 @@ pub enum ServiceWorkerManagerMsg {
         worker_id: ServiceWorkerId,
         /// The new state of the service worker.
         state: ServiceWorkerState,
+        /// The script url origin.
+        origin: ImmutableOrigin,
+    },
+    /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-updatefound-event>
+    UpdateFound {
+        /// The identity of the service worker registration.
+        registration_id: ServiceWorkerRegistrationId,
         /// The script url origin.
         origin: ImmutableOrigin,
     },
@@ -330,6 +339,7 @@ pub enum ServiceWorkerMsg {
     HandleAlgorithm(ServiceWorkerAlgorithm),
     FinishInstall(ServiceWorkerId),
     SetNetworkOnlineState(bool),
+    ServiceWorkerUpdateFound(ServiceWorkerRegistrationId),
     /// Exit the service worker manager
     Exit,
 }
@@ -491,7 +501,11 @@ impl PartialEq for Job {
 /// crate.
 pub trait ServiceWorkerManagerFactory {
     /// Create a `ServiceWorkerManager`.
-    fn create(sw_senders: SWManagerSenders, origin: ImmutableOrigin);
+    fn create(
+        sw_senders: SWManagerSenders,
+        origin: ImmutableOrigin,
+        image_cache_factory: Arc<dyn ImageCacheFactory>,
+    );
 }
 
 /// Specifies the information required to load an auxiliary browsing context.
@@ -710,6 +724,10 @@ pub enum ScriptToConstellationMessage {
     ),
     /// A global has stopped managing broadcast-channels.
     RemoveBroadcastChannelRouter(BroadcastChannelRouterId, ImmutableOrigin),
+    /// A global wants to open a connection to the client storage thread for
+    /// its origin. The constellation checks the origin and hands the client's
+    /// end of the connection over to the client storage thread.
+    NewClientStorageConnection(ImmutableOrigin, GenericCallback<ToClient>),
     /// A global started managing broadcast channels for a given channel-name.
     NewBroadcastChannelNameInRouter(BroadcastChannelRouterId, String, ImmutableOrigin),
     /// A global stopped managing broadcast channels for a given channel-name.
@@ -840,6 +858,8 @@ pub enum ScriptToConstellationMessage {
     CreateAuxiliaryWebView(AuxiliaryWebViewCreationRequest),
     /// Mark a new document as active
     ActivateDocument,
+    /// Mark a document as having parsed its `<head>` if it's a top-level.
+    TopLevelHeadParsed,
     /// Update the pipeline Url, which can change after redirections.
     SetFinalUrl(ServoUrl),
     /// A log entry, with the top-level browsing context id and thread name

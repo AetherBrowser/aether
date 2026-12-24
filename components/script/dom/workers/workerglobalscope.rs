@@ -32,6 +32,7 @@ use net_traits::request::{
     CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, RequestBuilder, RequestId,
 };
 use net_traits::{FetchMetadata, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming};
+use pixels::ImageCodec;
 use profile_traits::mem::{ProcessReports, perform_memory_report};
 use script_bindings::callback::RootedCallback;
 use script_bindings::cell::{DomRefCell, Ref};
@@ -45,7 +46,7 @@ use script_bindings::root::rooted_heap_handle;
 use script_bindings::trace::CustomTraceable;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::{GenericSend, GenericSender, RoutedReceiver};
-use servo_base::id::{PipelineId, PipelineNamespace, WorkerId};
+use servo_base::id::{BrowsingContextId, PipelineId, PipelineNamespace, WebViewId, WorkerId};
 #[cfg(feature = "webgl")]
 use servo_canvas_traits::webgl::WebGLChan;
 use servo_constellation_traits::WorkerGlobalScopeInit;
@@ -279,7 +280,7 @@ impl FetchResponseListener for ScriptFetchContext {
             source,
             scope.worker_url.borrow().clone(),
             ScriptOptions::External,
-            ScriptFetchOptions::default_classic_script(),
+            ScriptFetchOptions::default(),
             Some(IntroductionType::WORKER),
             1,
         );
@@ -323,6 +324,11 @@ pub(crate) struct WorkerGlobalScope {
 
     worker_name: TracedDOMString,
     worker_type: WorkerType,
+
+    #[no_trace]
+    webview_id: WebViewId,
+    #[no_trace]
+    browsing_context_id: BrowsingContextId,
 
     #[no_trace]
     worker_id: WorkerId,
@@ -419,12 +425,18 @@ pub(crate) struct WorkerGlobalScope {
 
     /// Whether the network is considered to be online as reported by the embedder.
     online: Cell<bool>,
+
+    #[ignore_malloc_size_of = "Image Cache does not support mallocsizeof"]
+    #[no_trace]
+    image_codec: Arc<dyn ImageCodec>,
 }
 
 impl WorkerGlobalScope {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_inherited(
         init: WorkerGlobalScopeInit,
+        webview_id: WebViewId,
+        browsing_context_id: BrowsingContextId,
         worker_name: DOMString,
         worker_type: WorkerType,
         worker_url: ServoUrl,
@@ -435,6 +447,7 @@ impl WorkerGlobalScope {
         insecure_requests_policy: InsecureRequestsPolicy,
         font_context: Arc<FontContext>,
         event_loop_sender: Option<ScriptEventLoopSender>,
+        image_codec: Arc<dyn ImageCodec>,
     ) -> Self {
         // Install a pipeline-namespace in the current thread.
         PipelineNamespace::auto_install();
@@ -462,6 +475,8 @@ impl WorkerGlobalScope {
             ),
             caches: Default::default(),
             worker_id: init.worker_id,
+            webview_id,
+            browsing_context_id,
             #[cfg(feature = "webgl")]
             webgl_chan: init.webgl_chan,
             shared_worker_control: Default::default(),
@@ -500,6 +515,7 @@ impl WorkerGlobalScope {
             font_context,
             module_map: Default::default(),
             online: init.online.into(),
+            image_codec,
         }
     }
 
@@ -627,6 +643,14 @@ impl WorkerGlobalScope {
 
     pub(crate) fn worker_id(&self) -> WorkerId {
         self.worker_id
+    }
+
+    pub(crate) fn webview_id(&self) -> WebViewId {
+        self.webview_id
+    }
+
+    pub(crate) fn browsing_context_id(&self) -> BrowsingContextId {
+        self.browsing_context_id
     }
 
     /// The debugger global for this worker, if devtools created one.
@@ -964,7 +988,7 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
                 source,
                 url,
                 script_options,
-                ScriptFetchOptions::default_classic_script(),
+                ScriptFetchOptions::default(),
                 Some(IntroductionType::WORKER),
                 1,
             );
@@ -1141,7 +1165,17 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
         image: ImageBitmapSource,
         options: &ImageBitmapOptions,
     ) -> RootedPromise {
-        ImageBitmap::create_image_bitmap(self.upcast(), image, 0, 0, None, None, options, realm)
+        ImageBitmap::create_image_bitmap(
+            self.upcast(),
+            image,
+            0,
+            0,
+            None,
+            None,
+            options,
+            realm,
+            |buffer| self.image_codec.decode_image(buffer),
+        )
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-createimagebitmap>
@@ -1164,6 +1198,7 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
             Some(sh),
             options,
             realm,
+            |buffer| self.image_codec.decode_image(buffer),
         )
     }
 

@@ -35,6 +35,7 @@ from mach.decorators import (
     CommandProvider,
 )
 
+import servo.command_base_tests
 import servo.devtools_tests
 import servo.try_parser
 from servo.command_base import BuildType, CommandBase, call, check_call
@@ -224,6 +225,8 @@ class MachCommands(CommandBase):
             "servo-dom-struct",
             "servo-webvtt",
             "servo-webgl",
+            "vedro-sql",
+            "vedro-sqlite",
         ]
         if not packages:
             packages = set(os.listdir(path.join(self.context.topdir, "tests", "unit"))) - set([".DS_Store"])
@@ -379,6 +382,9 @@ class MachCommands(CommandBase):
 
         print("Running try_parser tests...")
         passed = try_parser.run_tests() and passed
+
+        print("Running command_base tests...")
+        passed = servo.command_base_tests.run_tests() and passed
 
         print("Running WPT tests...")
         passed = wpt.run_tests() and passed

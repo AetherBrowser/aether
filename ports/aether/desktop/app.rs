@@ -20,6 +20,7 @@ use winit::window::WindowId;
 
 use super::event_loop::AppEvent;
 use crate::bookmarks::BookmarksPage;
+use crate::desktop::bookmarks_bar::BookmarksBarState;
 use crate::desktop::event_loop::ServoShellEventLoop;
 use crate::desktop::headed_window::HeadedWindow;
 use crate::desktop::headless_window::HeadlessWindow;
@@ -93,6 +94,7 @@ impl App {
         let (content_filter, content_filter_page) =
             crate::content_filter::open_content_filter(self.opts.storage_directory.clone());
         let (places, history_page) = open_places(&self.opts, self.waker.clone());
+        let bookmarks_bar = BookmarksBarState::load(&self.opts, self.waker.clone());
 
         let servo_builder = ServoBuilder::default()
             .opts(self.opts.clone())
@@ -101,6 +103,7 @@ impl App {
                 history_page,
                 content_filter_page,
                 BookmarksPage::new(places.bookmarks_editor(), true),
+                bookmarks_bar.setting(),
             ))
             .event_loop_waker(self.waker.clone());
 
@@ -137,6 +140,7 @@ impl App {
             self.preferences.clone(),
             places,
             content_filter,
+            bookmarks_bar,
             #[cfg(feature = "gamepad")]
             self.event_loop_proxy
                 .clone()
@@ -252,7 +256,21 @@ impl ApplicationHandler<AppEvent> for App {
         if let Some(window) = state.window(ServoShellWindowId::from(u64::from(window_id))) &&
             let Some(headed_window) = window.platform_window().as_headed_window()
         {
-            headed_window.handle_winit_window_event(state.clone(), window, window_event);
+            headed_window.handle_winit_window_event(
+                state.clone(),
+                event_loop,
+                window,
+                window_event,
+            );
+        } else {
+            #[cfg(feature = "webxr")]
+            for window in state.windows().iter() {
+                if let Some(headed) = window.platform_window().as_headed_window() &&
+                    headed.handle_xr_window_event(window_id, &window_event)
+                {
+                    break;
+                }
+            }
         }
 
         if !self.pump_servo_event_loop(event_loop.into()) {

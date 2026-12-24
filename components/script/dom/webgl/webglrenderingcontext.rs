@@ -32,7 +32,7 @@ use servo_canvas_traits::webgl::{
     SizedDataType, TexComponentType, TexDataType, TexFormat, TexParameter, WebGLCommand,
     WebGLCommandBacktrace, WebGLContextId, WebGLError, WebGLFramebufferBindingRequest, WebGLMsg,
     WebGLMsgSender, WebGLProgramId, WebGLResult, WebGLSLVersion, WebGLVersion, YAxisTreatment,
-    webgl_channel,
+    bytes_per_pixel, webgl_channel,
 };
 use servo_config::pref;
 use webrender_api::ImageKey;
@@ -99,6 +99,82 @@ fn has_invalid_blend_constants(arg1: u32, arg2: u32) -> bool {
         (constants::CONSTANT_COLOR, constants::ONE_MINUS_CONSTANT_ALPHA) => true,
         (_, _) => false,
     }
+}
+
+/// The WebGL view of the stencil state for one face, compared on every draw by
+/// `validate_stencil_settings`. The GL thread tracks the masks but not the refs, and reading
+/// them back would need a synchronous round trip per draw, so the values passed from JS live
+/// here.
+#[derive(Clone, Copy, JSTraceable, MallocSizeOf)]
+struct StencilState {
+    write_mask: u32,
+    func_ref: i32,
+    func_mask: u32,
+}
+
+/// <https://registry.khronos.org/OpenGL-Refpages/es2.0/xhtml/glStencilMask.xml>
+/// write_mask: The initial value is all 1's.
+/// <https://registry.khronos.org/OpenGL-Refpages/es2.0/xhtml/glStencilFunc.xml>
+/// func_ref: The initial value is 0.
+/// func_mask: The initial value is all 1's.
+impl Default for StencilState {
+    fn default() -> Self {
+        Self {
+            write_mask: u32::MAX,
+            func_ref: 0,
+            func_mask: u32::MAX,
+        }
+    }
+}
+
+impl StencilState {
+    /// <https://registry.khronos.org/webgl/specs/latest/1.0/#STENCIL_SEPARATE_LIMIT>
+    fn disagrees_with(&self, other: &Self) -> bool {
+        // > maxStencilValue is ((1 << s) - 1),
+        // > where s is the number of stencil bits in the draw framebuffer.
+        // Every WebGL stencil format has 8 stencil bits.
+        const MAX_STENCIL_VALUE: u32 = u8::MAX as u32;
+
+        // > (STENCIL_WRITEMASK & maxStencilValue) != (STENCIL_BACK_WRITEMASK & maxStencilValue)
+        // > (as specified by stencilMaskSeparate for the mask parameter associated with
+        // > the FRONT and BACK values of face, respectively)
+        if (self.write_mask & MAX_STENCIL_VALUE) != (other.write_mask & MAX_STENCIL_VALUE) {
+            return true;
+        }
+        // > (STENCIL_VALUE_MASK & maxStencilValue) != (STENCIL_BACK_VALUE_MASK & maxStencilValue)
+        // > (as specified by stencilFuncSeparate for the mask parameter associated with
+        // > the FRONT and BACK values of face, respectively)
+        if (self.func_mask & MAX_STENCIL_VALUE) != (other.func_mask & MAX_STENCIL_VALUE) {
+            return true;
+        }
+
+        // > clamp(STENCIL_REF, 0, maxStencilValue) != clamp(STENCIL_BACK_REF, 0, maxStencilValue)
+        // > (as specified by stencilFuncSeparate for the ref parameter associated with
+        // > the FRONT and BACK values of face, respectively)
+        self.func_ref.clamp(0, MAX_STENCIL_VALUE as i32) !=
+            other.func_ref.clamp(0, MAX_STENCIL_VALUE as i32)
+    }
+}
+
+fn is_stencil_func(func: u32) -> bool {
+    matches!(
+        func,
+        constants::NEVER |
+            constants::LESS |
+            constants::EQUAL |
+            constants::LEQUAL |
+            constants::GREATER |
+            constants::NOTEQUAL |
+            constants::GEQUAL |
+            constants::ALWAYS
+    )
+}
+
+fn is_stencil_face(face: u32) -> bool {
+    matches!(
+        face,
+        constants::FRONT | constants::BACK | constants::FRONT_AND_BACK
+    )
 }
 
 pub(crate) fn uniform_get<T, F>(triple: (&WebGLRenderingContext, WebGLProgramId, i32), f: F) -> T
@@ -199,6 +275,9 @@ pub(crate) struct WebGLRenderingContext {
     current_vertex_attribs: DomRefCell<Box<[VertexAttrib]>>,
     current_scissor: Cell<(i32, i32, u32, u32)>,
     current_clear_color: Cell<(f32, f32, f32, f32)>,
+    front_stencil_state: Cell<StencilState>,
+    back_stencil_state: Cell<StencilState>,
+    default_framebuffer_has_stencil: bool,
     #[no_trace]
     size: Cell<Size2D<u32>>,
     extension_manager: WebGLExtensions,
@@ -236,6 +315,7 @@ impl WebGLRenderingContext {
         };
 
         let (sender, receiver) = webgl_channel().unwrap();
+        let default_framebuffer_has_stencil = attrs.stencil;
         webgl_chan
             .send(WebGLMsg::CreateContext(
                 webview_id.into(),
@@ -271,6 +351,9 @@ impl WebGLRenderingContext {
                 current_scissor: Cell::new((0, 0, size.width, size.height)),
                 size: Cell::new(ctx_data.size),
                 current_clear_color: Cell::new((0.0, 0.0, 0.0, 0.0)),
+                front_stencil_state: Cell::new(StencilState::default()),
+                back_stencil_state: Cell::new(StencilState::default()),
+                default_framebuffer_has_stencil,
                 extension_manager: WebGLExtensions::new(
                     webgl_version,
                     ctx_data.api_type,
@@ -462,12 +545,13 @@ impl WebGLRenderingContext {
             return Err(());
         };
 
-        let mut block = vec![0; dst_stride * height * depth];
+        let row_padding = dst_stride - row_bytes;
+        let mut block = Vec::with_capacity(dst_stride * height * depth);
         for image in 0..depth {
             for row in 0..height {
                 let src = start + image * src_image + row * src_stride;
-                let dst = (image * height + row) * dst_stride;
-                block[dst..dst + row_bytes].copy_from_slice(&data[src..src + row_bytes]);
+                block.extend_from_slice(&data[src..src + row_bytes]);
+                block.resize(block.len() + row_padding, 0);
             }
         }
         Ok(Cow::Owned(block))
@@ -567,6 +651,60 @@ impl WebGLRenderingContext {
             },
             None => Ok(()),
         }
+    }
+
+    /// Updates the front and/or back stencil state.
+    /// `face` must have been validated with `is_stencil_face`.
+    fn update_stencil_face(&self, face: u32, update: impl Fn(&mut StencilState)) {
+        let apply = |face_state: &Cell<StencilState>| {
+            let mut state = face_state.get();
+            update(&mut state);
+            face_state.set(state);
+        };
+        match face {
+            constants::FRONT => apply(&self.front_stencil_state),
+            constants::BACK => apply(&self.back_stencil_state),
+            constants::FRONT_AND_BACK => {
+                apply(&self.front_stencil_state);
+                apply(&self.back_stencil_state);
+            },
+            _ => debug_assert!(false, "stencil face {face:#x} should have been validated"),
+        }
+    }
+
+    /// Rejects a draw when the front and back stencil state disagree and the draw framebuffer
+    /// actually has a stencil buffer.
+    ///
+    /// <https://registry.khronos.org/webgl/specs/latest/1.0/#STENCIL_SEPARATE_LIMIT>
+    fn validate_stencil_settings(&self) -> WebGLResult<()> {
+        if !self.capabilities.is_enabled(constants::STENCIL_TEST)? {
+            return Ok(());
+        }
+
+        let has_stencil = self
+            .bound_draw_framebuffer
+            .get()
+            .map_or(self.default_framebuffer_has_stencil, |framebuffer| {
+                framebuffer.has_stencil_attachment()
+            });
+        // > (When no stencil bits are present, these checks always pass.)
+        if !has_stencil {
+            return Ok(());
+        }
+
+        // > In the WebGL API, if stencil testing is enabled
+        // > and the currently bound framebuffer has a stencil buffer,
+        // > then it is illegal to draw while any of the following cases are true.
+        // > Doing so will generate an INVALID_OPERATION error.
+        if self
+            .front_stencil_state
+            .get()
+            .disagrees_with(&self.back_stencil_state.get())
+        {
+            return Err(InvalidOperation);
+        }
+
+        Ok(())
     }
 
     /// Validates the bound framebuffer for an operation that reads its color; returns
@@ -882,6 +1020,33 @@ impl WebGLRenderingContext {
                     y_axis_treatment,
                 )
             },
+            TexImageSource::OffscreenCanvas(canvas) => {
+                if !canvas.origin_is_clean() {
+                    return Err(Error::Security(Some("Source is not origin-clean".into())));
+                }
+
+                let Some(snapshot) = canvas.get_image_data() else {
+                    return Ok(None);
+                };
+
+                let snapshot = snapshot.into_shared();
+                let size = snapshot.size().cast();
+                let format = match snapshot.format() {
+                    SnapshotPixelFormat::RGBA => PixelFormat::RGBA8,
+                    SnapshotPixelFormat::BGRA => PixelFormat::BGRA8,
+                };
+
+                let (alpha_treatment, y_axis_treatment) =
+                    self.get_current_unpack_state(snapshot.alpha_mode().alpha());
+
+                TexPixels::new(
+                    snapshot.shared_memory(),
+                    size,
+                    format,
+                    alpha_treatment,
+                    y_axis_treatment,
+                )
+            },
             TexImageSource::HTMLVideoElement(video) => {
                 if !video.origin_is_clean() {
                     return Err(Error::Security(None));
@@ -922,10 +1087,6 @@ impl WebGLRenderingContext {
         unpacking_alignment: u32,
         data: Option<&ArrayBufferView>,
     ) -> Result<u32, ()> {
-        let element_size = data_type.element_size();
-        let components_per_element = data_type.components_per_element();
-        let components = format.components();
-
         // If data is non-null, the type of pixels must match the type of the
         // data to be read.
         // If it is UNSIGNED_BYTE, a Uint8Array must be supplied;
@@ -952,9 +1113,9 @@ impl WebGLRenderingContext {
             // alignment at the end of the image, otherwise (for
             // example) passing a single byte for uploading a 1x1
             // GL_ALPHA/GL_UNSIGNED_BYTE texture would throw an error.
-            let cpp = element_size * components / components_per_element;
-            let stride = (width * cpp + unpacking_alignment - 1) & !(unpacking_alignment - 1);
-            Ok(stride * (height - 1) + width * cpp)
+            let row_bytes = width * bytes_per_pixel(format, data_type);
+            let stride = (row_bytes + unpacking_alignment - 1) & !(unpacking_alignment - 1);
+            Ok(stride * (height - 1) + row_bytes)
         }
     }
 
@@ -1216,6 +1377,7 @@ impl WebGLRenderingContext {
         };
 
         self.validate_framebuffer()?;
+        self.validate_stencil_settings()?;
 
         if count == 0 || primcount == 0 {
             return Ok(());
@@ -1304,6 +1466,7 @@ impl WebGLRenderingContext {
         };
 
         self.validate_framebuffer()?;
+        self.validate_stencil_settings()?;
 
         if count == 0 || primcount == 0 {
             return Ok(());
@@ -1564,8 +1727,7 @@ impl WebGLRenderingContext {
 
         // FIXME: Allocating a buffer based on user-requested size is
         // not great, but we don't have a fallible allocation to try.
-        let data = vec![0u8; size as usize];
-        if let Err(error) = bound_buffer.buffer_data(target, &data, usage) {
+        if let Err(error) = bound_buffer.buffer_data_zeroed(target, size as usize, usage) {
             self.webgl_error(error);
         }
     }
@@ -2385,16 +2547,12 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.1>
     fn DrawingBufferWidth(&self) -> i32 {
-        let (sender, receiver) = webgl_channel().unwrap();
-        self.send_command(WebGLCommand::DrawingBufferWidth(sender));
-        receiver.recv().unwrap()
+        self.size.get().width as i32
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.1>
     fn DrawingBufferHeight(&self) -> i32 {
-        let (sender, receiver) = webgl_channel().unwrap();
-        self.send_command(WebGLCommand::DrawingBufferHeight(sender));
-        receiver.recv().unwrap()
+        self.size.get().height as i32
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.5>
@@ -4340,54 +4498,45 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.3>
     fn StencilFunc(&self, func: u32, ref_: i32, mask: u32) {
-        match func {
-            constants::NEVER |
-            constants::LESS |
-            constants::EQUAL |
-            constants::LEQUAL |
-            constants::GREATER |
-            constants::NOTEQUAL |
-            constants::GEQUAL |
-            constants::ALWAYS => self.send_command(WebGLCommand::StencilFunc(func, ref_, mask)),
-            _ => self.webgl_error(InvalidEnum),
+        if !is_stencil_func(func) {
+            return self.webgl_error(InvalidEnum);
         }
+        self.update_stencil_face(constants::FRONT_AND_BACK, |state| {
+            state.func_ref = ref_;
+            state.func_mask = mask;
+        });
+        self.send_command(WebGLCommand::StencilFunc(func, ref_, mask));
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.3>
     fn StencilFuncSeparate(&self, face: u32, func: u32, ref_: i32, mask: u32) {
-        match face {
-            constants::FRONT | constants::BACK | constants::FRONT_AND_BACK => (),
-            _ => return self.webgl_error(InvalidEnum),
+        if !is_stencil_func(func) || !is_stencil_face(face) {
+            return self.webgl_error(InvalidEnum);
         }
-
-        match func {
-            constants::NEVER |
-            constants::LESS |
-            constants::EQUAL |
-            constants::LEQUAL |
-            constants::GREATER |
-            constants::NOTEQUAL |
-            constants::GEQUAL |
-            constants::ALWAYS => {
-                self.send_command(WebGLCommand::StencilFuncSeparate(face, func, ref_, mask))
-            },
-            _ => self.webgl_error(InvalidEnum),
-        }
+        self.update_stencil_face(face, |state| {
+            state.func_ref = ref_;
+            state.func_mask = mask;
+        });
+        self.send_command(WebGLCommand::StencilFuncSeparate(face, func, ref_, mask));
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.3>
     fn StencilMask(&self, mask: u32) {
-        self.send_command(WebGLCommand::StencilMask(mask))
+        self.update_stencil_face(constants::FRONT_AND_BACK, |state| {
+            state.write_mask = mask;
+        });
+        self.send_command(WebGLCommand::StencilMask(mask));
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.3>
     fn StencilMaskSeparate(&self, face: u32, mask: u32) {
-        match face {
-            constants::FRONT | constants::BACK | constants::FRONT_AND_BACK => {
-                self.send_command(WebGLCommand::StencilMaskSeparate(face, mask))
-            },
-            _ => self.webgl_error(InvalidEnum),
-        };
+        if !is_stencil_face(face) {
+            return self.webgl_error(InvalidEnum);
+        }
+        self.update_stencil_face(face, |state| {
+            state.write_mask = mask;
+        });
+        self.send_command(WebGLCommand::StencilMaskSeparate(face, mask));
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.3>
@@ -4988,17 +5137,17 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         let buff = match *pixels {
             None => GenericSharedMemory::from_byte(0, expected_byte_length as usize),
             Some(ref data) => {
-                let block = match self.unpack_block(
+                match self.unpack_block(
                     data.as_slice_safe(no_gc).unwrap_or_default(),
                     width,
                     height,
                     None,
                     bytes_per_pixel(format, data_type),
                 ) {
-                    Ok(block) => block,
+                    Ok(Cow::Borrowed(block)) => GenericSharedMemory::from_bytes(block),
+                    Ok(Cow::Owned(block)) => GenericSharedMemory::from_vec(block),
                     Err(()) => return Ok(()),
-                };
-                GenericSharedMemory::from_bytes(&block)
+                }
             },
         };
 
@@ -5200,17 +5349,17 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             self.webgl_error(InvalidValue);
             return Ok(());
         };
-        let block = match self.unpack_block(
+        let buff = match self.unpack_block(
             data,
             width,
             height,
             None,
             bytes_per_pixel(format, data_type),
         ) {
-            Ok(block) => block,
+            Ok(Cow::Borrowed(block)) => GenericSharedMemory::from_bytes(block),
+            Ok(Cow::Owned(block)) => GenericSharedMemory::from_vec(block),
             Err(()) => return Ok(()),
         };
-        let buff = GenericSharedMemory::from_bytes(&block);
 
         // From the WebGL spec:
         //
@@ -5694,11 +5843,6 @@ fn array_buffer_type_to_sized_type(type_: Type) -> Option<SizedDataType> {
         Type::Int64 |
         Type::Simd128 => None,
     }
-}
-
-/// The bytes one pixel of `format` and `data_type` takes in client memory.
-pub(crate) fn bytes_per_pixel(format: TexFormat, data_type: TexDataType) -> u32 {
-    data_type.element_size() * format.components() / data_type.components_per_element()
 }
 
 /// Checks that `copyTexImage2D` may fill a texture of `destination` format from a color buffer

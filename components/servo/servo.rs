@@ -6,6 +6,7 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::cmp::max;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use accesskit::ActionRequest;
@@ -43,6 +44,7 @@ use net_traits::ResourceThreads;
 use paint::{InitialPaintState, Paint};
 pub use paint_api::rendering_context::RenderingContext;
 use paint_api::{CrossProcessPaintApi, PaintMessage, PaintProxy};
+use pixels::{DefaultImageCodec, ImageCodec};
 use profile::{mem as profile_mem, time as profile_time};
 use profile_traits::mem::MemoryReportResult;
 #[cfg(feature = "multiprocess")]
@@ -98,6 +100,10 @@ use storage::{DataDirectory, new_storage_threads};
 use storage_traits::StorageThreads;
 #[cfg(feature = "multiprocess")]
 use style::global_style_data::StyleThreadPool;
+#[cfg(feature = "storage-sql-conformance")]
+use vedro_sql::Provider;
+#[cfg(feature = "storage-sql-conformance")]
+use vedro_sqlite::SqliteProvider;
 #[cfg(feature = "webxr")]
 use webxr::WebXrRegistry;
 
@@ -280,7 +286,11 @@ struct ServoInner {
     site_data_manager: SiteDataManager,
     /// The [`DataDirectory`] that tracks the target of persistent storage. This serves to keep
     /// temporary directories alive in the case that storage is not meant to persist.
-    _storage_directory: DataDirectory,
+    #[cfg_attr(not(feature = "storage-sql-conformance"), allow(dead_code))]
+    storage_directory: DataDirectory,
+    /// The SQL implementation used for storage.
+    #[cfg(feature = "storage-sql-conformance")]
+    sql_provider: Arc<dyn Provider>,
     /// The [`DataDirectory`] that tracks the target caches. This serves to keep temporary
     /// directories alive in the case that caches are not meant to persist.
     _cache_directory: DataDirectory,
@@ -311,6 +321,9 @@ struct ServoInner {
     /// Geolocation watches that have been handed to a GeolocationDelegate grouped by the pipeline
     /// that asked for them.
     geolocation_watches: RefCell<FxHashMap<PipelineId, Vec<GeolocationWatchId>>>,
+    /// This thread needs to be joined when exiting to prevent us initializing the RNG
+    /// during shutdown, which caused aborts.
+    tls_prewarm_thread: Option<JoinHandle<()>>,
 }
 
 impl ServoInner {
@@ -415,6 +428,7 @@ impl ServoInner {
         }
 
         self.paint.borrow_mut().perform_updates();
+        self.run_pending_paint_callbacks();
         self.resend_accessibility_root_nodes_for_viewport_changes();
         self.send_new_frame_ready_messages();
         self.handle_delegate_errors();
@@ -425,6 +439,14 @@ impl ServoInner {
         }
 
         true
+    }
+
+    /// Calls the callbacks that [`Paint`] queued while it was borrowed.
+    fn run_pending_paint_callbacks(&self) {
+        let pending_paint_callbacks = self.paint.borrow().take_pending_callbacks();
+        for callback in pending_paint_callbacks {
+            callback();
+        }
     }
 
     /// Resend the root accessibility node for any [`WebView`] whose viewport geometry changed
@@ -658,6 +680,11 @@ impl ServoInner {
                     webview.clipboard_delegate().set_text(webview, string);
                 }
             },
+            EmbedderMsg::RegisterCursor(webview_id, cursor_id, image, metadata) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.register_cursor(cursor_id, image, metadata);
+                }
+            },
             EmbedderMsg::SetCursor(webview_id, cursor) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.set_cursor(cursor);
@@ -666,6 +693,11 @@ impl ServoInner {
             EmbedderMsg::SetFavicon(webview_id, image) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.set_favicon(image);
+                }
+            },
+            EmbedderMsg::ClearCursors(webview_id, cursor_ids) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.clear_cursors(cursor_ids);
                 }
             },
             EmbedderMsg::NotifyLoadStatusChanged(webview_id, load_status) => {
@@ -1008,6 +1040,9 @@ impl Drop for ServoInner {
         while self.spin_event_loop() {
             std::thread::sleep(Duration::from_micros(500));
         }
+        if let Some(join_handle) = self.tls_prewarm_thread.take() {
+            let _ = join_handle.join();
+        }
     }
 }
 
@@ -1160,9 +1195,10 @@ impl Servo {
             async_runtime,
             public_storage_threads.clone(),
             private_storage_threads.clone(),
+            builder.image_decoder,
         );
 
-        net::connector::prewarm_tls();
+        let tls_prewarm_thread = net::connector::prewarm_tls();
 
         #[cfg(feature = "multiprocess")]
         if opts::get().multiprocess {
@@ -1183,7 +1219,12 @@ impl Servo {
                 public_storage_threads,
                 private_storage_threads,
             ),
-            _storage_directory: storage_directory,
+            storage_directory,
+            // TODO: Let embedders choose the SQL implementation used for storage,
+            // for example OpenHarmony's RDB, with a `ServoBuilder::sql_provider`
+            // method. SQLite is the default.
+            #[cfg(feature = "storage-sql-conformance")]
+            sql_provider: Arc::new(SqliteProvider),
             _cache_directory: cache_directory,
             _private_storage_directory: private_storage_directory,
             javascript_evaluator: Rc::new(RefCell::new(JavaScriptEvaluator::new(
@@ -1200,6 +1241,7 @@ impl Servo {
             pending_handled_input_events: Default::default(),
             event_loop_waker,
             geolocation_watches: Default::default(),
+            tls_prewarm_thread,
         }))
     }
 
@@ -1224,6 +1266,15 @@ impl Servo {
     ///   - Maybe update the rendered `Paint` output, but *without* swapping buffers.
     pub fn spin_event_loop(&self) {
         self.0.spin_event_loop();
+    }
+
+    /// Runs the conformance checks of the SQL implementation used for storage on a
+    /// separate thread and logs the results. Call it once logging is set up (for
+    /// example after [`Servo::setup_logging`]), otherwise the results are lost.
+    /// Join the returned handle to wait for the checks to finish.
+    #[cfg(feature = "storage-sql-conformance")]
+    pub fn check_storage_sql_conformance(&self) -> std::thread::JoinHandle<()> {
+        storage::check_sql_conformance(self.0.storage_directory.path(), self.0.sql_provider.clone())
     }
 
     pub fn setup_logging(&self) {
@@ -1284,6 +1335,10 @@ impl Servo {
 
     pub(crate) fn paint_mut<'a>(&'a self) -> RefMut<'a, Paint> {
         self.0.paint.borrow_mut()
+    }
+
+    pub(crate) fn run_pending_paint_callbacks(&self) {
+        self.0.run_pending_paint_callbacks();
     }
 
     pub(crate) fn event_loop_waker(&self) -> &dyn EventLoopWaker {
@@ -1388,6 +1443,7 @@ fn create_constellation(
     async_runtime: Box<dyn net_traits::AsyncRuntime>,
     public_storage_threads: StorageThreads,
     private_storage_threads: StorageThreads,
+    image_codec: Arc<dyn ImageCodec>,
 ) {
     // Global configuration options, parsed from the command line.
     let opts = opts::get();
@@ -1430,6 +1486,7 @@ fn create_constellation(
         async_runtime,
         privileged_urls,
         wake_lock_provider: Box::new(DefaultWakeLockDelegate),
+        image_codec,
     };
 
     let layout_factory = Arc::new(LayoutFactoryImpl());
@@ -1481,9 +1538,24 @@ fn set_logger(script_to_constellation_sender: ScriptToConstellationSender) {
     log::set_max_level(filter);
 }
 
+/// Parameters used to initialize a new content process in multiprocess mode.
+#[cfg(feature = "multiprocess")]
+pub struct ContentProcessParameters {
+    pub image_decoder: Arc<dyn ImageCodec>,
+}
+
+#[cfg(feature = "multiprocess")]
+impl Default for ContentProcessParameters {
+    fn default() -> Self {
+        Self {
+            image_decoder: Arc::new(DefaultImageCodec),
+        }
+    }
+}
+
 /// Content process entry point.
 #[cfg(feature = "multiprocess")]
-pub fn run_content_process(token: String) {
+pub fn run_content_process(token: String, parameters: ContentProcessParameters) {
     let (unprivileged_content_sender, unprivileged_content_receiver) =
         ipc::channel::<UnprivilegedContent>().unwrap();
     let connection_bootstrap: IpcSender<IpcSender<UnprivilegedContent>> =
@@ -1528,6 +1600,7 @@ pub fn run_content_process(token: String) {
                 new_event_loop_info.initial_script_state,
                 layout_factory,
                 Arc::new(ImageCacheFactoryImpl::new(
+                    parameters.image_decoder,
                     new_event_loop_info.broken_image_icon_data,
                 )),
                 background_hang_monitor_register,
@@ -1546,12 +1619,16 @@ pub fn run_content_process(token: String) {
             FetchThread::exit();
         },
         UnprivilegedContent::ServiceWorker(content) => {
-            content.start::<ServiceWorkerManager>();
+            content.start::<ServiceWorkerManager>(Arc::new(ImageCacheFactoryImpl::new(
+                parameters.image_decoder,
+                resources::read_bytes(resources::Resource::BrokenImageIcon),
+            )));
         },
         UnprivilegedContent::SharedWorker(content) => {
             media_platform::init();
             content
                 .start::<script::ScriptThread>(Arc::new(ImageCacheFactoryImpl::new(
+                    parameters.image_decoder,
                     resources::read_bytes(resources::Resource::BrokenImageIcon),
                 )))
                 .join()
@@ -1608,6 +1685,7 @@ pub struct ServoBuilder {
     preferences: Option<Box<Preferences>>,
     event_loop_waker: Box<dyn EventLoopWaker>,
     protocol_registry: ProtocolRegistry,
+    image_decoder: Arc<dyn ImageCodec>,
 }
 
 impl Default for ServoBuilder {
@@ -1617,6 +1695,7 @@ impl Default for ServoBuilder {
             preferences: Default::default(),
             event_loop_waker: Box::new(DefaultEventLoopWaker),
             protocol_registry: Default::default(),
+            image_decoder: Arc::new(DefaultImageCodec),
         }
     }
 }
@@ -1643,6 +1722,13 @@ impl ServoBuilder {
 
     pub fn protocol_registry(mut self, protocol_registry: ProtocolRegistry) -> Self {
         self.protocol_registry = protocol_registry;
+        self
+    }
+
+    /// Override the default image encoder and decoder used in Servo. Note that in multiprocess
+    /// mode, you must also pass the same encoder in [`ContentProcessParameters`].
+    pub fn image_decoder(mut self, image_decoder: Arc<dyn ImageCodec>) -> Self {
+        self.image_decoder = image_decoder;
         self
     }
 }

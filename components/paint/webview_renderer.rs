@@ -9,8 +9,8 @@ use std::rc::Rc;
 use crossbeam_channel::Sender;
 use embedder_traits::{
     AnimationState, InputEvent, InputEventAndId, InputEventId, InputEventResult,
-    PaintHitTestResult, Scroll, TouchEvent, TouchEventType, ViewportDetails, WebViewPoint,
-    WheelEvent,
+    PaintHitTestResult, Scroll, TouchAction, TouchEvent, TouchEventType, ViewportDetails,
+    WebViewPoint, WheelEvent,
 };
 use euclid::{Box2D, Rect, Scale, Size2D, Vector2D};
 use log::{debug, warn};
@@ -40,8 +40,8 @@ use crate::pinch_zoom::PinchZoom;
 use crate::pipeline_details::PipelineDetails;
 use crate::refresh_driver::BaseRefreshDriver;
 use crate::touch::{
-    PanPolicyInput, PendingTouchInputEvent, TouchHandler, TouchIdMoveTracking, TouchMoveAllowed,
-    TouchSequenceState,
+    MoveDispatch, PanPolicyInput, PendingTouchInputEvent, TouchHandler, TouchIdMoveTracking,
+    TouchMoveAllowed, TouchSequenceState,
 };
 
 #[derive(Clone, Copy)]
@@ -116,6 +116,8 @@ pub(crate) struct WebViewRenderer {
     hidpi_scale_factor: Scale<f32, DeviceIndependentPixel, DevicePixel>,
     /// Whether or not this [`WebViewRenderer`] is hidden.
     hidden: bool,
+    /// Whether the viewport changed while hidden, so that script gets it when this is shown.
+    viewport_changed_while_hidden: bool,
     /// Whether or not this [`WebViewRenderer`] isn't throttled and has a pipeline with
     /// active animations or animation frame callbacks.
     animating: bool,
@@ -164,6 +166,7 @@ impl WebViewRenderer {
             pinch_zoom: PinchZoom::new(rect),
             hidpi_scale_factor: Scale::new(hidpi_scale_factor.0),
             hidden: false,
+            viewport_changed_while_hidden: false,
             animating: false,
             viewport_description: Default::default(),
             screen_size: viewport_details.device_size,
@@ -206,6 +209,10 @@ impl WebViewRenderer {
             return false;
         }
 
+        if !new_value && std::mem::take(&mut self.viewport_changed_while_hidden) {
+            self.send_window_size_message();
+            self.send_pinch_zoom_infos_to_script();
+        }
         let _ = self.embedder_to_constellation_sender.send(
             EmbedderToConstellationMessage::SetWebViewHidden(self.id, new_value),
         );
@@ -443,9 +450,9 @@ impl WebViewRenderer {
             None => None,
         };
 
-        // For touch-down, capture the hit node's `touch-action` and scrollable
-        // axes from the scroll tree so the pan axis-lock policy can be decided
-        // at pan-start.
+        // For touch-down, capture the hit node's `touch-action` and scrollable axes
+        // from the scroll tree, intersected with the hit test item's restriction, so
+        // the pan axis-lock policy can be decided at pan-start.
         if is_touch_down && let Some(hit) = &hit_test_result {
             let policy_input = self
                 .pipelines
@@ -457,7 +464,7 @@ impl WebViewRenderer {
                 })
                 .map(
                     |(touch_action, scrollable_x, scrollable_y)| PanPolicyInput {
-                        touch_action,
+                        touch_action: touch_action.intersect(hit.touch_action),
                         scrollable_x,
                         scrollable_y,
                     },
@@ -503,6 +510,7 @@ impl WebViewRenderer {
     ) -> bool {
         let cancelable = event.is_cancelable();
         let event_type = event.event_type;
+        let suppressed = event.suppress_touchmove;
 
         let input_event_and_id = InputEventAndId {
             event: InputEvent::Touch(event),
@@ -513,8 +521,8 @@ impl WebViewRenderer {
 
         // We only post-process events that are actually cancelable. Uncancelable ones
         // are processed immediately and can be ignored once they have been sent to the
-        // Constellation.
-        if cancelable && result {
+        // Constellation. Moves within the slop are not post-processed either.
+        if cancelable && !suppressed && result {
             self.touch_handler
                 .add_pending_touch_input_event(id, event.touch_id, event_type);
         }
@@ -588,12 +596,20 @@ impl WebViewRenderer {
         // When the event is touchmove, if the script thread is processing the touch
         // move event, we skip sending the event to the script thread.
         // This prevents the script thread from stacking up for a large amount of time.
+        match self
+            .touch_handler
+            .move_dispatch(self.touch_handler.current_sequence_id, event.pointer_type)
+        {
+            MoveDispatch::Drop => return false,
+            MoveDispatch::WithinSlop => event.suppress_touchmove = true,
+            MoveDispatch::Dispatch => {},
+        }
         if !self.touch_handler.is_handling_touch_move_for_touch_id(
             self.touch_handler.current_sequence_id,
             event.touch_id,
         ) {
             reached_constellation = self.send_touch_event(render_api, event, id);
-            if reached_constellation && event.is_cancelable() {
+            if reached_constellation && event.is_cancelable() && !event.suppress_touchmove {
                 self.touch_handler.set_handling_touch_move_for_touch_id(
                     self.touch_handler.current_sequence_id,
                     event.touch_id,
@@ -1009,6 +1025,8 @@ impl WebViewRenderer {
             // all the way through script and back here.
             point_in_viewport: Default::default(),
             external_scroll_id,
+            // No display list hit test item. No restriction.
+            touch_action: TouchAction::Auto,
         };
 
         self.send_scroll_positions_to_layout_for_pipeline(root_pipeline_id, external_scroll_id);
@@ -1106,7 +1124,13 @@ impl WebViewRenderer {
             .push(ScrollZoomEvent::PinchZoom(magnification, center));
     }
 
-    fn send_window_size_message(&self) {
+    /// A hidden `WebView` gets its new viewport when it is shown, like a background tab, so that
+    /// resizing a window does not lay out all of its tabs.
+    fn send_window_size_message(&mut self) {
+        if self.hidden {
+            self.viewport_changed_while_hidden = true;
+            return;
+        }
         // The device pixel ratio used by the style system should include the scale from page pixels
         // to device pixels, but not including any pinch zoom.
         let device_pixel_ratio = self.device_pixels_per_page_pixel_not_including_pinch_zoom();

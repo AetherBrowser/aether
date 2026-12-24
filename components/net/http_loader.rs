@@ -55,8 +55,8 @@ use net_traits::request::{
 };
 use net_traits::response::{CacheState, RedirectTaint, Response, ResponseBody, ResponseType};
 use net_traits::{
-    CookieSource, DOCUMENT_ACCEPT_HEADER_VALUE, DiscardFetch, NetworkError, RedirectEndValue,
-    RedirectStartValue, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
+    ConnectionTimingInfo, CookieSource, DOCUMENT_ACCEPT_HEADER_VALUE, DiscardFetch, NetworkError,
+    RedirectEndValue, RedirectStartValue, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
     ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType, ServoCipherSuite,
     ServoNamedGroup, ServoProtocolVersion, TlsSecurityInfo, TlsSecurityState,
 };
@@ -71,6 +71,7 @@ use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSharedMemory;
 use servo_base::id::HistoryStateId;
 use servo_config::pref;
+use servo_url::origin::Scheme;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::futures::OwnedNotified;
 use tokio::sync::mpsc::{
@@ -239,7 +240,7 @@ fn origin_url(request: &Request) -> Option<String> {
     let Origin::Origin(ImmutableOrigin::Tuple(scheme, host, _)) = &request.origin else {
         return None;
     };
-    Some(format!("{scheme}://{host}/"))
+    Some(format!("{}://{host}/", scheme.as_str()))
 }
 
 /// Step 11 of <https://fetch.spec.whatwg.org/#concept-fetch>.
@@ -804,6 +805,67 @@ async fn obtain_response(
     {
         client_future.await
     }
+}
+
+/// <https://fetch.spec.whatwg.org/#clamp-and-coarsen-connection-timing-info>
+fn clamp_and_coarsen_connection_timing_info(
+    timing_info: &ConnectionTimingInfo,
+    default_start_time: CrossProcessInstant,
+) -> ConnectionTimingInfo {
+    // Step 1: If timingInfo's connection start time is less than defaultStartTime,
+    // then return a new connection timing info whose domain lookup start time is
+    // defaultStartTime, domain lookup end time is defaultStartTime, connection
+    // start time is defaultStartTime, connection end time is defaultStartTime,
+    // secure connection start time is defaultStartTime, and ALPN negotiated
+    // protocol is timingInfo's ALPN negotiated protocol.
+    if timing_info
+        .connection_start_time
+        .is_some_and(|time| time < default_start_time)
+    {
+        return ConnectionTimingInfo {
+            domain_lookup_start_time: Some(default_start_time),
+            connection_start_time: Some(default_start_time),
+            connection_end_time: Some(default_start_time),
+            // Only a secure connection has a secure connection start time to
+            // clamp. When a secure transport is not used, secureConnectionStart
+            // must be zero.
+            // <https://www.w3.org/TR/resource-timing-1/#dom-performanceresourcetiming-secureconnectionstart>
+            secure_connection_start_time: timing_info
+                .secure_connection_start_time
+                .map(|_| default_start_time),
+            // TODO: Set domain lookup end time and ALPN once modeled.
+        };
+    }
+
+    // Step 2: Return a new connection timing info whose domain lookup start time
+    // is the result of coarsen time given timingInfo's domain lookup start time
+    // and crossOriginIsolatedCapability, domain lookup end time is the result of
+    // coarsen time given timingInfo's domain lookup end time and
+    // crossOriginIsolatedCapability, connection start time is the result of
+    // coarsen time given timingInfo's connection start time and
+    // crossOriginIsolatedCapability, connection end time is the result of
+    // coarsen time given timingInfo's connection end time and
+    // crossOriginIsolatedCapability, secure connection start time is the result
+    // of coarsen time given timingInfo's connection end time and
+    // crossOriginIsolatedCapability, and ALPN negotiated protocol is
+    // timingInfo's ALPN negotiated protocol.
+    //
+    // Note: The specification currently says to use the connection end time for
+    // the secure connection start time; we coarsen the secure connection start
+    // time.
+    ConnectionTimingInfo {
+        domain_lookup_start_time: timing_info.domain_lookup_start_time.map(coarsen_time),
+        connection_start_time: timing_info.connection_start_time.map(coarsen_time),
+        connection_end_time: timing_info.connection_end_time.map(coarsen_time),
+        secure_connection_start_time: timing_info.secure_connection_start_time.map(coarsen_time),
+    }
+}
+
+/// <https://w3c.github.io/hr-time/#dfn-coarsen-time>
+///
+/// TODO: Implement coarsening properly.
+fn coarsen_time(time: CrossProcessInstant) -> CrossProcessInstant {
+    time
 }
 
 /// Setup the callback mechanism to forward chunks from the request received to the `chunk_requester`.
@@ -2209,7 +2271,7 @@ fn cross_origin_resource_policy_internal_check(
                 // origin’s scheme is "https" or response’s URL’s scheme is not "https"
                 if let Origin::Origin(request_origin) = origin &&
                     is_schemelessy_same_site(request_origin, &response_url.origin()) &&
-                    (request_origin.scheme() == Some("https") ||
+                    (request_origin.scheme() == Some(&Scheme::Https) ||
                         response_url.scheme() != "https")
                 {
                     return CrossOriginResourcePolicy::Allowed;
@@ -2355,6 +2417,7 @@ async fn http_network_fetch(
             // This will only get the headers, the body is read later
             let (response_stream, msg) = match response_future.await {
                 Ok(wrapped_response) => wrapped_response,
+                // Step 8.1: If connection is failure, then return a network error.
                 Err(error) => return Response::network_error(error),
             };
             (response_stream, msg)
@@ -2378,7 +2441,37 @@ async fn http_network_fetch(
         _ => warn!("Failed to receive confirmation request was streamed without error."),
     }
 
-    let timing = fetch_params.timing_info.inner().clone();
+    // Step 8: Run these steps, but abort when fetchParams is canceled:
+    // Step 8.2: Set timingInfo's final connection timing info to the result of
+    // calling clamp and coarsen connection timing info with connection's timing
+    // info, timingInfo's post-redirect start time, and fetchParams's
+    // cross-origin isolated capability.
+    // TODO: The timing allow check should gate the Resource Timing getters
+    // rather than whether the final connection timing info is stored.
+    let timing = {
+        let mut timing = fetch_params.timing_info.inner();
+        // TODO: Pass TimingInfo's post-redirect start time instead of fetch_start
+        // once it is modeled.
+        if timing.timing_check_passed &&
+            let Some(fetch_start) = timing.fetch_start
+        {
+            let mut timing_info = timing
+                .final_connection_timing_info
+                .clone()
+                .unwrap_or_default();
+            // Use the connection's recorded start time for the reuse check.
+            if let Some(connection_timing_info) =
+                response_stream.extensions().get::<ConnectionTimingInfo>()
+            {
+                timing_info.connection_start_time = connection_timing_info.connection_start_time;
+            }
+            timing.final_connection_timing_info = Some(clamp_and_coarsen_connection_timing_info(
+                &timing_info,
+                fetch_start,
+            ));
+        }
+        timing.clone()
+    };
     let mut response = Response::new(url.clone(), timing);
 
     if let Some(handshake_info) = response_stream.extensions().get::<TlsHandshakeInfo>() {
@@ -3031,13 +3124,15 @@ pub fn serialize_origin(origin: &ImmutableOrigin) -> headers::Origin {
         ImmutableOrigin::Tuple(scheme, host, port) => {
             // Note: This must be kept in sync with `Origin::ascii_serialization()`, which does not
             // use the port number when a default port is used.
-            let port = match (scheme.as_ref(), port) {
-                ("http" | "ws", 80) | ("https" | "wss", 443) | ("ftp", 21) => None,
+            let port = match (scheme, port) {
+                (Scheme::Http | Scheme::Ws, 80) |
+                (Scheme::Https | Scheme::Wss, 443) |
+                (Scheme::Ftp, 21) => None,
                 _ => Some(*port),
             };
 
             // TODO: Ensure that hyper/servo don't disagree about valid origin headers
-            headers::Origin::try_from_parts(scheme, &host.to_string(), port)
+            headers::Origin::try_from_parts(scheme.as_str(), &host.to_string(), port)
                 .unwrap_or(headers::Origin::NULL)
         },
     }
@@ -3079,7 +3174,7 @@ fn append_a_request_origin_header(request: &mut Request) {
                     // If request’s origin is a tuple origin, its scheme is "https", and
                     // request’s current URL’s scheme is not "https", then set serializedOrigin to `null`.
                     if let ImmutableOrigin::Tuple(scheme, _, _) = &request_origin &&
-                        scheme == "https" &&
+                        scheme == &Scheme::Https &&
                         request.current_url().scheme() != "https"
                     {
                         serialized_origin = headers::Origin::NULL;
