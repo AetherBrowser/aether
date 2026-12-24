@@ -115,9 +115,9 @@ use embedder_traits::{
     FocusSequenceNumber, GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome,
     JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, LoadStatus,
     MediaSessionActionType, MediaSessionEvent, MediaSessionPlaybackState, MouseButtonAction,
-    MouseButtonEvent, NavigationType, NewWebViewDetails, PaintHitTestResult, Theme, ViewportDetails,
-    WakeLockDelegate, WakeLockType, WebDriverCommandMsg, WebDriverLoadStatusMessage,
-    WebDriverScriptCommand,
+    MouseButtonEvent, NavigationType, NewWebViewDetails, PaintHitTestResult, Theme,
+    ViewportDetails, WakeLockDelegate, WakeLockType, WebDriverCommandMsg,
+    WebDriverLoadStatusMessage, WebDriverScriptCommand,
 };
 use euclid::default::Size2D as UntypedSize2D;
 use fonts::SystemFontServiceProxy;
