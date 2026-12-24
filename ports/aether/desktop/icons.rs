@@ -278,7 +278,7 @@ fn prepare_toolbar_svg(svg: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 
 pub(crate) fn rasterize_svg(svg: &[u8], size_px: u32) -> Option<egui::ColorImage> {
     let svg = prepare_toolbar_svg(svg);
-    let tree = usvg::Tree::from_data(&svg, &usvg::Options::default())
+    let tree = usvg::Tree::from_data(&svg, &usvg::Options::default(), &usvg::Resolvers::default())
         .map_err(|error| {
             warn!("Failed to parse toolbar SVG: {error}");
             error

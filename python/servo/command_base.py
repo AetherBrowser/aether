@@ -838,7 +838,8 @@ class CommandBase(object):
             )
 
         args = []
-        if "--manifest-path" not in cargo_args:
+        has_manifest = any(arg.startswith("--manifest-path") for arg in cargo_args)
+        if not has_manifest:
             args += [
                 "--manifest-path",
                 self.port.manifest_path(self.context.topdir),
@@ -854,7 +855,10 @@ class CommandBase(object):
         elif target_override:
             args += ["--target", target_override]
 
-        features = []
+        features = list(self.features)
+        # Packages other than servoshell may not have the features that are added below.
+        has_package = any(arg.startswith(("-p", "--package")) for arg in cargo_args)
+        use_servoshell_features = not (has_manifest or has_package)
 
         if use_crown:
             if "CARGO_BUILD_RUSTC" in env:
@@ -871,11 +875,10 @@ class CommandBase(object):
             # `cargo check` to rebuild. To work around this bug use a `crown` feature
             # to invalidate caches and force a rebuild / relint.
             # See https://github.com/servo/servo/issues/35072#issuecomment-2600749483
-            features += ["crown"]
+            if use_servoshell_features:
+                features += ["crown"]
 
-        if "-p" not in cargo_args:  # We're building specific package, that may not have features
-            features += list(self.features)
-
+        if use_servoshell_features:
             # GStreamer is a default feature of the ports: the other media stacks build
             # without the default features, then add them back without GStreamer.
             if self.media_stack != "gstreamer":
@@ -895,13 +898,17 @@ class CommandBase(object):
                 features.append("debugmozjs")
 
             if with_frame_pointer:
-                env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " -C force-frame-pointers=yes"
                 features.append("profilemozjs")
             if self.config["build"]["webgl-backtrace"]:
                 features.append("webgl-backtrace")
             if self.config["build"]["dom-backtrace"]:
                 features.append("js_backtrace")
+
+        if features:
             args += ["--features", " ".join(features)]
+
+        if with_frame_pointer:
+            env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " -C force-frame-pointers=yes"
 
         if with_debug_assertions or self.config["build"]["debug-assertions"]:
             env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " -C debug_assertions"
