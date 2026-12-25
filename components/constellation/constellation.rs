@@ -956,7 +956,7 @@ where
         // If this is an about:blank or about:srcdoc load, it must share the creator's
         // event loop. This must match the logic in the ScriptThread when determining
         // the proper origin.
-        if load_data.url.as_str() == "about:blank" || load_data.url.as_str() == "about:srcdoc" {
+        if load_data.url.matches_about_blank() || load_data.url.is_about_srcdoc() {
             if let Some(parent) =
                 parent_pipeline_id.and_then(|pipeline_id| self.pipelines.get(&pipeline_id))
             {
@@ -3960,7 +3960,7 @@ where
             webview_id,
             new_pipeline_id,
             is_private,
-            mut history_handling,
+            history_handling,
             target_snapshot_params,
             name,
             ..
@@ -3971,12 +3971,7 @@ where
             .old_pipeline_id
             .and_then(|id| self.pipelines.get(&id));
 
-        // Replacement enabled also takes into account whether the document is "completely loaded",
-        // see https://html.spec.whatwg.org/multipage/#the-iframe-element:completely-loaded
         if let Some(old_pipeline) = old_pipeline {
-            if !old_pipeline.completely_loaded {
-                history_handling = NavigationHistoryBehavior::Replace;
-            }
             debug!(
                 "{:?}: Old pipeline is {}completely loaded",
                 load_info.old_pipeline_id,
