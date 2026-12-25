@@ -189,6 +189,12 @@ pub struct HeadedWindow {
     current_custom_cursor: RefCell<Option<CachedCustomCursor>>,
 }
 
+impl Drop for HeadedWindow {
+    fn drop(&mut self) {
+        self.gui.borrow_mut().paint(&self.winit_window);
+    }
+}
+
 impl HeadedWindow {
     #[servo::servo_tracing::instrument(level = "debug", name = "HeadedWindow::new", skip_all)]
     pub(crate) fn new(
@@ -651,6 +657,7 @@ impl HeadedWindow {
             BrowserAction::Reload => queue(UserInterfaceCommand::Reload),
             BrowserAction::Home => queue(UserInterfaceCommand::Home),
             BrowserAction::FocusLocationBar => self.focus_location_bar(),
+            BrowserAction::Find => self.gui.borrow_mut().open_find_bar(webview.id()),
             BrowserAction::ZoomIn => webview.set_page_zoom(webview.page_zoom() + 0.1),
             BrowserAction::ZoomOut => webview.set_page_zoom(webview.page_zoom() - 0.1),
             BrowserAction::ResetZoom => webview.set_page_zoom(1.0),

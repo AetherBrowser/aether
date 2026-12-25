@@ -16,6 +16,7 @@ pub(crate) mod domimplementation;
 pub(crate) mod domparser;
 pub(crate) mod editing;
 pub(crate) mod favicon;
+mod find;
 pub(crate) mod focus;
 mod iframe_collection;
 mod interactive_element_command;

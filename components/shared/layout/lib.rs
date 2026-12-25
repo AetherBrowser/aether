@@ -105,6 +105,12 @@ pub trait GenericLayoutDataTrait: Any + MallocSizeOfTrait + Send + Sync + 'stati
         new_paints_caret: bool,
     ) -> bool;
 
+    /// Returns whether find-in-page ranges were set on an existing text run.
+    /// Ranges use the same offsets as [`Self::set_text_run_selection`].
+    fn set_text_run_find_highlights(&self, _highlights: &[RangeAny<Utf32CodeUnits>]) -> bool {
+        false
+    }
+
     /// Set whether or not this node is selected when it is an element. Returns `true`
     /// if anything changed that requires a new display list.
     fn set_element_selection(&self, selected: bool) -> bool;
@@ -421,6 +427,22 @@ pub trait Layout {
         node: TrustedNodeAddress,
         point_in_viewport: Point2D<Au, CSSPixel>,
     ) -> Option<(OpaqueNode, Utf32CodeUnits)>;
+    /// Document-space rectangle of the caret at `offset` in `node`, when `node` is a text node.
+    /// The offset is a DOM UTF-32 offset. Script converts a Range UTF-16 boundary before
+    /// this query. Find subtracts the live scroll offset because `scroll_to_rect` expects
+    /// viewport space and then adds that offset back.
+    fn query_text_offset_rect(
+        &self,
+        node: TrustedNodeAddress,
+        offset: u32,
+    ) -> Option<Rect<Au, CSSPixel>>;
+    /// Border rectangles of the text fragments of `node` overlapping DOM UTF-32 offsets `[start, end)`.
+    fn query_text_range_rects(
+        &self,
+        node: TrustedNodeAddress,
+        start: u32,
+        end: u32,
+    ) -> CSSPixelRectVec;
     /// Find the text segment of the given [`SegmentGranularity`] at the given `offset` in the
     /// given node. Returns `None` when `node` is not a text node or due to any other failure.
     fn query_text_segment(

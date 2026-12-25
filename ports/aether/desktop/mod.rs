@@ -10,6 +10,7 @@ pub(crate) mod bookmarks_bar;
 pub(crate) mod cli;
 pub(crate) mod dialog;
 pub(crate) mod event_loop;
+mod find_bar;
 #[cfg(feature = "gamepad")]
 pub(crate) mod gamepad;
 pub mod geometry;
