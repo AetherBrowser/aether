@@ -3261,7 +3261,10 @@ impl Window {
         )
     }
 
-    /// Viewport rectangle of the caret at a DOM UTF-16 `offset` in a text `node`.
+    /// Document-space rectangle of the caret at a DOM UTF-16 `offset` in a text `node`.
+    /// Layout stores offsets as UTF-32, so the Range offset is converted against the
+    /// original text before the query. A supplementary character such as `😀` is two
+    /// UTF-16 units and one UTF-32 unit.
     pub(crate) fn text_offset_rect(
         &self,
         cx: &mut JSContext,
@@ -3269,12 +3272,15 @@ impl Window {
         offset: u32,
     ) -> Option<Rect<Au, CSSPixel>> {
         self.layout_reflow(cx, QueryMsg::TextIndexOrSegmentQuery);
+        let offset = node.to_sibling_or_utf32_offset(offset).0;
         self.layout
             .borrow()
             .query_text_offset_rect(node.to_trusted_node_address(), offset)
     }
 
-    /// Border rectangles of the text fragments of `node` overlapping DOM offsets `[start, end)`.
+    /// Border rectangles of the text fragments of `node` overlapping DOM UTF-16 offsets
+    /// `[start, end)`. The offsets are converted to UTF-32 against the original text
+    /// before layout maps them through `text-transform` and whitespace collapse.
     pub(crate) fn text_range_rects(
         &self,
         cx: &mut JSContext,
@@ -3283,6 +3289,8 @@ impl Window {
         end: u32,
     ) -> CSSPixelRectVec {
         self.layout_reflow(cx, QueryMsg::TextIndexOrSegmentQuery);
+        let start = node.to_sibling_or_utf32_offset(start).0;
+        let end = node.to_sibling_or_utf32_offset(end).0;
         self.layout
             .borrow()
             .query_text_range_rects(node.to_trusted_node_address(), start, end)

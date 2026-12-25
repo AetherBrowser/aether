@@ -1068,6 +1068,7 @@ impl Gui {
                     }
                 }
                 let active_id = window.active_webview().map(|webview| webview.id());
+                let mut restore_page_focus = false;
                 let search = if let Some(id) = active_id &&
                     let Some(bar) = self.find_bars.get_mut(&id)
                 {
@@ -1076,7 +1077,10 @@ impl Gui {
                     self.find_bar_rect = find_rect.unwrap_or(egui::Rect::NOTHING);
                     find_command.map(|command| {
                         let index = match command {
-                            FindBarCommand::Closed => 0,
+                            FindBarCommand::Closed => {
+                                restore_page_focus = true;
+                                0
+                            },
                             FindBarCommand::QueryChanged => 1,
                             FindBarCommand::Next => {
                                 let index = step_match(bar.active(), bar.total(), true);
@@ -1112,6 +1116,11 @@ impl Gui {
                     self.find_bar_rect = egui::Rect::NOTHING;
                     None
                 };
+                if restore_page_focus && let Some(webview) = window.active_webview() {
+                    ctx.ctx()
+                        .memory_mut(|memory| memory.request_focus(egui::Id::unique(webview.id())));
+                    self.webview_widget_focused = true;
+                }
                 if let Some((id, query, index, highlight_all, generation)) = search {
                     let outcome = Rc::clone(&self.find_outcome);
                     let repaint = ctx.ctx().clone();

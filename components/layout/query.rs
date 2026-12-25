@@ -1407,7 +1407,7 @@ fn rendered_text_collection_steps(
     items
 }
 
-/// Viewport rectangle of the caret at a DOM offset in `node`.
+/// Document-space rectangle of the caret at a DOM UTF-32 offset in `node`.
 ///
 /// A marker element inserted after a match on a long unbreakable line wraps onto the
 /// next line, so scrolling to that marker leaves the match hidden past the right edge.

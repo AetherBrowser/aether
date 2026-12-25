@@ -1613,13 +1613,20 @@ impl Fragment {
         }
 
         let fragment_rect = fragment.base.rect();
-        let fragment_origin =
-            (state.origin + fragment_rect.origin.to_vector()) + Vector2D::new(start_x, Au::zero());
-        let highlight_rect = Rect::new(
-            Point2D::new(fragment_origin.x, line_box_rect.min_y()),
-            Size2D::new(end_x - start_x, line_box_rect.height()),
-        )
-        .to_webrender();
+        // Horizontal LTR keeps the existing rectangle. Vertical text places the same
+        // inline advances on the block's vertical axis, covering the matching character
+        // instead of a strip beside the line.
+        let highlight_rect = if fragment.orientation == TypesetOrientation::Horizontal {
+            let fragment_origin = (state.origin + fragment_rect.origin.to_vector()) +
+                Vector2D::new(start_x, Au::zero());
+            Rect::new(
+                Point2D::new(fragment_origin.x, line_box_rect.min_y()),
+                Size2D::new(end_x - start_x, line_box_rect.height()),
+            )
+            .to_webrender()
+        } else {
+            fragment.text_selection_rectangle(state, start_x, end_x, line_box_rect)
+        };
         let parent_style = fragment.style();
         let common = builder.common_properties(state, highlight_rect, &parent_style);
         builder.wr().push_rect(&common, highlight_rect, rgba(color));

@@ -146,13 +146,10 @@ impl Document {
                 let Some(end) = locate(&segs, combined_utf16, utf16_end, true) else {
                     continue;
                 };
-                let total = hits.len() as u32 + 1;
-                let hit = Hit {
-                    start_node: start.0,
-                    start_offset: start.1,
-                    end_node: end.0,
-                    end_offset: end.1,
+                let Some(hit) = hit_from_bounds(start, end) else {
+                    continue;
                 };
+                let total = hits.len() as u32 + 1;
                 let keep = if index < 1 {
                     total == 1
                 } else {
@@ -465,7 +462,13 @@ fn gap_breaks(
     no_gc: &NoGC,
 ) -> bool {
     // `following_nodes` yields the first node after `from`, not `from` itself.
+    // The iterator is in document order, so the walk stops at `to` without comparing
+    // positions. A `<wbr>` is only a wrap opportunity: `foo<wbr>bar` still reads as
+    // `foobar`, so it does not split the search run.
     for next in from.following_nodes(body, ShadowIncluding::No) {
+        if *next == *to {
+            return false;
+        }
         if to.CompareDocumentPosition(no_gc, &next) & NodeConstants::DOCUMENT_POSITION_FOLLOWING !=
             0
         {
@@ -478,10 +481,7 @@ fn gap_breaks(
             continue;
         }
         let name = element.local_name();
-        if *name == local_name!("br") ||
-            *name == local_name!("wbr") ||
-            flags(cx, element, styles).is_block
-        {
+        if *name == local_name!("br") || flags(cx, element, styles).is_block {
             return true;
         }
     }
@@ -613,6 +613,43 @@ fn fold(text: &str) -> Folded {
 
 fn utf16_len(text: &str) -> u32 {
     text.encode_utf16().count() as u32
+}
+
+/// Build a hit from located bounds. A case fold can expand one source character into
+/// several folded units (`İ` → `i` + U+0307). A query that consumes only part of that
+/// expansion maps both ends to the same source offset. Select the whole source
+/// character so the match is counted and highlighted. Drop the hit if the source
+/// range is still empty.
+fn hit_from_bounds(start: (DomRoot<Text>, u32), end: (DomRoot<Text>, u32)) -> Option<Hit> {
+    let mut hit = Hit {
+        start_node: start.0,
+        start_offset: start.1,
+        end_node: end.0,
+        end_offset: end.1,
+    };
+    if hit.start_node == hit.end_node && hit.start_offset == hit.end_offset {
+        hit.end_offset = utf16_offset_after_char(&hit.start_node, hit.start_offset)?;
+    }
+    if hit.start_node == hit.end_node && hit.start_offset >= hit.end_offset {
+        return None;
+    }
+    Some(hit)
+}
+
+fn utf16_offset_after_char(text: &Text, offset: u32) -> Option<u32> {
+    let data = text.upcast::<CharacterData>().data();
+    let mut utf16 = 0u32;
+    for ch in data.chars() {
+        let next = utf16 + ch.len_utf16() as u32;
+        if utf16 == offset {
+            return Some(next);
+        }
+        if utf16 > offset {
+            return None;
+        }
+        utf16 = next;
+    }
+    None
 }
 
 /// `index` is a UTF-16 offset into the concatenated folded text.

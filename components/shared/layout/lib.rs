@@ -427,14 +427,16 @@ pub trait Layout {
         node: TrustedNodeAddress,
         point_in_viewport: Point2D<Au, CSSPixel>,
     ) -> Option<(OpaqueNode, Utf32CodeUnits)>;
-    /// Viewport rectangle of the caret at `offset` in `node`, when `node` is a text node.
-    /// The offset is a DOM UTF-16 offset, the same unit as a `Range` boundary.
+    /// Document-space rectangle of the caret at `offset` in `node`, when `node` is a text node.
+    /// The offset is a DOM UTF-32 offset. Script converts a Range UTF-16 boundary before
+    /// this query. Find subtracts the live scroll offset because `scroll_to_rect` expects
+    /// viewport space and then adds that offset back.
     fn query_text_offset_rect(
         &self,
         node: TrustedNodeAddress,
         offset: u32,
     ) -> Option<Rect<Au, CSSPixel>>;
-    /// Border rectangles of the text fragments of `node` overlapping DOM offsets `[start, end)`.
+    /// Border rectangles of the text fragments of `node` overlapping DOM UTF-32 offsets `[start, end)`.
     fn query_text_range_rects(
         &self,
         node: TrustedNodeAddress,
