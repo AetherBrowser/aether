@@ -191,6 +191,10 @@ impl AppMenu {
             return Some(action);
         }
         ui.separator();
+        if let Some(action) = Self::action_item(ui, "Find in Page", BrowserAction::Find, true) {
+            return Some(action);
+        }
+        ui.separator();
         if let Some(action) = Self::action_item(ui, "Settings", BrowserAction::Settings, true) {
             return Some(action);
         }
@@ -501,5 +505,31 @@ mod tests {
             }
         }
         assert!(found, "Developer Tools row should be clickable");
+    }
+
+    #[test]
+    fn find_in_page_row_selects_that_action() {
+        let ctx = egui::Context::default();
+        let mut icons = ToolbarIconCache::default();
+        finish_ui(ctx.run_ui(screen_input(vec![]), |ui| {
+            let mut menu = AppMenu::default();
+            assert!(menu.root_page(ui, &mut icons).is_none());
+        }));
+
+        let mut found = false;
+        for y in (0..240).step_by(8) {
+            let mut action = None;
+            finish_ui(
+                ctx.run_ui(screen_input(click(egui::pos2(40.0, y as f32))), |ui| {
+                    let mut menu = AppMenu::default();
+                    action = menu.root_page(ui, &mut icons);
+                }),
+            );
+            if matches!(action, Some(BrowserAction::Find)) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "Find in Page row should be clickable");
     }
 }
