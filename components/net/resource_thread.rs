@@ -909,7 +909,7 @@ impl CoreResourceManager {
             // todo service worker stuff
             let context = FetchContext {
                 state: http_state,
-                user_agent: servo_config::pref!(user_agent),
+                user_agent: servo_config::platform_identity::effective_user_agent(),
                 #[cfg(feature = "devtools")]
                 devtools_chan,
                 filemanager,
@@ -1007,7 +1007,7 @@ impl CoreResourceManager {
                 Ok(request) => {
                     let context = FetchContext {
                         state: http_state,
-                        user_agent: servo_config::pref!(user_agent),
+                        user_agent: servo_config::platform_identity::effective_user_agent(),
                         #[cfg(feature = "devtools")]
                         devtools_chan,
                         filemanager,

@@ -23,6 +23,7 @@ mod home;
 mod panic_hook;
 mod parser;
 mod prefs;
+mod privacy;
 mod protocols;
 mod resources;
 mod running_app_state;

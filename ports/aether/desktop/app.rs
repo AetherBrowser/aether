@@ -91,6 +91,10 @@ impl App {
             self.servoshell_preferences.config_directory.clone(),
             self.servoshell_preferences.home_settings.clone(),
         );
+        crate::privacy::install_privacy_settings(
+            self.servoshell_preferences.config_directory.clone(),
+            self.servoshell_preferences.privacy_settings.clone(),
+        );
         let (content_filter, content_filter_page) =
             crate::content_filter::open_content_filter(self.opts.storage_directory.clone());
         let (places, history_page) = open_places(&self.opts, self.waker.clone());

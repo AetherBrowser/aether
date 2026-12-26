@@ -95,7 +95,7 @@ pub use servo_base::generic_channel::GenericSender;
 pub use servo_base::id::{CursorId, WebViewId};
 pub use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption, Opts, OutputOptions};
 pub use servo_config::prefs::{PrefValue, Preferences, UserAgentPlatform};
-pub use servo_config::{opts, pref, prefs};
+pub use servo_config::{opts, platform_identity, pref, prefs};
 pub use servo_geometry::{
     DeviceIndependentIntRect, DeviceIndependentPixel, convert_rect_to_css_pixel,
 };

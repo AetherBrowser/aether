@@ -19,6 +19,7 @@
 //! - about:about
 //! - about:search-engines
 //! - about:content-filter
+//! - about:privacy
 //! - about:history-data
 //! - about:bookmarks-data
 //! - about:bookmarks-bar
@@ -136,6 +137,13 @@ impl ProtocolHandler for ServoProtocolHandler {
                     return forbidden_response();
                 }
                 json_response_when_ready(request, self.content_filter.handle_request(url.query()))
+            },
+
+            "privacy" => {
+                if !internal_json_request_is_allowed(request, url.query()) {
+                    return forbidden_response();
+                }
+                json_response(request, crate::privacy::handle_privacy_request(url.query()))
             },
 
             "history-data" => {

@@ -452,6 +452,11 @@ pub struct Preferences {
     /// The user-agent to use for Servo. This can also be set via [`UserAgentPlatform`] in
     /// order to set the value to the default value for the given platform.
     pub user_agent: String,
+    /// When true, OS details, architecture, and User-Agent strings are normalized
+    /// to a generic platform bucket such as Windows, macOS, Linux, or Android.
+    pub privacy_fingerprinting_protection_enabled: bool,
+    /// `generic` or `detailed`. Empty and unknown values keep the detailed OS label.
+    pub privacy_os_identification: String,
     /// Whether or not the viewport meta tag is enabled.
     pub viewport_meta_enabled: bool,
     pub log_filter: String,
@@ -654,6 +659,8 @@ impl Preferences {
             thread_pool_webrender_workers_max: 4,
             webgl_testing_context_creation_error: false,
             user_agent: String::new(),
+            privacy_fingerprinting_protection_enabled: false,
+            privacy_os_identification: String::new(),
             viewport_meta_enabled: false,
             expose_servointernals_globally: false,
             embedder_name: String::new(),

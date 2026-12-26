@@ -40,32 +40,13 @@ pub(crate) fn AppCodeName() -> DOMString {
 }
 
 #[expect(non_snake_case)]
-#[cfg(target_os = "windows")]
 pub(crate) fn Platform() -> DOMString {
-    DOMString::from_static("Win32")
+    DOMString::from_static(servo_config::platform_identity::navigator_platform())
 }
 
 #[expect(non_snake_case)]
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "freebsd"))]
-pub(crate) fn Platform() -> DOMString {
-    DOMString::from_static("Linux")
-}
-
-#[expect(non_snake_case)]
-#[cfg(target_os = "macos")]
-pub(crate) fn Platform() -> DOMString {
-    DOMString::from_static("Mac")
-}
-
-#[expect(non_snake_case)]
-#[cfg(target_os = "ios")]
-pub(crate) fn Platform() -> DOMString {
-    DOMString::from_static("iOS")
-}
-
-#[expect(non_snake_case)]
-pub(crate) fn UserAgent(user_agent: &str) -> DOMString {
-    DOMString::from(user_agent)
+pub(crate) fn UserAgent() -> DOMString {
+    DOMString::from(servo_config::platform_identity::effective_user_agent())
 }
 
 #[expect(non_snake_case)]

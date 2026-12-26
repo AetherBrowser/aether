@@ -15,6 +15,7 @@
       #home .card,
       #search .card,
       #network .card,
+      #privacy .card,
       #about .card {
         margin-top: 16px;
       }
@@ -42,13 +43,15 @@
       #search-error,
       #home-error,
       #homepage-url-error,
-      #network-error {
+      #network-error,
+      #privacy-error {
         margin: 0;
         color: var(--error);
       }
 
       #home-error:empty,
-      #search-error:empty {
+      #search-error:empty,
+      #privacy-error:empty {
         display: none;
       }
 
@@ -130,6 +133,7 @@
         <a href="#appearance">Appearance</a>
         <hr />
         <a href="#network">Network</a>
+        <a href="#privacy">Privacy</a>
         <hr />
         <a href="#about">About</a>
       </nav>
@@ -235,6 +239,35 @@
             <label for="filter-update-url">List update URL</label>
             <input id="filter-update-url" type="url" spellcheck="false" disabled />
             <div id="filter-lists"></div>
+          </div>
+        </section>
+        <section id="privacy" hidden>
+          <h2>Privacy</h2>
+          <p id="privacy-error" role="alert"></p>
+          <div class="card">
+            <h3>Fingerprinting protection</h3>
+            <p class="hint">
+              When this is on, websites see a generic platform such as Linux,
+              Windows, macOS, or Android. Architecture and system versions stay
+              hidden.
+            </p>
+            <label class="check" for="fingerprinting-protection">
+              <input id="fingerprinting-protection" type="checkbox" />
+              Block hardware and browser fingerprinting
+            </label>
+          </div>
+          <div class="card">
+            <h3>OS identification</h3>
+            <p class="hint">
+              Choose whether websites see a generic name such as Linux, or a
+              more detailed label with architecture and the current User-Agent.
+            </p>
+            <label for="os-identification">OS information shown to websites</label>
+            <select id="os-identification">
+              <option value="generic">Generic platform (Linux, Windows, macOS, Android)</option>
+              <option value="detailed">Detailed system information</option>
+            </select>
+            <p class="hint" id="privacy-preview"></p>
           </div>
         </section>
         <section class="card" id="download" hidden>
@@ -453,10 +486,15 @@
       const aboutPane = document.getElementById("about");
       const aboutError = document.getElementById("about-error");
       const networkPane = document.getElementById("network");
+      const privacyPane = document.getElementById("privacy");
+      const privacyError = document.getElementById("privacy-error");
+      const fingerprintingProtection = document.getElementById("fingerprinting-protection");
+      const osIdentification = document.getElementById("os-identification");
+      const privacyPreview = document.getElementById("privacy-preview");
       const networkError = document.getElementById("network-error");
       const filterEnabled = document.getElementById("filter-enabled");
       const blocklist = document.getElementById("blocklist");
-      const sectionIds = ["home", "search", "network", "download", "appearance", "about"];
+      const sectionIds = ["home", "search", "network", "privacy", "download", "appearance", "about"];
       const saveBlocklist = document.getElementById("save-blocklist");
       let networkReady = false;
       let savedBlocklist = "";
@@ -683,6 +721,43 @@
         saveNetwork(true, false, true);
       });
 
+      function renderPrivacy(data) {
+        fingerprintingProtection.checked = !!data.fingerprintingProtection;
+        osIdentification.value = data.effectiveOsIdentification || data.osIdentification || "detailed";
+        osIdentification.disabled = !!data.fingerprintingProtection;
+        const platform = data.platform || "";
+        const userAgent = data.userAgent || "";
+        privacyPreview.textContent = platform
+          ? "Websites currently see " + platform + ". User-Agent: " + userAgent
+          : "";
+      }
+
+      async function loadPrivacy(query) {
+        const url = query ? "about:privacy?" + query : "about:privacy";
+        try {
+          const response = await fetch(url);
+          const data = await response.json();
+          if (data.error) {
+            privacyError.textContent = data.error;
+          } else {
+            privacyError.textContent = "";
+          }
+          if (data.osIdentification) {
+            renderPrivacy(data);
+          }
+        } catch (error) {
+          privacyError.textContent = "Could not update privacy settings.";
+        }
+      }
+
+      fingerprintingProtection.addEventListener("change", () => {
+        loadPrivacy("fingerprintingProtection=" + fingerprintingProtection.checked);
+      });
+
+      osIdentification.addEventListener("change", () => {
+        loadPrivacy("osIdentification=" + encodeURIComponent(osIdentification.value));
+      });
+
       async function loadAbout() {
         aboutPane.dataset.loading = "1";
         try {
@@ -728,6 +803,10 @@
         if (current === "network" && networkPane.dataset.loaded !== "1") {
           networkPane.dataset.loaded = "1";
           loadNetwork();
+        }
+        if (current === "privacy" && privacyPane.dataset.loaded !== "1") {
+          privacyPane.dataset.loaded = "1";
+          loadPrivacy();
         }
         if (
           current === "about" &&

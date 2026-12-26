@@ -7,7 +7,6 @@ use js::context::JSContext;
 use js::rust::MutableHandleValue;
 use script_bindings::inheritance::Castable;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use servo_config::pref;
 
 use crate::dom::bindings::codegen::Bindings::WorkerNavigatorBinding::WorkerNavigatorMethods;
 use crate::dom::bindings::reflector::DomGlobal;
@@ -94,7 +93,7 @@ impl WorkerNavigatorMethods<crate::DomTypeHolder> for WorkerNavigator {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-useragent>
     fn UserAgent(&self) -> DOMString {
-        navigatorinfo::UserAgent(&pref!(user_agent))
+        navigatorinfo::UserAgent()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-appversion>

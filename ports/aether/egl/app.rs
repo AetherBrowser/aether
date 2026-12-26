@@ -320,6 +320,10 @@ impl App {
             init.servoshell_preferences.config_directory.clone(),
             init.servoshell_preferences.home_settings.clone(),
         );
+        crate::privacy::install_privacy_settings(
+            init.servoshell_preferences.config_directory.clone(),
+            init.servoshell_preferences.privacy_settings.clone(),
+        );
         crate::search::install_search_engines(
             init.servoshell_preferences.config_directory.clone(),
             init.servoshell_preferences.search_engines.clone(),

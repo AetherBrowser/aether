@@ -25,6 +25,9 @@ use servo::{
 use url::Url;
 
 use crate::home::{HomeSettings, load_home_settings};
+use crate::privacy::{
+    PrivacySettings, apply_privacy_settings_to_preferences, load_privacy_settings,
+};
 use crate::search::{SearchEngines, load_search_engines};
 use crate::version;
 
@@ -75,6 +78,8 @@ pub(crate) struct ServoShellPreferences {
     pub homepage: String,
     /// Homepage, new-tab, and Aether home page preferences from `home.json`.
     pub home_settings: HomeSettings,
+    /// Fingerprinting protection and OS identification from `privacy.json`.
+    pub privacy_settings: PrivacySettings,
     /// Configured search engines: the default, the others, and any the user added.
     ///
     /// Loaded from `search.json` in the config directory. Without that file, this is
@@ -124,7 +129,7 @@ pub(crate) struct ServoShellPreferences {
     /// Whether to check the SQL implementation used for storage at startup.
     #[cfg(feature = "storage-sql-conformance")]
     pub check_storage_sql_conformance: bool,
-    /// Directory of `prefs.json`, `search.json`, `home.json`, and filter lists.
+    /// Directory of `prefs.json`, `search.json`, `home.json`, `privacy.json`, and filter lists.
     pub config_directory: Option<PathBuf>,
 }
 
@@ -136,6 +141,7 @@ impl Default for ServoShellPreferences {
             headless: false,
             homepage: HomeSettings::default().new_window_url(),
             home_settings: HomeSettings::default(),
+            privacy_settings: PrivacySettings::default(),
             initial_window_size: Size2D::new(1024, 740),
             no_native_titlebar: true,
             screen_size_override: None,
@@ -223,6 +229,13 @@ fn get_preferences(prefs_files: &[PathBuf], config_dir: &Option<PathBuf>) -> Pre
     }
 
     preferences.embedder_name = "aether".into();
+
+    if !cfg!(test) {
+        apply_privacy_settings_to_preferences(
+            &mut preferences,
+            &load_privacy_settings(config_dir.as_deref()),
+        );
+    }
 
     preferences
 }
@@ -767,11 +780,17 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
     } else {
         load_home_settings(config_directory.as_deref())
     };
+    let privacy_settings = if cfg!(test) {
+        PrivacySettings::default()
+    } else {
+        load_privacy_settings(config_directory.as_deref())
+    };
 
     let servoshell_preferences = ServoShellPreferences {
         url: Some(cmd_args.url),
         homepage: home_settings.new_window_url(),
         home_settings,
+        privacy_settings,
         no_native_titlebar: cmd_args.no_native_titlebar,
         device_pixel_ratio_override: cmd_args.device_pixel_ratio,
         clean_shutdown: cmd_args.clean_shutdown,

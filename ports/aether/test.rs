@@ -503,6 +503,13 @@ fn settings_page_has_a_search_section() {
     assert!(html.contains("Add a search engine"));
     assert!(html.contains("href=\"#network\""));
     assert!(html.contains("<section id=\"network\" hidden>"));
+    assert!(html.contains("href=\"#privacy\""));
+    assert!(html.contains("<section id=\"privacy\" hidden>"));
+    assert!(html.contains("id=\"fingerprinting-protection\""));
+    assert!(html.contains("id=\"os-identification\""));
+    assert!(html.contains("Generic platform (Linux, Windows, macOS, Android)"));
+    assert!(html.contains("Detailed system information"));
+    assert!(html.contains("about:privacy"));
     assert!(html.contains("id=\"blocklist\""));
     assert!(html.contains("id=\"filter-enabled\""));
     assert!(html.contains("about:content-filter"));

@@ -11,5 +11,6 @@
 #![deny(unsafe_code)]
 
 pub mod opts;
+pub mod platform_identity;
 pub mod pref_util;
 pub mod prefs;
