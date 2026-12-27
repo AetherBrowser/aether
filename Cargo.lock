@@ -307,7 +307,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.1",
  "once_cell",
  "serde",
@@ -544,7 +543,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -691,9 +690,9 @@ dependencies = [
 
 [[package]]
 name = "async-io"
-version = "2.6.0"
+version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "456b8a8feb6f42d237746d4b3e9a178494627745c3c56c6ea55d92ba50d026fc"
+checksum = "a2e652d45e3db18e801f4895dee115f87caeffee0b3b991606756c2c8a950087"
 dependencies = [
  "autocfg",
  "cfg-if",
@@ -704,7 +703,7 @@ dependencies = [
  "polling",
  "rustix 1.1.6",
  "slab",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1363,9 +1362,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.14.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -1949,7 +1948,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.4",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2702,7 +2701,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3295,7 +3294,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6702,7 +6701,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
 dependencies = [
  "libc",
- "windows-sys 0.101.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7934,7 +7933,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7991,7 +7990,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8167,7 +8166,7 @@ dependencies = [
 [[package]]
 name = "selectors"
 version = "0.44.0"
-source = "git+https://github.com/servo/stylo?rev=231ee85f1069496d2f00133776692c2101f7fc7a#231ee85f1069496d2f00133776692c2101f7fc7a"
+source = "git+https://github.com/servo/stylo?rev=f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5#f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5"
 dependencies = [
  "bitflags 2.13.2",
  "cssparser",
@@ -8884,6 +8883,7 @@ dependencies = [
  "num-traits",
  "parking_lot",
  "read-fonts 0.46.0",
+ "rustc-hash 2.1.4",
  "serde",
  "servo-base",
  "servo-malloc-size-of",
@@ -9049,6 +9049,7 @@ dependencies = [
  "encoding_rs",
  "euclid",
  "font-types",
+ "harfrust 0.15.0",
  "hashlink",
  "headers",
  "http",
@@ -10141,7 +10142,7 @@ dependencies = [
 [[package]]
 name = "servo_arc"
 version = "0.7.0"
-source = "git+https://github.com/servo/stylo?rev=231ee85f1069496d2f00133776692c2101f7fc7a#231ee85f1069496d2f00133776692c2101f7fc7a"
+source = "git+https://github.com/servo/stylo?rev=f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5#f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5"
 dependencies = [
  "serde",
  "stable_deref_trait",
@@ -10633,7 +10634,7 @@ dependencies = [
 [[package]]
 name = "stylo"
 version = "0.26.0"
-source = "git+https://github.com/servo/stylo?rev=231ee85f1069496d2f00133776692c2101f7fc7a#231ee85f1069496d2f00133776692c2101f7fc7a"
+source = "git+https://github.com/servo/stylo?rev=f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5#f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5"
 dependencies = [
  "app_units",
  "arrayvec",
@@ -10692,7 +10693,7 @@ dependencies = [
 [[package]]
 name = "stylo_atoms"
 version = "0.26.0"
-source = "git+https://github.com/servo/stylo?rev=231ee85f1069496d2f00133776692c2101f7fc7a#231ee85f1069496d2f00133776692c2101f7fc7a"
+source = "git+https://github.com/servo/stylo?rev=f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5#f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5"
 dependencies = [
  "string_cache",
  "string_cache_codegen",
@@ -10701,7 +10702,7 @@ dependencies = [
 [[package]]
 name = "stylo_derive"
 version = "0.26.0"
-source = "git+https://github.com/servo/stylo?rev=231ee85f1069496d2f00133776692c2101f7fc7a#231ee85f1069496d2f00133776692c2101f7fc7a"
+source = "git+https://github.com/servo/stylo?rev=f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5#f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5"
 dependencies = [
  "darling 0.20.11",
  "proc-macro2",
@@ -10713,7 +10714,7 @@ dependencies = [
 [[package]]
 name = "stylo_dom"
 version = "0.26.0"
-source = "git+https://github.com/servo/stylo?rev=231ee85f1069496d2f00133776692c2101f7fc7a#231ee85f1069496d2f00133776692c2101f7fc7a"
+source = "git+https://github.com/servo/stylo?rev=f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5#f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5"
 dependencies = [
  "bitflags 2.13.2",
  "stylo_malloc_size_of",
@@ -10722,7 +10723,7 @@ dependencies = [
 [[package]]
 name = "stylo_malloc_size_of"
 version = "0.26.0"
-source = "git+https://github.com/servo/stylo?rev=231ee85f1069496d2f00133776692c2101f7fc7a#231ee85f1069496d2f00133776692c2101f7fc7a"
+source = "git+https://github.com/servo/stylo?rev=f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5#f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5"
 dependencies = [
  "app_units",
  "cssparser",
@@ -10741,7 +10742,7 @@ dependencies = [
 [[package]]
 name = "stylo_static_prefs"
 version = "0.26.0"
-source = "git+https://github.com/servo/stylo?rev=231ee85f1069496d2f00133776692c2101f7fc7a#231ee85f1069496d2f00133776692c2101f7fc7a"
+source = "git+https://github.com/servo/stylo?rev=f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5#f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5"
 dependencies = [
  "toml 1.2.3+spec-1.1.0",
 ]
@@ -10749,7 +10750,7 @@ dependencies = [
 [[package]]
 name = "stylo_traits"
 version = "0.26.0"
-source = "git+https://github.com/servo/stylo?rev=231ee85f1069496d2f00133776692c2101f7fc7a#231ee85f1069496d2f00133776692c2101f7fc7a"
+source = "git+https://github.com/servo/stylo?rev=f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5#f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5"
 dependencies = [
  "app_units",
  "bitflags 2.13.2",
@@ -10930,7 +10931,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -11158,7 +11159,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 [[package]]
 name = "to_shmem"
 version = "0.9.0"
-source = "git+https://github.com/servo/stylo?rev=231ee85f1069496d2f00133776692c2101f7fc7a#231ee85f1069496d2f00133776692c2101f7fc7a"
+source = "git+https://github.com/servo/stylo?rev=f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5#f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5"
 dependencies = [
  "cssparser",
  "hashbrown 0.17.2",
@@ -11172,7 +11173,7 @@ dependencies = [
 [[package]]
 name = "to_shmem_derive"
 version = "0.3.0"
-source = "git+https://github.com/servo/stylo?rev=231ee85f1069496d2f00133776692c2101f7fc7a#231ee85f1069496d2f00133776692c2101f7fc7a"
+source = "git+https://github.com/servo/stylo?rev=f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5#f8b8e8c04cf4837c96334c6488e91d9a9b81a3b5"
 dependencies = [
  "darling 0.20.11",
  "proc-macro2",
@@ -12482,7 +12483,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
