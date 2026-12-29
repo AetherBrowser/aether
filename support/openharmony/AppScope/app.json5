@@ -3,7 +3,7 @@
     "bundleName": "org.servo.servo",
     "vendor": "example",
     "versionCode": 1000000,
-    "versionName": "1.0.0",
+    "versionName": "0.3.0",
     "icon": "$media:aether_64",
     "label": "$string:app_name"
   }

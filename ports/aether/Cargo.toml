@@ -3,7 +3,7 @@ name = "aether"
 build = "build.rs"
 # Product version (`aether --version`). Not inherited from the workspace:
 # `[workspace.package] version` stays the Servo version
-version = "0.2.0"
+version = "0.3.0"
 authors.workspace = true
 license.workspace = true
 edition.workspace = true
@@ -33,6 +33,10 @@ FileDescription = "Aether"
 LegalCopyright = "© The Aether Project Developers"
 OriginalFilename = "aether.exe"
 ProductName = "Aether"
+
+# Only use by `./mach release` for upgrade
+[package.metadata.aether]
+dev-name = "Gulbursk"
 
 [features]
 # Don't add new features to `default` directly. Add to `default_base` instead.
