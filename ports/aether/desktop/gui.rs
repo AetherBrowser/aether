@@ -53,7 +53,7 @@ use servo::{
 use url::Url;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
-use winit::window::Window;
+use winit::window::{ResizeDirection, Window};
 
 use crate::desktop::bookmarks_bar::{BookmarksBar, BookmarksBarAction};
 use crate::desktop::event_loop::AppEvent;
@@ -99,8 +99,7 @@ const WINDOW_CONTROL_SIZE: f32 = 24.0;
 const WINDOW_CONTROLS_RIGHT_MARGIN: f32 = 8.0;
 
 /// Three window controls: minimize, maximize, close, plus the right margin.
-const WINDOW_CONTROLS_WIDTH: f32 =
-    WINDOW_CONTROL_SIZE * 3.0 + 8.0 + WINDOW_CONTROLS_RIGHT_MARGIN;
+const WINDOW_CONTROLS_WIDTH: f32 = WINDOW_CONTROL_SIZE * 3.0 + 8.0 + WINDOW_CONTROLS_RIGHT_MARGIN;
 
 /// Empty titlebar space kept so the window can still be dragged when many tabs are open.
 const TITLEBAR_DRAG_MIN_WIDTH: f32 = 30.0;
@@ -260,8 +259,8 @@ fn load_cjk_fonts(font_candidates: &[(&str, &str)]) -> FontDefinitions {
         }
     }
 
-    if !loaded_font_names.is_empty()
-        && let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional)
+    if !loaded_font_names.is_empty() &&
+        let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional)
     {
         proportional.append(&mut loaded_font_names);
     }
@@ -349,10 +348,10 @@ fn pointer_hits_browser_chrome(
     position: Point2D<f32, DeviceIndependentPixel>,
 ) -> bool {
     let point = egui::pos2(position.x, position.y);
-    position.y < toolbar_height
-        || menu_contains_pointer
-        || devtools_rect.contains(point)
-        || find_bar_rect.contains(point)
+    position.y < toolbar_height ||
+        menu_contains_pointer ||
+        devtools_rect.contains(point) ||
+        find_bar_rect.contains(point)
 }
 
 /// A caption button in the window frame.
@@ -372,6 +371,19 @@ impl WindowControl {
             Self::Restore => "Restore",
             Self::Close => "Close",
         }
+    }
+}
+
+fn cursor_for_resize(direction: ResizeDirection) -> egui::CursorIcon {
+    match direction {
+        ResizeDirection::North => egui::CursorIcon::ResizeNorth,
+        ResizeDirection::South => egui::CursorIcon::ResizeSouth,
+        ResizeDirection::East => egui::CursorIcon::ResizeEast,
+        ResizeDirection::West => egui::CursorIcon::ResizeWest,
+        ResizeDirection::NorthEast => egui::CursorIcon::ResizeNorthEast,
+        ResizeDirection::NorthWest => egui::CursorIcon::ResizeNorthWest,
+        ResizeDirection::SouthEast => egui::CursorIcon::ResizeSouthEast,
+        ResizeDirection::SouthWest => egui::CursorIcon::ResizeSouthWest,
     }
 }
 
@@ -611,9 +623,8 @@ impl Gui {
         &self,
         position: Point2D<f32, DeviceIndependentPixel>,
     ) -> bool {
-        self.app_menu.contains_pointer(position)
-            || self
-                .context
+        self.app_menu.contains_pointer(position) ||
+            self.context
                 .egui_ctx
                 .layer_id_at(pos2(position.x, position.y))
                 .is_some_and(|layer| layer.order == Order::Foreground)
@@ -1461,6 +1472,10 @@ impl Gui {
                 .show(|ui| ui.add(Label::new(tooltip.text.clone()).extend()));
             }
 
+            if let Some(direction) = headed_window.client_resize_direction() {
+                ctx.set_cursor_icon(cursor_for_resize(direction));
+            }
+
             window.repaint_webviews();
 
             if let Some(render_to_parent) = rendering_context.render_to_parent_callback() {
@@ -1533,8 +1548,8 @@ impl Gui {
         });
         match current_url_string {
             Some(location) if location != self.location => {
-                if let Some(id) = window.active_webview().map(|webview| webview.id())
-                    && let Some(bar) = self.find_bars.get_mut(&id)
+                if let Some(id) = window.active_webview().map(|webview| webview.id()) &&
+                    let Some(bar) = self.find_bars.get_mut(&id)
                 {
                     bar.invalidate_document();
                 }
@@ -1558,8 +1573,8 @@ impl Gui {
         if active_id == self.location_webview {
             return false;
         }
-        if let Some(previous_id) = self.location_webview
-            && self.location_dirty
+        if let Some(previous_id) = self.location_webview &&
+            self.location_dirty
         {
             self.edited_locations
                 .insert(previous_id, std::mem::take(&mut self.location));
@@ -1675,11 +1690,11 @@ impl Gui {
         //       We want to ensure that all functions are called. The "bitwise OR" operator
         //       does not short-circuit.
         let switched_tab = self.update_location_webview(window);
-        switched_tab
-            | self.update_load_status(window, switched_tab)
-            | self.update_location_in_toolbar(window)
-            | self.update_status_text(window)
-            | self.update_can_go_back_and_forward(window)
+        switched_tab |
+            self.update_load_status(window, switched_tab) |
+            self.update_location_in_toolbar(window) |
+            self.update_status_text(window) |
+            self.update_can_go_back_and_forward(window)
     }
 
     /// Returns true if a redraw is required after handling the provided event.

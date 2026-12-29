@@ -97,19 +97,6 @@ fn resize_direction_for_point(
     }
 }
 
-fn resize_cursor(direction: ResizeDirection) -> CursorIcon {
-    match direction {
-        ResizeDirection::North => CursorIcon::NResize,
-        ResizeDirection::South => CursorIcon::SResize,
-        ResizeDirection::East => CursorIcon::EResize,
-        ResizeDirection::West => CursorIcon::WResize,
-        ResizeDirection::NorthEast => CursorIcon::NeResize,
-        ResizeDirection::NorthWest => CursorIcon::NwResize,
-        ResizeDirection::SouthEast => CursorIcon::SeResize,
-        ResizeDirection::SouthWest => CursorIcon::SwResize,
-    }
-}
-
 pub(crate) struct TooltipTimer {
     sender: Option<Sender<Option<Instant>>>,
     join_handle: Option<JoinHandle<()>>,
@@ -222,6 +209,12 @@ pub struct HeadedWindow {
     visible_input_method: Cell<Option<EmbedderControlId>>,
     /// The position of the mouse cursor after the most recent `MouseMove` event.
     last_mouse_position: Cell<Option<Point2D<f32, DeviceIndependentPixel>>>,
+    /// True while a left-button press started on the client resize border.
+    client_frame_owns_press: Cell<bool>,
+    /// Last resize direction under the pointer, used to refresh the cursor.
+    last_client_resize_direction: Cell<Option<ResizeDirection>>,
+    /// Whether the previous paint showed a resize cursor on the client border.
+    client_resize_border_hovered: Cell<bool>,
     tooltip_timer: TooltipTimer,
     /// The current cursor used for this window.
     current_cursor: RefCell<Cursor>,
@@ -357,6 +350,9 @@ impl HeadedWindow {
             dialogs: Default::default(),
             visible_input_method: Default::default(),
             last_mouse_position: Default::default(),
+            client_frame_owns_press: Cell::new(false),
+            last_client_resize_direction: Cell::new(None),
+            client_resize_border_hovered: Cell::new(false),
             tooltip_timer,
             current_cursor: Default::default(),
             cursor_updated: Default::default(),
@@ -425,8 +421,8 @@ impl HeadedWindow {
             // For the url case, we can only set the winit cursor with the event loop.
             Cursor::Image(custom_cursor) => {
                 // If the cursor matches the current cached custom cursor, use that.
-                if let Some(cached_custom_cursor) = &*self.current_custom_cursor.borrow()
-                    && cached_custom_cursor.id == custom_cursor.id()
+                if let Some(cached_custom_cursor) = &*self.current_custom_cursor.borrow() &&
+                    cached_custom_cursor.id == custom_cursor.id()
                 {
                     return self.set_winit_window_cursor(cached_custom_cursor.cursor.clone());
                 }
@@ -665,12 +661,12 @@ impl HeadedWindow {
         // Like other browsers, changing tabs gives the keyboard back to the page.
         if matches!(
             action,
-            BrowserAction::CloseTab
-                | BrowserAction::ReopenClosedTab
-                | BrowserAction::NextTab
-                | BrowserAction::PreviousTab
-                | BrowserAction::SelectTab(_)
-                | BrowserAction::SelectLastTab
+            BrowserAction::CloseTab |
+                BrowserAction::ReopenClosedTab |
+                BrowserAction::NextTab |
+                BrowserAction::PreviousTab |
+                BrowserAction::SelectTab(_) |
+                BrowserAction::SelectLastTab
         ) {
             self.gui.borrow_mut().set_webview_widget_focused(true);
         }
@@ -845,8 +841,8 @@ impl HeadedWindow {
         // Handle resize events first, so that any subsequent redrawing draws onto a buffer of the
         // correct size.
         let mut resized = false;
-        if let WindowEvent::Resized(new_inner_size) = event
-            && self.inner_size.get() != new_inner_size
+        if let WindowEvent::Resized(new_inner_size) = event &&
+            self.inner_size.get() != new_inner_size
         {
             self.inner_size.set(new_inner_size);
             self.window_rendering_context.resize(new_inner_size);
@@ -856,13 +852,16 @@ impl HeadedWindow {
         // If requested to redraw or resized, repaint as soon as possible, so that new buffer
         // contents are available to the window manager.
         if event == WindowEvent::RedrawRequested || resized {
-            let mut gui = self.gui.borrow_mut();
-            if self.cursor_updated.get() {
-                self.apply_cursor(event_loop);
-                self.cursor_updated.set(false);
+            {
+                let mut gui = self.gui.borrow_mut();
+                if self.cursor_updated.get() {
+                    self.apply_cursor(event_loop);
+                    self.cursor_updated.set(false);
+                }
+                gui.update(&state, &window, self);
+                gui.paint(&self.winit_window);
             }
-            gui.update(&state, &window, self);
-            gui.paint(&self.winit_window);
+            self.restore_cursor_after_client_resize(event_loop);
         }
         let app_menu_action = self.gui.borrow_mut().take_app_menu_action();
         if let Some(action) = app_menu_action {
@@ -903,10 +902,10 @@ impl HeadedWindow {
         if let WindowEvent::KeyboardInput {
             event: ref key_event,
             ..
-        } = event
-            && key_event.state == ElementState::Pressed
-            && key_event.logical_key == LogicalKey::Named(WinitNamedKey::Escape)
-            && self.gui.borrow_mut().cancel_bookmark_drag()
+        } = event &&
+            key_event.state == ElementState::Pressed &&
+            key_event.logical_key == LogicalKey::Named(WinitNamedKey::Escape) &&
+            self.gui.borrow_mut().cancel_bookmark_drag()
         {
             self.winit_window.request_redraw();
             return;
@@ -915,9 +914,9 @@ impl HeadedWindow {
         if let WindowEvent::KeyboardInput {
             event: ref key_event,
             ..
-        } = event
-            && (self.gui.borrow().has_keyboard_focus() || self.gui.borrow().is_menu_open())
-            && self.handle_browser_interface_key_bindings(&state, &window, key_event)
+        } = event &&
+            (self.gui.borrow().has_keyboard_focus() || self.gui.borrow().is_menu_open()) &&
+            self.handle_browser_interface_key_bindings(&state, &window, key_event)
         {
             return;
         }
@@ -964,8 +963,8 @@ impl HeadedWindow {
                 consumed = true;
             },
             WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
-                if self.gui.borrow().webview_widget_focused()
-                    && !self.gui.borrow().is_menu_open() =>
+                if self.gui.borrow().webview_widget_focused() &&
+                    !self.gui.borrow().is_menu_open() =>
             {
                 // Keyboard events should go to the WebView unless some other GUI
                 // component has keyboard focus.
@@ -1001,8 +1000,8 @@ impl HeadedWindow {
                 // forwarded to Gui (above). This is because egui needs to know when
                 // the mouse is moving in other parts of the view in order to properly
                 // hide tooltips.
-                if let WindowEvent::CursorMoved { .. } = event
-                    && !should_forward_mouse_event_to_egui()
+                if let WindowEvent::CursorMoved { .. } = event &&
+                    !should_forward_mouse_event_to_egui()
                 {
                     consumed = false;
                 } else {
@@ -1198,34 +1197,65 @@ impl HeadedWindow {
         )
     }
 
+    /// Edge or corner that can resize the undecorated window at the current pointer.
+    pub(crate) fn client_resize_direction(&self) -> Option<ResizeDirection> {
+        if self.fullscreen.get() || self.winit_window.is_maximized() {
+            return None;
+        }
+        let position = self.last_mouse_position.get()?;
+        resize_direction_for_point(position, self.client_size(), CLIENT_RESIZE_BORDER)
+    }
+
+    /// After leaving the resize border, put back the page cursor that egui would skip.
+    fn restore_cursor_after_client_resize(&self, event_loop: &ActiveEventLoop) {
+        let on_border = self.client_resize_direction().is_some();
+        let was_on_border = self.client_resize_border_hovered.replace(on_border);
+        if !was_on_border || on_border {
+            return;
+        }
+        let over_chrome = self
+            .last_mouse_position
+            .get()
+            .is_none_or(|point| self.gui.borrow().is_in_egui_toolbar_rect(point));
+        if !over_chrome {
+            self.apply_cursor(event_loop);
+        }
+    }
+
     /// Resize the undecorated window from its edges, and keep those hits off the page.
     fn handle_client_frame_pointer(&self, event: &WindowEvent) -> bool {
         if self.fullscreen.get() || self.winit_window.is_maximized() {
+            self.client_frame_owns_press.set(false);
             return false;
         }
-        let Some(position) = self.last_mouse_position.get() else {
-            return false;
-        };
-        let Some(direction) =
-            resize_direction_for_point(position, self.client_size(), CLIENT_RESIZE_BORDER)
-        else {
-            return false;
-        };
 
         match event {
             WindowEvent::CursorMoved { .. } => {
-                self.set_winit_window_cursor(resize_cursor(direction));
-                true
+                // Forward movement so tabs, tooltips, and the page can clear hover.
+                let direction = self.client_resize_direction();
+                if self.last_client_resize_direction.get() != direction {
+                    self.last_client_resize_direction.set(direction);
+                    self.winit_window.request_redraw();
+                }
+                false
             },
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } => {
+                let Some(direction) = self.client_resize_direction() else {
+                    return false;
+                };
+                self.client_frame_owns_press.set(true);
                 let _ = self.winit_window.drag_resize_window(direction);
                 true
             },
-            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => true,
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => self.client_frame_owns_press.replace(false),
             _ => false,
         }
     }
@@ -1332,8 +1362,8 @@ impl PlatformWindow for HeadedWindow {
         let new_outer_size =
             new_outer_size.clamp(MIN_WINDOW_INNER_SIZE + decoration_size, screen_size * 2);
 
-        if outer_size.width == new_outer_size.width as u32
-            && outer_size.height == new_outer_size.height as u32
+        if outer_size.width == new_outer_size.width as u32 &&
+            outer_size.height == new_outer_size.height as u32
         {
             return Some(new_outer_size);
         }
