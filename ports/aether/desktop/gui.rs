@@ -53,7 +53,7 @@ use servo::{
 use url::Url;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
-use winit::window::Window;
+use winit::window::{ResizeDirection, Window};
 
 use crate::desktop::bookmarks_bar::{BookmarksBar, BookmarksBarAction};
 use crate::desktop::event_loop::AppEvent;
@@ -91,6 +91,18 @@ pub(crate) const LOCATION_CORNER_RADIUS: u8 =
 
 /// Margin of the bookmarks bar, whose first item lines up with the first toolbar button.
 const BOOKMARKS_BAR_MARGIN: egui::Margin = egui::Margin::symmetric(4, 2);
+
+/// Size of a window button in the titlebar, matching the native caption controls.
+const WINDOW_CONTROL_SIZE: f32 = 24.0;
+
+/// Space between the close button and the right edge of the window frame.
+const WINDOW_CONTROLS_RIGHT_MARGIN: f32 = 8.0;
+
+/// Three window controls: minimize, maximize, close, plus the right margin.
+const WINDOW_CONTROLS_WIDTH: f32 = WINDOW_CONTROL_SIZE * 3.0 + 8.0 + WINDOW_CONTROLS_RIGHT_MARGIN;
+
+/// Empty titlebar space kept so the window can still be dragged when many tabs are open.
+const TITLEBAR_DRAG_MIN_WIDTH: f32 = 30.0;
 
 /// Margin of the location bar text, which stops before the bookmark star.
 const LOCATION_TEXT_MARGIN: egui::Margin = egui::Margin {
@@ -340,6 +352,90 @@ fn pointer_hits_browser_chrome(
         menu_contains_pointer ||
         devtools_rect.contains(point) ||
         find_bar_rect.contains(point)
+}
+
+/// A caption button in the window frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WindowControl {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+impl WindowControl {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Minimize => "Minimize",
+            Self::Maximize => "Maximize",
+            Self::Restore => "Restore",
+            Self::Close => "Close",
+        }
+    }
+}
+
+fn cursor_for_resize(direction: ResizeDirection) -> egui::CursorIcon {
+    match direction {
+        ResizeDirection::North => egui::CursorIcon::ResizeNorth,
+        ResizeDirection::South => egui::CursorIcon::ResizeSouth,
+        ResizeDirection::East => egui::CursorIcon::ResizeEast,
+        ResizeDirection::West => egui::CursorIcon::ResizeWest,
+        ResizeDirection::NorthEast => egui::CursorIcon::ResizeNorthEast,
+        ResizeDirection::NorthWest => egui::CursorIcon::ResizeNorthWest,
+        ResizeDirection::SouthEast => egui::CursorIcon::ResizeSouthEast,
+        ResizeDirection::SouthWest => egui::CursorIcon::ResizeSouthWest,
+    }
+}
+
+fn paint_window_control_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    control: WindowControl,
+    color: egui::Color32,
+) {
+    let stroke = egui::Stroke::new(1.4, color);
+    let center = rect.center();
+    match control {
+        WindowControl::Minimize => {
+            painter.hline((center.x - 5.0)..=(center.x + 5.0), center.y, stroke);
+        },
+        WindowControl::Maximize => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(center, egui::vec2(9.0, 9.0)),
+                0.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        },
+        WindowControl::Restore => {
+            let back = egui::Rect::from_min_size(
+                egui::pos2(center.x - 2.5, center.y - 5.5),
+                egui::vec2(8.0, 8.0),
+            );
+            let front = egui::Rect::from_min_size(
+                egui::pos2(center.x - 5.5, center.y - 2.5),
+                egui::vec2(8.0, 8.0),
+            );
+            painter.rect_stroke(back, 0.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(front, 0.0, stroke, egui::StrokeKind::Inside);
+        },
+        WindowControl::Close => {
+            painter.line_segment(
+                [
+                    egui::pos2(center.x - 4.5, center.y - 4.5),
+                    egui::pos2(center.x + 4.5, center.y + 4.5),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x + 4.5, center.y - 4.5),
+                    egui::pos2(center.x - 4.5, center.y + 4.5),
+                ],
+                stroke,
+            );
+        },
+    }
 }
 
 impl Drop for Gui {
@@ -648,6 +744,53 @@ impl Gui {
         tab_frame.end(ui);
     }
 
+    /// Minimize, maximize and close, on the same row as the tabs.
+    fn window_controls(ui: &mut egui::Ui, window: &ServoShellWindow, winit_window: &Window) {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.add_space(4.0);
+        if Self::window_control_button(ui, WindowControl::Minimize).clicked() {
+            winit_window.set_minimized(true);
+        }
+        let maximized = winit_window.is_maximized();
+        let maximize = if maximized {
+            WindowControl::Restore
+        } else {
+            WindowControl::Maximize
+        };
+        if Self::window_control_button(ui, maximize).clicked() {
+            winit_window.set_maximized(!maximized);
+        }
+        if Self::window_control_button(ui, WindowControl::Close).clicked() {
+            window.schedule_close();
+        }
+        ui.add_space(WINDOW_CONTROLS_RIGHT_MARGIN);
+    }
+
+    fn window_control_button(ui: &mut egui::Ui, control: WindowControl) -> egui::Response {
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(WINDOW_CONTROL_SIZE, WINDOW_CONTROL_SIZE),
+            egui::Sense::click(),
+        );
+        let hovered = response.hovered();
+        let pressed = response.is_pointer_button_down_on();
+        if hovered || pressed {
+            let fill = if pressed {
+                ui.visuals().widgets.active.weak_bg_fill
+            } else {
+                ui.visuals().widgets.hovered.weak_bg_fill
+            };
+            ui.painter()
+                .circle_filled(rect.center(), WINDOW_CONTROL_SIZE / 2.0, fill);
+        }
+        paint_window_control_icon(ui.painter(), rect, control, ui.visuals().text_color());
+        response.widget_info(|| {
+            let mut info = WidgetInfo::new(Role::Button);
+            info.label = Some(control.label().into());
+            info
+        });
+        response.on_hover_text(control.label())
+    }
+
     /// Header of the docked developer tools panel.
     ///
     /// The boolean is true when the close button is clicked. The rect is that button.
@@ -739,10 +882,110 @@ impl Gui {
                 let frame = egui::Frame::default()
                     .fill(ctx.style().visuals.window_fill)
                     .inner_margin(4.0);
+
+                // Tabs and window buttons share the top window frame.
+                let show_window_controls = !headed_window.is_fullscreen();
+                Panel::top("tabs")
+                    .frame(frame)
+                    .show_separator_line(false)
+                    .show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(
+                        ui.available_size(),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            #[cfg(target_os = "macos")]
+                            if show_window_controls {
+                                Self::window_controls(ui, window, winit_window);
+                            }
+
+                            let controls_width = if show_window_controls &&
+                                !cfg!(target_os = "macos")
+                            {
+                                WINDOW_CONTROLS_WIDTH
+                            } else {
+                                0.0
+                            };
+                            let tabs_width = (ui.available_width() -
+                                controls_width -
+                                TITLEBAR_DRAG_MIN_WIDTH)
+                                .max(0.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(tabs_width, ui.available_height()),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    egui::ScrollArea::horizontal()
+                                        .scroll_bar_visibility(
+                                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                        )
+                                        .show(ui, |ui| {
+                                            ui.allocate_ui_with_layout(
+                                                ui.available_size(),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    for (id, webview) in
+                                                        window.webviews().into_iter()
+                                                    {
+                                                        let favicon = favicon_textures
+                                                            .get(&id)
+                                                            .map(|(_, favicon)| favicon)
+                                                            .copied();
+                                                        Self::browser_tab(
+                                                            ui,
+                                                            toolbar_icons,
+                                                            window,
+                                                            webview,
+                                                            favicon,
+                                                        );
+                                                    }
+
+                                                    let new_tab_button = toolbar_icons
+                                                        .button(ui, ToolbarIcon::Plus)
+                                                        .on_hover_text("New tab");
+                                                    new_tab_button.widget_info(|| {
+                                                        let mut info = WidgetInfo::new(Role::Button);
+                                                        info.label = Some("New tab".into());
+                                                        info
+                                                    });
+                                                    if new_tab_button.clicked() {
+                                                        window.queue_user_interface_command(
+                                                            UserInterfaceCommand::NewWebView(
+                                                                TopLevelWebViewCreationRequest::WithUrl(
+                                                                    new_tab_url(),
+                                                                ),
+                                                            ),
+                                                        );
+                                                        *location_focus_requested = true;
+                                                        ui.ctx().request_repaint();
+                                                    }
+                                                },
+                                            );
+                                        });
+                                },
+                            );
+
+                            let drag_width = (ui.available_width() - controls_width).max(0.0);
+                            let (_drag_rect, drag) = ui.allocate_exact_size(
+                                egui::vec2(drag_width, ui.available_height()),
+                                egui::Sense::click_and_drag(),
+                            );
+                            if drag.double_clicked() {
+                                winit_window.set_maximized(!winit_window.is_maximized());
+                            } else if drag.drag_started_by(egui::PointerButton::Primary) {
+                                let _ = winit_window.drag_window();
+                            }
+
+                            #[cfg(not(target_os = "macos"))]
+                            if show_window_controls {
+                                Self::window_controls(ui, window, winit_window);
+                            }
+                        },
+                    );
+                });
+
                 let toolbar = Panel::top("toolbar")
                     .frame(frame)
                     .show_separator_line(!shows_bookmarks_bar);
-                toolbar.show(ctx, |ui| {
+                let toolbar = toolbar.show(ctx, |ui| {
                     ui.allocate_ui_with_layout(
                         ui.available_size(),
                         egui::Layout::left_to_right(egui::Align::Center),
@@ -925,10 +1168,10 @@ impl Gui {
                                         ui.ctx().request_repaint();
                                     }
                                     // Select address bar text when it's focused (click or shortcut).
-                                    if (location_field.gained_focus() ||
-                                        focus_requested ||
-                                        reverted) &&
-                                        let Some(mut state) =
+                                    if (location_field.gained_focus()
+                                        || focus_requested
+                                        || reverted)
+                                        && let Some(mut state) =
                                             TextEditState::load(ui.ctx(), location_id)
                                     {
                                         // Select the whole input.
@@ -940,11 +1183,10 @@ impl Gui {
                                     }
                                     // Navigate to address when enter is pressed in the address bar:
                                     // Ctrl+Enter completes www.<name>.com, Alt+Enter opens a new tab.
-                                    let submitted = enter &&
-                                        !location.trim().is_empty() &&
-                                        (location_field.lost_focus() ||
-                                            (location_field.has_focus() &&
-                                                modifiers.command));
+                                    let submitted = enter
+                                        && !location.trim().is_empty()
+                                        && (location_field.lost_focus()
+                                            || (location_field.has_focus() && modifiers.command));
                                     if submitted {
                                         location_field.surrender_focus();
                                         if modifiers.command {
@@ -962,10 +1204,10 @@ impl Gui {
                                         }
                                     }
 
-                                    if !*location_dirty &&
-                                        let Some(webview) = window.active_webview() &&
-                                        let Some(url) = webview.url() &&
-                                        let Some(bookmarked) = state.bookmark_state(&url)
+                                    if !*location_dirty
+                                        && let Some(webview) = window.active_webview()
+                                        && let Some(url) = webview.url()
+                                        && let Some(bookmarked) = state.bookmark_state(&url)
                                     {
                                         let bookmark_star = Self::bookmark_star(
                                             ui,
@@ -983,76 +1225,31 @@ impl Gui {
                     );
                 });
 
+                let mut chrome_bottom = toolbar.response.rect.max.y;
                 if shows_bookmarks_bar {
                     let frame = egui::Frame::default()
                         .fill(ctx.style().visuals.window_fill)
                         .inner_margin(BOOKMARKS_BAR_MARGIN);
                     let tree = state.bookmarks_bar().tree();
-                    Panel::top("bookmarks_bar").frame(frame).show(ctx, |ui| {
-                        if let Some(action) = bookmarks_bar.show(
-                            ui,
-                            &tree,
-                            bar_visibility,
-                            location_rect,
-                            toolbar_icons,
-                        ) {
-                            if matches!(action, BookmarksBarAction::Open(_)) {
-                                *location_dirty = false;
+                    let bookmarks_bar_panel =
+                        Panel::top("bookmarks_bar").frame(frame).show(ctx, |ui| {
+                            if let Some(action) = bookmarks_bar.show(
+                                ui,
+                                &tree,
+                                bar_visibility,
+                                location_rect,
+                                toolbar_icons,
+                            ) {
+                                if matches!(action, BookmarksBarAction::Open(_)) {
+                                    *location_dirty = false;
+                                }
+                                *bookmarks_bar_action = Some(action);
                             }
-                            *bookmarks_bar_action = Some(action);
-                        }
-                    });
+                        });
+                    chrome_bottom = bookmarks_bar_panel.response.rect.max.y;
                 } else {
                     bookmarks_bar.cancel_drag();
                 }
-
-                // A simple Tab header strip
-                let outer = Panel::top("tabs").show(ctx, |ui| {
-                    // Add scroll for overflowing tabs
-                    egui::ScrollArea::horizontal()
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .show(ui, |ui| {
-                            ui.allocate_ui_with_layout(
-                                ui.available_size(),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    for (id, webview) in window.webviews().into_iter() {
-                                        let favicon = favicon_textures
-                                            .get(&id)
-                                            .map(|(_, favicon)| favicon)
-                                            .copied();
-                                        Self::browser_tab(
-                                            ui,
-                                            toolbar_icons,
-                                            window,
-                                            webview,
-                                            favicon,
-                                        );
-                                    }
-
-                                    let new_tab_button = toolbar_icons
-                                        .button(ui, ToolbarIcon::Plus)
-                                        .on_hover_text("New tab");
-                                    new_tab_button.widget_info(|| {
-                                        let mut info = WidgetInfo::new(Role::Button);
-                                        info.label = Some("New tab".into());
-                                        info
-                                    });
-                                    if new_tab_button.clicked() {
-                                        window.queue_user_interface_command(
-                                            UserInterfaceCommand::NewWebView(
-                                                TopLevelWebViewCreationRequest::WithUrl(
-                                                    new_tab_url(),
-                                                ),
-                                            ),
-                                        );
-                                        *location_focus_requested = true;
-                                        ui.ctx().request_repaint();
-                                    }
-                                },
-                            );
-                        })
-                });
 
                 let pending: Vec<_> = self.find_outcome.borrow_mut().drain().collect();
                 for (id, (generation, active, total)) in pending {
@@ -1069,8 +1266,8 @@ impl Gui {
                 }
                 let active_id = window.active_webview().map(|webview| webview.id());
                 let mut restore_page_focus = false;
-                let search = if let Some(id) = active_id &&
-                    let Some(bar) = self.find_bars.get_mut(&id)
+                let search = if let Some(id) = active_id
+                    && let Some(bar) = self.find_bars.get_mut(&id)
                 {
                     let (find_rect, find_command) =
                         bar.show(ctx, toolbar_icons, egui::Id::unique(("find_bar_query", id)));
@@ -1148,7 +1345,7 @@ impl Gui {
                         );
                     }
                 }
-                *toolbar_height = Length::new(outer.response.rect.max.y);
+                *toolbar_height = Length::new(chrome_bottom);
 
                 if let Some(button) = &menu_button {
                     let can_view_source = window
@@ -1238,8 +1435,8 @@ impl Gui {
                 }
             }
             let size = Size2D::new(webview_rect.width(), webview_rect.height()) * scale_factor;
-            if let Some(webview) = window.active_webview() &&
-                size != webview.size()
+            if let Some(webview) = window.active_webview()
+                && size != webview.size()
             {
                 // `rect` is sized to just the WebView viewport, which is required by
                 // `OffscreenRenderingContext` See:
@@ -1262,8 +1459,8 @@ impl Gui {
                 .show(|ui| ui.add(Label::new(status_text.clone()).extend()));
             }
 
-            if let Some(tooltip) = &self.tooltip &&
-                tooltip.shown_at.elapsed() >= TOOLTIP_DELAY
+            if let Some(tooltip) = &self.tooltip
+                && tooltip.shown_at.elapsed() >= TOOLTIP_DELAY
             {
                 egui::Tooltip::always_open(
                     ctx.clone(),
@@ -1273,6 +1470,10 @@ impl Gui {
                 )
                 .at_pointer()
                 .show(|ui| ui.add(Label::new(tooltip.text.clone()).extend()));
+            }
+
+            if let Some(direction) = headed_window.client_resize_direction() {
+                ctx.set_cursor_icon(cursor_for_resize(direction));
             }
 
             window.repaint_webviews();

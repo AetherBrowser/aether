@@ -41,7 +41,7 @@ use winit::keyboard::{Key as LogicalKey, ModifiersState, NamedKey as WinitNamedK
 use winit::platform::wayland::WindowAttributesExtWayland;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use winit::window::Icon;
-use winit::window::{Cursor as WinitCursor, CursorIcon, CustomCursor};
+use winit::window::{Cursor as WinitCursor, CursorIcon, CustomCursor, ResizeDirection};
 #[cfg(target_os = "macos")]
 use {
     objc2_app_kit::{NSColorSpace, NSView},
@@ -67,6 +67,35 @@ use crate::window::{
 pub(crate) const INITIAL_WINDOW_TITLE: &str = "Servo";
 
 pub(crate) const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+
+/// Hit target along each edge of an undecorated window, in device-independent pixels.
+const CLIENT_RESIZE_BORDER: f32 = 6.0;
+
+/// Which edge or corner of the client area `position` can resize.
+fn resize_direction_for_point(
+    position: Point2D<f32, DeviceIndependentPixel>,
+    size: Size2D<f32, DeviceIndependentPixel>,
+    border: f32,
+) -> Option<ResizeDirection> {
+    if size.width <= 0.0 || size.height <= 0.0 {
+        return None;
+    }
+    let left = position.x <= border;
+    let right = position.x >= size.width - border;
+    let top = position.y <= border;
+    let bottom = position.y >= size.height - border;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(ResizeDirection::NorthWest),
+        (_, true, true, _) => Some(ResizeDirection::NorthEast),
+        (true, _, _, true) => Some(ResizeDirection::SouthWest),
+        (_, true, _, true) => Some(ResizeDirection::SouthEast),
+        (true, _, _, _) => Some(ResizeDirection::West),
+        (_, true, _, _) => Some(ResizeDirection::East),
+        (_, _, true, _) => Some(ResizeDirection::North),
+        (_, _, _, true) => Some(ResizeDirection::South),
+        _ => None,
+    }
+}
 
 pub(crate) struct TooltipTimer {
     sender: Option<Sender<Option<Instant>>>,
@@ -180,6 +209,12 @@ pub struct HeadedWindow {
     visible_input_method: Cell<Option<EmbedderControlId>>,
     /// The position of the mouse cursor after the most recent `MouseMove` event.
     last_mouse_position: Cell<Option<Point2D<f32, DeviceIndependentPixel>>>,
+    /// True while a left-button press started on the client resize border.
+    client_frame_owns_press: Cell<bool>,
+    /// Last resize direction under the pointer, used to refresh the cursor.
+    last_client_resize_direction: Cell<Option<ResizeDirection>>,
+    /// Whether the previous paint showed a resize cursor on the client border.
+    client_resize_border_hovered: Cell<bool>,
     tooltip_timer: TooltipTimer,
     /// The current cursor used for this window.
     current_cursor: RefCell<Cursor>,
@@ -203,12 +238,12 @@ impl HeadedWindow {
         event_loop_proxy: EventLoopProxy<AppEvent>,
         initial_url: Url,
     ) -> Rc<Self> {
-        let no_native_titlebar = servoshell_preferences.no_native_titlebar;
+        // Tabs and window buttons share the top window frame.
         let inner_size = servoshell_preferences.initial_window_size;
         let window_attr = winit::window::Window::default_attributes()
             .with_title(INITIAL_WINDOW_TITLE.to_string())
-            .with_decorations(!no_native_titlebar)
-            .with_transparent(no_native_titlebar)
+            .with_decorations(false)
+            .with_transparent(true)
             .with_inner_size(LogicalSize::new(inner_size.width, inner_size.height))
             .with_min_inner_size(LogicalSize::new(
                 MIN_WINDOW_INNER_SIZE.width,
@@ -315,6 +350,9 @@ impl HeadedWindow {
             dialogs: Default::default(),
             visible_input_method: Default::default(),
             last_mouse_position: Default::default(),
+            client_frame_owns_press: Cell::new(false),
+            last_client_resize_direction: Cell::new(None),
+            client_resize_border_hovered: Cell::new(false),
             tooltip_timer,
             current_cursor: Default::default(),
             cursor_updated: Default::default(),
@@ -814,13 +852,16 @@ impl HeadedWindow {
         // If requested to redraw or resized, repaint as soon as possible, so that new buffer
         // contents are available to the window manager.
         if event == WindowEvent::RedrawRequested || resized {
-            let mut gui = self.gui.borrow_mut();
-            if self.cursor_updated.get() {
-                self.apply_cursor(event_loop);
-                self.cursor_updated.set(false);
+            {
+                let mut gui = self.gui.borrow_mut();
+                if self.cursor_updated.get() {
+                    self.apply_cursor(event_loop);
+                    self.cursor_updated.set(false);
+                }
+                gui.update(&state, &window, self);
+                gui.paint(&self.winit_window);
             }
-            gui.update(&state, &window, self);
-            gui.paint(&self.winit_window);
+            self.restore_cursor_after_client_resize(event_loop);
         }
         let app_menu_action = self.gui.borrow_mut().take_app_menu_action();
         if let Some(action) = app_menu_action {
@@ -835,6 +876,9 @@ impl HeadedWindow {
             self.last_mouse_position.set(Some(
                 winit_position_to_euclid_point(position).to_f32() / self.hidpi_scale_factor(),
             ));
+        }
+        if self.handle_client_frame_pointer(&event) {
+            return;
         }
         let should_forward_mouse_event_to_egui = || {
             // If a dialog is showing, it always captures all mouse events.
@@ -1137,6 +1181,83 @@ impl HeadedWindow {
 
     pub(crate) fn is_fullscreen_from_document(&self) -> bool {
         self.fullscreen_from_document.get()
+    }
+
+    pub(crate) fn is_fullscreen(&self) -> bool {
+        self.fullscreen.get()
+    }
+
+    /// Device-independent size of the window client area.
+    fn client_size(&self) -> Size2D<f32, DeviceIndependentPixel> {
+        let scale = self.hidpi_scale_factor();
+        let size = self.inner_size.get();
+        Size2D::new(
+            size.width as f32 / scale.get(),
+            size.height as f32 / scale.get(),
+        )
+    }
+
+    /// Edge or corner that can resize the undecorated window at the current pointer.
+    pub(crate) fn client_resize_direction(&self) -> Option<ResizeDirection> {
+        if self.fullscreen.get() || self.winit_window.is_maximized() {
+            return None;
+        }
+        let position = self.last_mouse_position.get()?;
+        resize_direction_for_point(position, self.client_size(), CLIENT_RESIZE_BORDER)
+    }
+
+    /// After leaving the resize border, put back the page cursor that egui would skip.
+    fn restore_cursor_after_client_resize(&self, event_loop: &ActiveEventLoop) {
+        let on_border = self.client_resize_direction().is_some();
+        let was_on_border = self.client_resize_border_hovered.replace(on_border);
+        if !was_on_border || on_border {
+            return;
+        }
+        let over_chrome = self
+            .last_mouse_position
+            .get()
+            .is_none_or(|point| self.gui.borrow().is_in_egui_toolbar_rect(point));
+        if !over_chrome {
+            self.apply_cursor(event_loop);
+        }
+    }
+
+    /// Resize the undecorated window from its edges, and keep those hits off the page.
+    fn handle_client_frame_pointer(&self, event: &WindowEvent) -> bool {
+        if self.fullscreen.get() || self.winit_window.is_maximized() {
+            self.client_frame_owns_press.set(false);
+            return false;
+        }
+
+        match event {
+            WindowEvent::CursorMoved { .. } => {
+                // Forward movement so tabs, tooltips, and the page can clear hover.
+                let direction = self.client_resize_direction();
+                if self.last_client_resize_direction.get() != direction {
+                    self.last_client_resize_direction.set(direction);
+                    self.winit_window.request_redraw();
+                }
+                false
+            },
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let Some(direction) = self.client_resize_direction() else {
+                    return false;
+                };
+                self.client_frame_owns_press.set(true);
+                let _ = self.winit_window.drag_resize_window(direction);
+                true
+            },
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => self.client_frame_owns_press.replace(false),
+            _ => false,
+        }
     }
 
     #[cfg(feature = "webxr")]
@@ -1732,5 +1853,48 @@ impl TouchEventSimulator {
             TouchPointerType::Touch,
         )));
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use euclid::{Point2D, Size2D};
+    use winit::window::ResizeDirection;
+
+    use super::resize_direction_for_point;
+
+    #[test]
+    fn edges_and_corners_resize_the_undecorated_window() {
+        let size = Size2D::new(800.0, 600.0);
+        let border = 6.0;
+
+        assert_eq!(
+            resize_direction_for_point(Point2D::new(400.0, 300.0), size, border),
+            None
+        );
+        assert_eq!(
+            resize_direction_for_point(Point2D::new(1.0, 300.0), size, border),
+            Some(ResizeDirection::West)
+        );
+        assert_eq!(
+            resize_direction_for_point(Point2D::new(799.0, 300.0), size, border),
+            Some(ResizeDirection::East)
+        );
+        assert_eq!(
+            resize_direction_for_point(Point2D::new(400.0, 1.0), size, border),
+            Some(ResizeDirection::North)
+        );
+        assert_eq!(
+            resize_direction_for_point(Point2D::new(400.0, 599.0), size, border),
+            Some(ResizeDirection::South)
+        );
+        assert_eq!(
+            resize_direction_for_point(Point2D::new(1.0, 1.0), size, border),
+            Some(ResizeDirection::NorthWest)
+        );
+        assert_eq!(
+            resize_direction_for_point(Point2D::new(799.0, 599.0), size, border),
+            Some(ResizeDirection::SouthEast)
+        );
     }
 }

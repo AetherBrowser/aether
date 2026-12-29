@@ -66,8 +66,6 @@ pub(crate) struct ServoShellPreferences {
     pub device_pixel_ratio_override: Option<f32>,
     /// Whether or not to attempt clean shutdown.
     pub clean_shutdown: bool,
-    /// Enable native window's titlebar and decorations.
-    pub no_native_titlebar: bool,
     /// URL opened for a new window when the command line does not pass one.
     ///
     /// Resolved from [`Self::home_settings`]: the Aether home page, a custom URL,
@@ -137,7 +135,6 @@ impl Default for ServoShellPreferences {
             homepage: HomeSettings::default().new_window_url(),
             home_settings: HomeSettings::default(),
             initial_window_size: Size2D::new(1024, 740),
-            no_native_titlebar: true,
             screen_size_override: None,
             simulate_touch_events: false,
             search_engines: SearchEngines::builtin(),
@@ -508,8 +505,9 @@ struct CmdArgs {
     #[bpaf(short('M'), long)]
     multiprocess: bool,
 
-    /// Do not use native titlebar.
+    /// Ignored: the window always draws its own frame.
     #[bpaf(short('b'), long)]
+    #[allow(dead_code)]
     no_native_titlebar: bool,
 
     /// Path to an output image. The format of the image is determined by the extension.
@@ -772,7 +770,6 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         url: Some(cmd_args.url),
         homepage: home_settings.new_window_url(),
         home_settings,
-        no_native_titlebar: cmd_args.no_native_titlebar,
         device_pixel_ratio_override: cmd_args.device_pixel_ratio,
         clean_shutdown: cmd_args.clean_shutdown,
         headless: cmd_args.headless,
