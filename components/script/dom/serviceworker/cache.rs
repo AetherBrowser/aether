@@ -18,7 +18,8 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::{Dom, DomRoot};
 use servo_base::generic_channel::GenericCallback;
 use storage_traits::cache_storage::{
-    CacheHandle, CacheOperation, CacheOperationResponse, CacheQueryOptions as StorageQueryOptions,
+    CacheHandle, CacheMatchError, CacheMatchMode, CacheOperation, CacheOperationResponse,
+    CacheQueryOptions as StorageQueryOptions, CachedResponse,
 };
 
 use crate::dom::bindings::codegen::Bindings::CacheBinding::CacheMethods;
@@ -26,8 +27,8 @@ use crate::dom::bindings::codegen::Bindings::RequestBinding::RequestInit;
 use crate::dom::bindings::codegen::Bindings::ResponseBinding::ResponseMethods;
 use crate::dom::bindings::codegen::GenericBindings::CacheBinding::CacheQueryOptions;
 use crate::dom::bindings::codegen::UnionTypes::RequestOrUSVString;
-use crate::dom::bindings::error::Error;
-use crate::dom::bindings::refcounted::TrustedPromise;
+use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::utils::to_frozen_array;
 use crate::dom::fetch::request::Request;
@@ -53,8 +54,12 @@ impl PendingCachePut {
         if let Some(bytes) = bytes {
             *self.response.actual_response().body.lock() = ResponseBody::Done(bytes);
         }
-        let Some(callback) = Cache::response_callback(cx, promise) else {
-            return;
+        let callback = match Cache::response_callback(promise, None) {
+            Ok(callback) => callback,
+            Err(error) => {
+                promise.reject_error(cx, error);
+                return;
+            },
         };
         // Step 19.2.2: Invoke Batch Cache Operations with operations. If this throws an exception,
         // set errorData to the exception.
@@ -162,34 +167,28 @@ impl Cache {
 
     /// <https://w3c.github.io/ServiceWorker/#cache-interface>
     fn response_callback(
-        cx: &mut JSContext,
         promise: &RootedPromise,
-    ) -> Option<GenericCallback<CacheOperationResponse>> {
+        match_realm: Option<&GlobalScope>,
+    ) -> Fallible<GenericCallback<CacheOperationResponse>> {
         let task_source = promise
             .global()
             .task_manager()
             .dom_manipulation_task_source()
             .to_sendable();
-        let mut trusted = Some(TrustedPromise::new(promise));
-        let callback = GenericCallback::new(move |message| {
-            let Some(promise) = trusted.take() else {
+        let mut trusted = Some((TrustedPromise::new(promise), match_realm.map(Trusted::new)));
+        GenericCallback::new(move |message| {
+            let Some((promise, match_realm)) = trusted.take() else {
                 return;
             };
             task_source.queue(task!(settle_cache_operation: move |cx| {
                 let promise = promise.root(cx);
                 match message {
-                    Ok(response) => Self::handle_response(cx, &promise, response),
+                    Ok(response) => Self::handle_response(cx, &promise, response, match_realm),
                     Err(error) => promise.reject_error(cx, Error::Operation(Some(error.to_string()))),
                 }
             }));
-        });
-        match callback {
-            Ok(callback) => Some(callback),
-            Err(error) => {
-                promise.reject_error(cx, Error::Operation(Some(error.to_string())));
-                None
-            },
-        }
+        })
+        .map_err(|error| Error::Operation(Some(error.to_string())))
     }
 
     /// <https://w3c.github.io/ServiceWorker/#cache-interface>
@@ -197,8 +196,27 @@ impl Cache {
         cx: &mut JSContext,
         promise: &RootedPromise,
         response: CacheOperationResponse,
+        match_realm: Option<Trusted<GlobalScope>>,
     ) {
         match response {
+            CacheOperationResponse::MatchResult {
+                mode,
+                result: Ok(cached),
+            } => {
+                let global = match_realm.map_or_else(|| promise.global(), |realm| realm.root());
+                Self::resolve_match_responses(cx, &global, promise, mode, cached);
+            },
+            CacheOperationResponse::MatchResult {
+                result: Err(CacheMatchError::CrossOriginResourcePolicy),
+                ..
+            } => {
+                promise.reject_error(
+                    cx,
+                    Error::Type(
+                        c"Cross-Origin-Resource-Policy blocked the cached response".to_owned(),
+                    ),
+                );
+            },
             // <https://w3c.github.io/ServiceWorker/#cache-put>
             // Step 19.2.3.1: If errorData is null, resolve cacheJobPromise with undefined.
             CacheOperationResponse::PutResult(Ok(())) => promise.resolve_native(cx, &()),
@@ -213,10 +231,147 @@ impl Cache {
             },
             CacheOperationResponse::DeleteResult(Err(error)) |
             CacheOperationResponse::PutResult(Err(error)) |
+            CacheOperationResponse::MatchResult {
+                result: Err(CacheMatchError::Storage(error)),
+                ..
+            } |
             CacheOperationResponse::KeysResult(Err(error)) => {
                 // Steps 12.3.2 (delete) and 19.2.3.2 (put): Else, reject cacheJobPromise with a
                 // new exception with errorData, in realm.
                 promise.reject_error(cx, Error::Operation(Some(error)));
+            },
+        }
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#cache-match>
+    /// <https://w3c.github.io/ServiceWorker/#cache-matchall>
+    fn match_all_for_request(
+        &self,
+        cx: &mut CurrentRealm,
+        request: Option<RequestOrUSVString>,
+        options: &CacheQueryOptions,
+        mode: CacheMatchMode,
+    ) -> RootedPromise {
+        let settings = GlobalScope::from_current_realm(cx);
+        // Step 3: Let realm be this’s relevant realm.
+        let global = self.global();
+        // Step 4: Let promise be a new promise.
+        let promise = Promise::new_in_realm(cx);
+
+        // Step 1: Let r be null.
+        // Step 2: If the optional argument request is not omitted, then:
+        let request = match request {
+            None => None,
+            // Step 2.1: If request is a Request object, then:
+            Some(RequestOrUSVString::Request(request)) => {
+                // Step 2.1.1: Set r to request’s request.
+                // Step 2.1.2: If r’s method is not `GET` and options.ignoreMethod is false, return
+                // a promise resolved with an empty array.
+                if request.request().method != Method::GET && !options.ignoreMethod {
+                    match mode {
+                        // Step 2.4.1.1: Resolve promise with undefined.
+                        CacheMatchMode::First => promise.resolve_native(cx, &()),
+                        CacheMatchMode::All => {
+                            promise.resolve_native(cx, &Vec::<DomRoot<Response>>::new());
+                        },
+                    }
+                    return promise;
+                }
+                Some(request)
+            },
+            // Step 2.2: Else if request is a string, then:
+            Some(input) => {
+                // Step 2.2.1: Set r to the associated request of the result of invoking the initial
+                // value of Request as constructor with request as its argument. If this throws an
+                // exception, return a promise rejected with that exception.
+                match Request::constructor(cx, &settings, None, input, &RequestInit::empty(), None)
+                {
+                    Ok(request) => Some(request),
+                    Err(error) => {
+                        promise.reject_error(cx, error);
+                        return promise;
+                    },
+                }
+            },
+        };
+
+        // Step 5: Run these substeps in parallel:
+        let callback = match Self::response_callback(&promise, Some(&global)) {
+            Ok(callback) => callback,
+            Err(error) => {
+                promise.reject_error(cx, error);
+                return promise;
+            },
+        };
+        if self
+            .handle
+            .send(CacheOperation::Match {
+                mode,
+                request: request.map(|request| Box::new(request.for_cache(cx))),
+                options: StorageQueryOptions {
+                    ignore_method: options.ignoreMethod,
+                    ignore_search: options.ignoreSearch,
+                    ignore_vary: options.ignoreVary,
+                },
+                origin: settings.origin().immutable().clone(),
+                client: Box::new(settings.request_client(None)),
+                callback,
+            })
+            .is_err()
+        {
+            promise.reject_error(
+                cx,
+                Error::Operation(Some("Could not run the parallel steps.".to_owned())),
+            );
+        }
+
+        // Step 6: Return promise.
+        promise
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#cache-match>
+    /// <https://w3c.github.io/ServiceWorker/#cache-matchall>
+    fn resolve_match_responses(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        promise: &RootedPromise,
+        mode: CacheMatchMode,
+        cached_responses: Vec<CachedResponse>,
+    ) {
+        let mut realm = enter_auto_realm(cx, global);
+        let cx = &mut realm.current_realm();
+        // Step 5.5.1: Let responseList be a list.
+        let mut responses = Vec::with_capacity(cached_responses.len());
+        // Step 5.5.2: For each response of responses:
+        for cached in cached_responses {
+            // Step 5.5.2.1: Add a new Response object associated with response and a new Headers
+            // object whose guard is "immutable" to responseList.
+            match Response::from_cache(cx, global, *cached.response, cached.opaque_body) {
+                Ok(response) => responses.push(response),
+                Err(error) => {
+                    promise.reject_error(cx, error);
+                    return;
+                },
+            }
+        }
+        match mode {
+            CacheMatchMode::First => {
+                // Step 2.4: Else if p resolves with an array, responses, then:
+                // Step 2.4.1: If responses is an empty array, then:
+                let Some(first) = responses.first() else {
+                    // Step 2.4.1.1: Resolve promise with undefined.
+                    promise.resolve_native(cx, &());
+                    return;
+                };
+                // Step 2.4.2: Else:
+                // Step 2.4.2.1: Resolve promise with the first element of responses.
+                promise.resolve_native(cx, first);
+            },
+            CacheMatchMode::All => {
+                // Step 5.5.3: Resolve promise with a frozen array created from responseList, in realm.
+                rooted!(&in(cx) let mut array: JSVal);
+                to_frozen_array(cx, &responses, array.handle_mut());
+                promise.resolve_native(cx, &array.handle());
             },
         }
     }
@@ -244,6 +399,30 @@ impl Cache {
 }
 
 impl CacheMethods<crate::DomTypeHolder> for Cache {
+    /// <https://w3c.github.io/ServiceWorker/#cache-match>
+    fn Match(
+        &self,
+        cx: &mut CurrentRealm,
+        request: RequestOrUSVString,
+        options: &CacheQueryOptions,
+    ) -> RootedPromise {
+        // Step 1: Let promise be a new promise.
+        // Step 2.1: Let p be the result of running the algorithm specified in matchAll(request,
+        // options) method with request and options.
+        // Step 3: Return promise.
+        self.match_all_for_request(cx, Some(request), options, CacheMatchMode::First)
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#cache-matchall>
+    fn MatchAll(
+        &self,
+        cx: &mut CurrentRealm,
+        request: Option<RequestOrUSVString>,
+        options: &CacheQueryOptions,
+    ) -> RootedPromise {
+        self.match_all_for_request(cx, request, options, CacheMatchMode::All)
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#cache-put>
     fn Put(
         &self,
@@ -421,8 +600,12 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
             },
         };
 
-        let Some(callback) = Self::response_callback(cx, &promise) else {
-            return promise;
+        let callback = match Self::response_callback(&promise, None) {
+            Ok(callback) => callback,
+            Err(error) => {
+                promise.reject_error(cx, error);
+                return promise;
+            },
         };
 
         // Step 6: Set operation’s type to "delete".
@@ -497,8 +680,12 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
         };
 
         // Step 5: Run these substeps in parallel:
-        let Some(callback) = Self::response_callback(cx, &promise) else {
-            return promise;
+        let callback = match Self::response_callback(&promise, None) {
+            Ok(callback) => callback,
+            Err(error) => {
+                promise.reject_error(cx, error);
+                return promise;
+            },
         };
         if self
             .handle
