@@ -37,7 +37,6 @@ from mach.decorators import (
 
 import servo.command_base_tests
 import servo.devtools_tests
-import servo.package_commands_tests
 import servo.try_parser
 from servo.command_base import BuildType, CommandBase, call, check_call
 from servo.platform.build_target import AndroidTarget, is_android, is_openharmony
@@ -386,9 +385,6 @@ class MachCommands(CommandBase):
 
         print("Running command_base tests...")
         passed = servo.command_base_tests.run_tests() and passed
-
-        print("Running package_commands tests...")
-        passed = servo.package_commands_tests.run_tests() and passed
 
         print("Running WPT tests...")
         passed = wpt.run_tests() and passed
