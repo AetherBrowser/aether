@@ -41,7 +41,7 @@ use winit::keyboard::{Key as LogicalKey, ModifiersState, NamedKey as WinitNamedK
 use winit::platform::wayland::WindowAttributesExtWayland;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use winit::window::Icon;
-use winit::window::{Cursor as WinitCursor, CursorIcon, CustomCursor};
+use winit::window::{Cursor as WinitCursor, CursorIcon, CustomCursor, ResizeDirection};
 #[cfg(target_os = "macos")]
 use {
     objc2_app_kit::{NSColorSpace, NSView},
@@ -67,6 +67,48 @@ use crate::window::{
 pub(crate) const INITIAL_WINDOW_TITLE: &str = "Servo";
 
 pub(crate) const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+
+/// Hit target along each edge of an undecorated window, in device-independent pixels.
+const CLIENT_RESIZE_BORDER: f32 = 6.0;
+
+/// Which edge or corner of the client area `position` can resize.
+fn resize_direction_for_point(
+    position: Point2D<f32, DeviceIndependentPixel>,
+    size: Size2D<f32, DeviceIndependentPixel>,
+    border: f32,
+) -> Option<ResizeDirection> {
+    if size.width <= 0.0 || size.height <= 0.0 {
+        return None;
+    }
+    let left = position.x <= border;
+    let right = position.x >= size.width - border;
+    let top = position.y <= border;
+    let bottom = position.y >= size.height - border;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(ResizeDirection::NorthWest),
+        (_, true, true, _) => Some(ResizeDirection::NorthEast),
+        (true, _, _, true) => Some(ResizeDirection::SouthWest),
+        (_, true, _, true) => Some(ResizeDirection::SouthEast),
+        (true, _, _, _) => Some(ResizeDirection::West),
+        (_, true, _, _) => Some(ResizeDirection::East),
+        (_, _, true, _) => Some(ResizeDirection::North),
+        (_, _, _, true) => Some(ResizeDirection::South),
+        _ => None,
+    }
+}
+
+fn resize_cursor(direction: ResizeDirection) -> CursorIcon {
+    match direction {
+        ResizeDirection::North => CursorIcon::NResize,
+        ResizeDirection::South => CursorIcon::SResize,
+        ResizeDirection::East => CursorIcon::EResize,
+        ResizeDirection::West => CursorIcon::WResize,
+        ResizeDirection::NorthEast => CursorIcon::NeResize,
+        ResizeDirection::NorthWest => CursorIcon::NwResize,
+        ResizeDirection::SouthEast => CursorIcon::SeResize,
+        ResizeDirection::SouthWest => CursorIcon::SwResize,
+    }
+}
 
 pub(crate) struct TooltipTimer {
     sender: Option<Sender<Option<Instant>>>,
@@ -203,12 +245,12 @@ impl HeadedWindow {
         event_loop_proxy: EventLoopProxy<AppEvent>,
         initial_url: Url,
     ) -> Rc<Self> {
-        let no_native_titlebar = servoshell_preferences.no_native_titlebar;
+        // Tabs and window buttons share the top window frame.
         let inner_size = servoshell_preferences.initial_window_size;
         let window_attr = winit::window::Window::default_attributes()
             .with_title(INITIAL_WINDOW_TITLE.to_string())
-            .with_decorations(!no_native_titlebar)
-            .with_transparent(no_native_titlebar)
+            .with_decorations(false)
+            .with_transparent(true)
             .with_inner_size(LogicalSize::new(inner_size.width, inner_size.height))
             .with_min_inner_size(LogicalSize::new(
                 MIN_WINDOW_INNER_SIZE.width,
@@ -383,8 +425,8 @@ impl HeadedWindow {
             // For the url case, we can only set the winit cursor with the event loop.
             Cursor::Image(custom_cursor) => {
                 // If the cursor matches the current cached custom cursor, use that.
-                if let Some(cached_custom_cursor) = &*self.current_custom_cursor.borrow() &&
-                    cached_custom_cursor.id == custom_cursor.id()
+                if let Some(cached_custom_cursor) = &*self.current_custom_cursor.borrow()
+                    && cached_custom_cursor.id == custom_cursor.id()
                 {
                     return self.set_winit_window_cursor(cached_custom_cursor.cursor.clone());
                 }
@@ -623,12 +665,12 @@ impl HeadedWindow {
         // Like other browsers, changing tabs gives the keyboard back to the page.
         if matches!(
             action,
-            BrowserAction::CloseTab |
-                BrowserAction::ReopenClosedTab |
-                BrowserAction::NextTab |
-                BrowserAction::PreviousTab |
-                BrowserAction::SelectTab(_) |
-                BrowserAction::SelectLastTab
+            BrowserAction::CloseTab
+                | BrowserAction::ReopenClosedTab
+                | BrowserAction::NextTab
+                | BrowserAction::PreviousTab
+                | BrowserAction::SelectTab(_)
+                | BrowserAction::SelectLastTab
         ) {
             self.gui.borrow_mut().set_webview_widget_focused(true);
         }
@@ -803,8 +845,8 @@ impl HeadedWindow {
         // Handle resize events first, so that any subsequent redrawing draws onto a buffer of the
         // correct size.
         let mut resized = false;
-        if let WindowEvent::Resized(new_inner_size) = event &&
-            self.inner_size.get() != new_inner_size
+        if let WindowEvent::Resized(new_inner_size) = event
+            && self.inner_size.get() != new_inner_size
         {
             self.inner_size.set(new_inner_size);
             self.window_rendering_context.resize(new_inner_size);
@@ -836,6 +878,9 @@ impl HeadedWindow {
                 winit_position_to_euclid_point(position).to_f32() / self.hidpi_scale_factor(),
             ));
         }
+        if self.handle_client_frame_pointer(&event) {
+            return;
+        }
         let should_forward_mouse_event_to_egui = || {
             // If a dialog is showing, it always captures all mouse events.
             if window
@@ -858,10 +903,10 @@ impl HeadedWindow {
         if let WindowEvent::KeyboardInput {
             event: ref key_event,
             ..
-        } = event &&
-            key_event.state == ElementState::Pressed &&
-            key_event.logical_key == LogicalKey::Named(WinitNamedKey::Escape) &&
-            self.gui.borrow_mut().cancel_bookmark_drag()
+        } = event
+            && key_event.state == ElementState::Pressed
+            && key_event.logical_key == LogicalKey::Named(WinitNamedKey::Escape)
+            && self.gui.borrow_mut().cancel_bookmark_drag()
         {
             self.winit_window.request_redraw();
             return;
@@ -870,9 +915,9 @@ impl HeadedWindow {
         if let WindowEvent::KeyboardInput {
             event: ref key_event,
             ..
-        } = event &&
-            (self.gui.borrow().has_keyboard_focus() || self.gui.borrow().is_menu_open()) &&
-            self.handle_browser_interface_key_bindings(&state, &window, key_event)
+        } = event
+            && (self.gui.borrow().has_keyboard_focus() || self.gui.borrow().is_menu_open())
+            && self.handle_browser_interface_key_bindings(&state, &window, key_event)
         {
             return;
         }
@@ -919,8 +964,8 @@ impl HeadedWindow {
                 consumed = true;
             },
             WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
-                if self.gui.borrow().webview_widget_focused() &&
-                    !self.gui.borrow().is_menu_open() =>
+                if self.gui.borrow().webview_widget_focused()
+                    && !self.gui.borrow().is_menu_open() =>
             {
                 // Keyboard events should go to the WebView unless some other GUI
                 // component has keyboard focus.
@@ -956,8 +1001,8 @@ impl HeadedWindow {
                 // forwarded to Gui (above). This is because egui needs to know when
                 // the mouse is moving in other parts of the view in order to properly
                 // hide tooltips.
-                if let WindowEvent::CursorMoved { .. } = event &&
-                    !should_forward_mouse_event_to_egui()
+                if let WindowEvent::CursorMoved { .. } = event
+                    && !should_forward_mouse_event_to_egui()
                 {
                     consumed = false;
                 } else {
@@ -1139,6 +1184,52 @@ impl HeadedWindow {
         self.fullscreen_from_document.get()
     }
 
+    pub(crate) fn is_fullscreen(&self) -> bool {
+        self.fullscreen.get()
+    }
+
+    /// Device-independent size of the window client area.
+    fn client_size(&self) -> Size2D<f32, DeviceIndependentPixel> {
+        let scale = self.hidpi_scale_factor();
+        let size = self.inner_size.get();
+        Size2D::new(
+            size.width as f32 / scale.get(),
+            size.height as f32 / scale.get(),
+        )
+    }
+
+    /// Resize the undecorated window from its edges, and keep those hits off the page.
+    fn handle_client_frame_pointer(&self, event: &WindowEvent) -> bool {
+        if self.fullscreen.get() || self.winit_window.is_maximized() {
+            return false;
+        }
+        let Some(position) = self.last_mouse_position.get() else {
+            return false;
+        };
+        let Some(direction) =
+            resize_direction_for_point(position, self.client_size(), CLIENT_RESIZE_BORDER)
+        else {
+            return false;
+        };
+
+        match event {
+            WindowEvent::CursorMoved { .. } => {
+                self.set_winit_window_cursor(resize_cursor(direction));
+                true
+            },
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let _ = self.winit_window.drag_resize_window(direction);
+                true
+            },
+            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => true,
+            _ => false,
+        }
+    }
+
     #[cfg(feature = "webxr")]
     pub(crate) fn handle_xr_window_event(
         &self,
@@ -1241,8 +1332,8 @@ impl PlatformWindow for HeadedWindow {
         let new_outer_size =
             new_outer_size.clamp(MIN_WINDOW_INNER_SIZE + decoration_size, screen_size * 2);
 
-        if outer_size.width == new_outer_size.width as u32 &&
-            outer_size.height == new_outer_size.height as u32
+        if outer_size.width == new_outer_size.width as u32
+            && outer_size.height == new_outer_size.height as u32
         {
             return Some(new_outer_size);
         }
@@ -1732,5 +1823,48 @@ impl TouchEventSimulator {
             TouchPointerType::Touch,
         )));
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use euclid::{Point2D, Size2D};
+    use winit::window::ResizeDirection;
+
+    use super::resize_direction_for_point;
+
+    #[test]
+    fn edges_and_corners_resize_the_undecorated_window() {
+        let size = Size2D::new(800.0, 600.0);
+        let border = 6.0;
+
+        assert_eq!(
+            resize_direction_for_point(Point2D::new(400.0, 300.0), size, border),
+            None
+        );
+        assert_eq!(
+            resize_direction_for_point(Point2D::new(1.0, 300.0), size, border),
+            Some(ResizeDirection::West)
+        );
+        assert_eq!(
+            resize_direction_for_point(Point2D::new(799.0, 300.0), size, border),
+            Some(ResizeDirection::East)
+        );
+        assert_eq!(
+            resize_direction_for_point(Point2D::new(400.0, 1.0), size, border),
+            Some(ResizeDirection::North)
+        );
+        assert_eq!(
+            resize_direction_for_point(Point2D::new(400.0, 599.0), size, border),
+            Some(ResizeDirection::South)
+        );
+        assert_eq!(
+            resize_direction_for_point(Point2D::new(1.0, 1.0), size, border),
+            Some(ResizeDirection::NorthWest)
+        );
+        assert_eq!(
+            resize_direction_for_point(Point2D::new(799.0, 599.0), size, border),
+            Some(ResizeDirection::SouthEast)
+        );
     }
 }
