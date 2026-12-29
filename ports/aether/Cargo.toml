@@ -34,6 +34,10 @@ LegalCopyright = "© The Aether Project Developers"
 OriginalFilename = "aether.exe"
 ProductName = "Aether"
 
+# Only use by `./mach release` for upgrade
+[package.metadata.aether]
+dev-name = "Gulbursk"
+
 [features]
 # Don't add new features to `default` directly. Add to `default_base` instead.
 default = ["default_base", "media-gstreamer"]
