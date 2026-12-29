@@ -88,13 +88,15 @@ def copy_packaged_resources(top_dir: str, destination: str) -> None:
 @CommandProvider
 class PackageCommands(CommandBase):
     @staticmethod
-    def _replace_workspace_version(content: str, new_version: str) -> str:
+    def _is_release_version(version: str) -> bool:
+        return re.fullmatch(r"\d+\.\d+\.\d+", version) is not None
+
+    @staticmethod
+    def _replace_section_version(content: str, section_header: str, new_version: str) -> str:
         """
-        Given the `content` of servo's workspace Cargo.toml, update the workspace version to
-        `new_version` and return the modified Cargo.toml content.
+        Update `version = "..."` in `section_header` of a Cargo.toml document.
         """
         lines = content.splitlines()
-        section_header = "[workspace.package]"
         in_section = False
 
         for index, line in enumerate(lines):
@@ -108,9 +110,87 @@ class PackageCommands(CommandBase):
 
             if in_section and stripped_line.startswith("version"):
                 lines[index] = f'version = "{new_version}"'
-                return "\n".join(lines)
+                updated = "\n".join(lines)
+                if content.endswith("\n"):
+                    updated += "\n"
+                return updated
 
-        raise ValueError("Failed to update workspace package version.")
+        raise ValueError(f"Failed to update version in {section_header}.")
+
+    @staticmethod
+    def _replace_workspace_version(content: str, new_version: str) -> str:
+        """
+        Given the `content` of servo's workspace Cargo.toml, update the workspace version to
+        `new_version` and return the modified Cargo.toml content.
+        """
+        return PackageCommands._replace_section_version(content, "[workspace.package]", new_version)
+
+    @staticmethod
+    def _replace_package_version(content: str, new_version: str) -> str:
+        """
+        Given the `content` of a package Cargo.toml, update `[package] version`.
+        """
+        return PackageCommands._replace_section_version(content, "[package]", new_version)
+
+    @staticmethod
+    def _section_quoted_value(content: str, section_header: str, key: str) -> str:
+        lines = content.splitlines()
+        in_section = False
+        prefix = f"{key} "
+
+        for line in lines:
+            stripped_line = line.strip()
+            if stripped_line == section_header:
+                in_section = True
+                continue
+
+            if in_section and stripped_line.startswith("[") and stripped_line.endswith("]"):
+                break
+
+            if in_section and (stripped_line.startswith(f"{key}=") or stripped_line.startswith(prefix)):
+                match = re.fullmatch(rf'{re.escape(key)}\s*=\s*"(.*)"', stripped_line)
+                if match is None:
+                    raise ValueError(f"Failed to read {key} in {section_header}.")
+                return match.group(1)
+
+        raise ValueError(f"Failed to find {key} in {section_header}.")
+
+    @staticmethod
+    def _replace_section_quoted_value(content: str, section_header: str, key: str, new_value: str) -> str:
+        lines = content.splitlines()
+        in_section = False
+        prefix = f"{key} "
+
+        for index, line in enumerate(lines):
+            stripped_line = line.strip()
+            if stripped_line == section_header:
+                in_section = True
+                continue
+
+            if in_section and stripped_line.startswith("[") and stripped_line.endswith("]"):
+                break
+
+            if in_section and (stripped_line.startswith(f"{key}=") or stripped_line.startswith(prefix)):
+                indent = line[: len(line) - len(line.lstrip())]
+                lines[index] = f'{indent}{key} = "{new_value}"'
+                updated = "\n".join(lines)
+                if content.endswith("\n"):
+                    updated += "\n"
+                return updated
+
+        raise ValueError(f"Failed to update {key} in {section_header}.")
+
+    @staticmethod
+    def _read_dev_name(content: str) -> str:
+        return PackageCommands._section_quoted_value(content, "[package.metadata.aether]", "dev-name")
+
+    @staticmethod
+    def _replace_dev_name(content: str, new_name: str) -> str:
+        return PackageCommands._replace_section_quoted_value(content, "[package.metadata.aether]", "dev-name", new_name)
+
+    @staticmethod
+    def _is_dev_name(name: str) -> bool:
+        return bool(name) and '"' not in name and "\n" not in name
 
     @staticmethod
     def _replace_path_versions(content: str, new_version: str) -> str:
@@ -570,51 +650,7 @@ class PackageCommands(CommandBase):
         print("Error: This command was moved to a dedicated script: etc/ci/upload_nightly.py", file=sys.stderr)
         return 1
 
-    @Command(
-        "release", description="Perform necessary updates before releasing a new servo version", category="package"
-    )
-    @CommandArgument("target", type=str, help="Target version to bump to")
-    @CommandArgument("--allow-dirty", action="store_true", help="Allow working directory to be dirty")
-    def bump_version(self, target: str, allow_dirty: bool) -> int:
-        if not allow_dirty:
-            # Check if the working directory is clean
-            status_output = check_output(["git", "status", "--porcelain"]).strip()
-            if status_output:
-                print("Working directory is dirty. Please commit or stash your changes before bumping version.")
-                print("To bypass this check, use --allow-dirty.")
-                return 1
-        print("\r ➤  Bumping version number...")
-        workspace_toml_path = path.join(self.get_top_dir(), "Cargo.toml")
-        with open(workspace_toml_path, "r") as file:
-            workspace_toml_content = file.read()
-
-        try:
-            workspace_toml_content = self._replace_workspace_version(workspace_toml_content, target)
-            workspace_toml_content = self._replace_path_versions(workspace_toml_content, target)
-        except (ValueError, RuntimeError) as error:
-            print(f"Failed to update workspace version: `{error}`", file=sys.stderr)
-            return 1
-
-        # Add a trailing newline to the file if it doesn't already have one.
-        if not workspace_toml_content.endswith("\n"):
-            workspace_toml_content += "\n"
-
-        with open(workspace_toml_path, "w") as file:
-            file.write(workspace_toml_content)
-
-        print("Updated occurrences in workspace Cargo.toml.")
-
-        replacements = {
-            "ports/aether/platform/windows/servoshell.exe.manifest": r'assemblyIdentity[^\/>]+version="(?P<version>.*?).0\"[^\/>]*\/>',
-            "ports/servoshell/platform/windows/servoshell.exe.manifest": r'assemblyIdentity[^\/>]+version="(?P<version>.*?).0\"[^\/>]*\/>',
-            "support/windows/aether.wxs.mako": r'<Package(?:.|\n)*?\sVersion="(?P<version>[^"]*)"',
-            "ports/aether/platform/macos/Info.plist": r"<key>CFBundleShortVersionString</key>\n\s*<string>(?P<version>.*?)</string>",
-            "ports/servoshell/platform/macos/Info.plist": r"<key>CFBundleShortVersionString</key>\n\s*<string>(?P<version>.*?)</string>",
-            "support/android/apk/aetherapp/build.gradle.kts": r'versionName\s*=\s*"(?P<version>.*?)"',
-            "support/openharmony/oh-package.json5": r'"version"\s*:\s*"(?P<version>.*?)"',
-            "support/openharmony/entry/oh-package.json5": r'"version"\s*:\s*"(?P<version>.*?)"',
-        }
-
+    def _apply_file_replacements(self, replacements: dict[str, str], target: str) -> int:
         for filename, expression in replacements.items():
             filepath = path.join(self.get_top_dir(), filename)
             with open(filepath, "r") as file:
@@ -632,7 +668,6 @@ class PackageCommands(CommandBase):
                 return 1
             elif count > 1:
                 print(f"Warning: Multiple ({count}) occurrences found in {filename}. Only one expected.")
-                # Print all occurrences for debugging
                 matches = compiled_pattern.findall(content)
                 for match in matches:
                     print(f"Found occurrence: {match}")
@@ -642,6 +677,69 @@ class PackageCommands(CommandBase):
                 file.write(new_content)
 
             print(f"Updated occurrence in {filename}.")
+        return 0
+
+    def _bump_aether_version(self, target: str, new_name: str) -> int:
+        print(f"\r ➤  Bumping Aether version to {target}...")
+        package_toml_path = path.join(self.get_top_dir(), "ports", "aether", "Cargo.toml")
+        with open(package_toml_path, "r") as file:
+            package_toml_content = file.read()
+
+        try:
+            old_name = self._read_dev_name(package_toml_content)
+            package_toml_content = self._replace_package_version(package_toml_content, target)
+            package_toml_content = self._replace_dev_name(package_toml_content, new_name)
+        except ValueError as error:
+            print(f"Failed to update Aether version: `{error}`", file=sys.stderr)
+            return 1
+
+        print(f"Development name: {old_name} -> {new_name}")
+
+        with open(package_toml_path, "w") as file:
+            file.write(package_toml_content)
+
+        print("Updated occurrence in ports/aether/Cargo.toml.")
+
+        replacements = {
+            "ports/aether/platform/windows/servoshell.exe.manifest": r'assemblyIdentity[^\/>]+version="(?P<version>.*?).0\"[^\/>]*\/>',
+            "support/windows/aether.wxs.mako": r'<Package(?:.|\n)*?\sVersion="(?P<version>[^"]*)"',
+            "ports/aether/platform/macos/Info.plist": r"<key>CFBundleShortVersionString</key>\n\s*<string>(?P<version>.*?)</string>",
+            "support/android/apk/aetherapp/build.gradle.kts": r'versionName\s*=\s*"(?P<version>.*?)"',
+            "support/openharmony/AppScope/app.json5": r'"versionName"\s*:\s*"(?P<version>.*?)"',
+            "support/openharmony/oh-package.json5": r'"version"\s*:\s*"(?P<version>.*?)"',
+            "support/openharmony/entry/oh-package.json5": r'"version"\s*:\s*"(?P<version>.*?)"',
+        }
+        return self._apply_file_replacements(replacements, target)
+
+    def _bump_servo_version(self, target: str) -> int:
+        print(f"\r ➤  Bumping Servo version to {target}...")
+        workspace_toml_path = path.join(self.get_top_dir(), "Cargo.toml")
+        with open(workspace_toml_path, "r") as file:
+            workspace_toml_content = file.read()
+
+        try:
+            workspace_toml_content = self._replace_workspace_version(workspace_toml_content, target)
+            workspace_toml_content = self._replace_path_versions(workspace_toml_content, target)
+        except (ValueError, RuntimeError) as error:
+            print(f"Failed to update workspace version: `{error}`", file=sys.stderr)
+            return 1
+
+        if not workspace_toml_content.endswith("\n"):
+            workspace_toml_content += "\n"
+
+        with open(workspace_toml_path, "w") as file:
+            file.write(workspace_toml_content)
+
+        print("Updated occurrences in workspace Cargo.toml.")
+
+        replacements = {
+            "ports/servoshell/platform/windows/servoshell.exe.manifest": r'assemblyIdentity[^\/>]+version="(?P<version>.*?).0\"[^\/>]*\/>',
+            "ports/servoshell/platform/macos/Info.plist": r"<key>CFBundleShortVersionString</key>\n\s*<string>(?P<version>.*?)</string>",
+        }
+        result = self._apply_file_replacements(replacements, target)
+        if result != 0:
+            return result
+
         print("\r ➤  Updating license.html...")
         # cargo about generate etc/about.hbs > resources/resource_protocol/license.html
         if shutil.which("cargo-about") is None:
@@ -665,4 +763,59 @@ class PackageCommands(CommandBase):
         except subprocess.CalledProcessError as e:
             print("Updating license.html exited with return value %d" % e.returncode)
             return e.returncode
+        return 0
+
+    @Command(
+        "release",
+        description="Bump the Aether product version, the Servo engine version, or both",
+        category="package",
+    )
+    @CommandArgument("target", nargs="?", default=None, type=str, help="Aether product version to bump to")
+    @CommandArgument("--name", default=None, type=str, help="New Aether development name")
+    @CommandArgument("--servo", default=None, type=str, help="Servo engine version to bump to")
+    @CommandArgument("--allow-dirty", action="store_true", help="Allow working directory to be dirty")
+    def bump_version(self, target: str | None, name: str | None, servo: str | None, allow_dirty: bool) -> int:
+        if target is None and servo is None:
+            print("Provide an Aether version, --servo VERSION, or both.", file=sys.stderr)
+            print("  ./mach release 0.4.0 --name gulbursk", file=sys.stderr)
+            print("  ./mach release --servo 0.10.0", file=sys.stderr)
+            print("  ./mach release 0.4.0 --name gulbursk --servo 0.10.0", file=sys.stderr)
+            return 1
+
+        for label, version in (("Aether", target), ("Servo", servo)):
+            if version is not None and not self._is_release_version(version):
+                print(f"{label} version must be X.Y.Z (got {version!r}).", file=sys.stderr)
+                return 1
+
+        if target is not None:
+            if name is None:
+                print("Provide --name with the new development name.", file=sys.stderr)
+                print("  ./mach release 0.4.0 --name gulbursk", file=sys.stderr)
+                return 1
+            if not self._is_dev_name(name):
+                print(f"Development name must be a non-empty string without quotes (got {name!r}).", file=sys.stderr)
+                return 1
+        elif name is not None:
+            print("--name is only used when bumping the Aether version.", file=sys.stderr)
+            return 1
+
+        if not allow_dirty:
+            # Check if the working directory is clean
+            status_output = check_output(["git", "status", "--porcelain"]).strip()
+            if status_output:
+                print("Working directory is dirty. Please commit or stash your changes before bumping version.")
+                print("To bypass this check, use --allow-dirty.")
+                return 1
+
+        if target is not None:
+            assert name is not None
+            result = self._bump_aether_version(target, name)
+            if result != 0:
+                return result
+
+        if servo is not None:
+            result = self._bump_servo_version(servo)
+            if result != 0:
+                return result
+
         return 0
