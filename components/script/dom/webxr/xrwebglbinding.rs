@@ -3,8 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use js::rust::HandleObject;
 use js::context::JSContext;
+use js::rust::HandleObject;
 use script_bindings::num::Finite;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 

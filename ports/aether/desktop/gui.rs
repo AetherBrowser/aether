@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 #[cfg(any(
     target_os = "windows",
@@ -68,6 +68,7 @@ use crate::desktop::icons::{
 use crate::desktop::menu::AppMenu;
 use crate::desktop::shortcuts::BrowserAction;
 use crate::desktop::webview_widget::WebViewWidget;
+use crate::desktop::window_frame::{WindowFramePainter, border_color};
 use crate::home::{AETHER_HOME_URL, BLANK_URL};
 use crate::parser::complete_com_domain;
 use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
@@ -298,6 +299,12 @@ pub struct Gui {
     /// focus, so that application focus can be re-set to the [`WebViewWidget`] once the application
     /// regains system focus.
     webview_widget_focused: bool,
+
+    /// Clips rounded corners on Linux and FreeBSD, where hiding decorations drops the Adwaita frame.
+    window_frame: Option<WindowFramePainter>,
+
+    /// Whether the current frame should clip rounded window corners.
+    clip_window_corners: Cell<bool>,
 }
 
 pub(crate) fn truncate_with_ellipsis(input: &str, max_length: usize) -> String {
@@ -523,6 +530,9 @@ impl Drop for Gui {
         self.rendering_context
             .make_current()
             .expect("Could not make window RenderingContext current");
+        if let Some(window_frame) = &self.window_frame {
+            window_frame.destroy();
+        }
         self.context.destroy();
     }
 }
@@ -575,6 +585,11 @@ impl Gui {
             apply_light_chrome_interactions(&mut style.visuals);
         });
 
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let window_frame = WindowFramePainter::new(rendering_context.glow_gl_api());
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let window_frame = None;
+
         Self {
             rendering_context,
             context,
@@ -603,6 +618,8 @@ impl Gui {
             sent_webview_accesskit_trees: Default::default(),
             pending_accesskit_updates: vec![],
             webview_widget_focused: false,
+            window_frame,
+            clip_window_corners: Cell::new(false),
         }
     }
 
@@ -989,9 +1006,10 @@ impl Gui {
                         ui.available_size(),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
+                            // Native traffic lights stay on the leading edge of the macOS titlebar.
                             #[cfg(target_os = "macos")]
                             if show_window_controls {
-                                Self::window_controls(ui, window, winit_window);
+                                ui.add_space(70.0);
                             }
 
                             let controls_width = if show_window_controls &&
@@ -1573,6 +1591,23 @@ impl Gui {
                 ctx.set_cursor_icon(cursor_for_resize(direction));
             }
 
+            let clip_window_corners = cfg!(any(target_os = "linux", target_os = "freebsd")) &&
+                !winit_window.is_maximized() &&
+                !headed_window.is_fullscreen();
+            self.clip_window_corners.set(clip_window_corners);
+            if clip_window_corners {
+                ctx.layer_painter(LayerId::new(
+                    Order::Foreground,
+                    Id::unique("window_border"),
+                ))
+                .rect_stroke(
+                    ctx.ctx().viewport_rect(),
+                    10.0,
+                    egui::Stroke::new(1.0, border_color(&ctx.global_style().visuals)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+
             window.repaint_webviews();
 
             if let Some(render_to_parent) = rendering_context.render_to_parent_callback() {
@@ -1626,6 +1661,15 @@ impl Gui {
             .parent_context()
             .prepare_for_rendering();
         self.context.paint(window);
+        if self.clip_window_corners.get() &&
+            let Some(window_frame) = &self.window_frame
+        {
+            self.rendering_context
+                .parent_context()
+                .prepare_for_rendering();
+            let size = window.inner_size();
+            window_frame.clip_corners(size.width, size.height, window.scale_factor() as f32);
+        }
         self.rendering_context.parent_context().present();
     }
 
