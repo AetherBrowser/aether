@@ -29,6 +29,24 @@ pub(crate) const LOCATION_BUTTON_SIZE: f32 = 22.0;
 /// Rounded square used to mark a toolbar button on hover and press.
 pub(crate) const TOOLBAR_BUTTON_CORNER_RADIUS: u8 = 4;
 
+/// Light chrome: hover fill of clickable icons, menus, bookmarks and caption circles.
+pub(crate) const LIGHT_CHROME_HOVER: egui::Color32 = egui::Color32::from_rgb(0xcb, 0xcb, 0xce);
+/// Light chrome: press fill of clickable icons, menus, bookmarks, tabs and caption circles.
+pub(crate) const LIGHT_CHROME_PRESS: egui::Color32 = egui::Color32::from_rgb(0xb2, 0xb2, 0xb5);
+
+/// Applies the light hover and press fills used by chrome buttons, menus and bookmarks.
+pub(crate) fn apply_light_chrome_interactions(visuals: &mut egui::Visuals) {
+    if visuals.dark_mode {
+        return;
+    }
+    visuals.widgets.hovered.weak_bg_fill = LIGHT_CHROME_HOVER;
+    visuals.widgets.hovered.bg_fill = LIGHT_CHROME_HOVER;
+    visuals.widgets.active.weak_bg_fill = LIGHT_CHROME_PRESS;
+    visuals.widgets.active.bg_fill = LIGHT_CHROME_PRESS;
+    visuals.widgets.open.weak_bg_fill = LIGHT_CHROME_HOVER;
+    visuals.widgets.open.bg_fill = LIGHT_CHROME_HOVER;
+}
+
 /// Toolbar button: icon only at rest, rounded square on hover, darker on press.
 pub(crate) fn add_toolbar_button(
     ui: &mut egui::Ui,
@@ -85,8 +103,16 @@ fn toolbar_button_fill_color(
 ) -> Option<egui::Color32> {
     match state {
         ToolbarButtonVisualState::Rest => None,
-        ToolbarButtonVisualState::Hover => Some(visuals.widgets.hovered.weak_bg_fill),
-        ToolbarButtonVisualState::Press => Some(visuals.widgets.active.weak_bg_fill),
+        ToolbarButtonVisualState::Hover => Some(if visuals.dark_mode {
+            visuals.widgets.hovered.weak_bg_fill
+        } else {
+            LIGHT_CHROME_HOVER
+        }),
+        ToolbarButtonVisualState::Press => Some(if visuals.dark_mode {
+            visuals.widgets.active.weak_bg_fill
+        } else {
+            LIGHT_CHROME_PRESS
+        }),
     }
 }
 
@@ -500,6 +526,15 @@ mod tests {
         assert_eq!(
             toolbar_button_fill_color(&visuals, ToolbarButtonVisualState::Hover),
             Some(visuals.widgets.hovered.weak_bg_fill)
+        );
+        let light = egui::Visuals::light();
+        assert_eq!(
+            toolbar_button_fill_color(&light, ToolbarButtonVisualState::Hover),
+            Some(LIGHT_CHROME_HOVER)
+        );
+        assert_eq!(
+            toolbar_button_fill_color(&light, ToolbarButtonVisualState::Press),
+            Some(LIGHT_CHROME_PRESS)
         );
     }
 
