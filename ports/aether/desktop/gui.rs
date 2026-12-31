@@ -62,8 +62,8 @@ use crate::desktop::find_bar::{
 };
 use crate::desktop::headed_window::{self, TOOLTIP_DELAY};
 use crate::desktop::icons::{
-    LOCATION_BUTTON_SIZE, NAVIGATION_CONTROL_SIZE, TOOLBAR_BUTTON_CORNER_RADIUS, ToolbarIcon,
-    ToolbarIconCache,
+    LIGHT_CHROME_HOVER, LIGHT_CHROME_PRESS, LOCATION_BUTTON_SIZE, NAVIGATION_CONTROL_SIZE,
+    TOOLBAR_BUTTON_CORNER_RADIUS, ToolbarIcon, ToolbarIconCache, apply_light_chrome_interactions,
 };
 use crate::desktop::menu::AppMenu;
 use crate::desktop::shortcuts::BrowserAction;
@@ -115,6 +115,86 @@ const LOCATION_TEXT_MARGIN: egui::Margin = egui::Margin {
 /// The egui id of the location bar.
 fn location_id() -> Id {
     Id::unique("location_input")
+}
+
+/// Light chrome: tab strip.
+const LIGHT_TAB_STRIP: egui::Color32 = egui::Color32::from_rgb(0xeb, 0xeb, 0xed);
+/// Light chrome: toolbar and bookmarks bar.
+const LIGHT_TOOLBAR: egui::Color32 = egui::Color32::from_rgb(0xfb, 0xfb, 0xfc);
+/// Light chrome: location bar.
+const LIGHT_LOCATION_BAR: egui::Color32 = egui::Color32::from_rgb(0xee, 0xee, 0xef);
+/// Light chrome: active tab, matching the toolbar.
+const LIGHT_TAB_ACTIVE: egui::Color32 = egui::Color32::from_rgb(0xfb, 0xfb, 0xfc);
+
+fn tab_strip_fill(visuals: &egui::Visuals) -> egui::Color32 {
+    if visuals.dark_mode {
+        visuals.window_fill
+    } else {
+        LIGHT_TAB_STRIP
+    }
+}
+
+fn toolbar_fill(visuals: &egui::Visuals) -> egui::Color32 {
+    if visuals.dark_mode {
+        visuals.window_fill
+    } else {
+        LIGHT_TOOLBAR
+    }
+}
+
+fn location_bar_fill(visuals: &egui::Visuals) -> egui::Color32 {
+    if visuals.dark_mode {
+        visuals.text_edit_bg_color()
+    } else {
+        LIGHT_LOCATION_BAR
+    }
+}
+
+fn tab_active_fill(visuals: &egui::Visuals) -> egui::Color32 {
+    if visuals.dark_mode {
+        visuals.widgets.active.weak_bg_fill
+    } else {
+        LIGHT_TAB_ACTIVE
+    }
+}
+
+fn tab_hover_fill(visuals: &egui::Visuals) -> egui::Color32 {
+    if visuals.dark_mode {
+        visuals.widgets.active.weak_bg_fill
+    } else {
+        LIGHT_CHROME_HOVER
+    }
+}
+
+fn tab_press_fill(visuals: &egui::Visuals) -> egui::Color32 {
+    if visuals.dark_mode {
+        visuals.widgets.active.weak_bg_fill
+    } else {
+        LIGHT_CHROME_PRESS
+    }
+}
+
+/// Circle fill of a caption button. Circles appear on hover and press.
+fn window_control_circle_fill(
+    visuals: &egui::Visuals,
+    hovered: bool,
+    pressed: bool,
+) -> Option<egui::Color32> {
+    if !visuals.dark_mode {
+        if pressed {
+            Some(LIGHT_CHROME_PRESS)
+        } else if hovered {
+            Some(LIGHT_CHROME_HOVER)
+        } else {
+            None
+        }
+    } else if pressed {
+        Some(visuals.widgets.active.weak_bg_fill)
+    } else if hovered {
+        Some(visuals.widgets.hovered.weak_bg_fill)
+    } else {
+        None
+    }
 }
 
 /// The location bar text for `url`: empty on the new tab page, as in other browsers.
@@ -491,6 +571,9 @@ impl Gui {
                 device_pixel_override / winit_window.scale_factor() as f32
             });
         });
+        context.egui_ctx.all_styles_mut(|style| {
+            apply_light_chrome_interactions(&mut style.visuals);
+        });
 
         Self {
             rendering_context,
@@ -673,12 +756,15 @@ impl Gui {
             (_, Some(url)) => url.to_string(),
             _ => "New Tab".into(),
         };
-        let inactive_bg_color = ui.visuals().window_fill;
-        let active_bg_color = ui.visuals().widgets.active.weak_bg_fill;
+        let inactive_bg_color = tab_strip_fill(ui.visuals());
+        let active_bg_color = tab_active_fill(ui.visuals());
+        let hover_bg_color = tab_hover_fill(ui.visuals());
+        let press_bg_color = tab_press_fill(ui.visuals());
         let active = window.active_webview().map(|webview| webview.id()) == Some(webview.id());
 
         // Setup a tab frame that will contain the favicon, title and close button
         let mut tab_frame = egui::Frame::NONE.corner_radius(4).begin(ui);
+        let tab_pressed;
         {
             tab_frame.content_ui.add_space(5.0);
 
@@ -690,8 +776,12 @@ impl Gui {
             // we can make sure that both the label and close button have the same background color
             visuals.widgets.noninteractive.weak_bg_fill = inactive_bg_color;
             visuals.widgets.inactive.weak_bg_fill = inactive_bg_color;
-            visuals.widgets.hovered.weak_bg_fill = active_bg_color;
-            visuals.widgets.active.weak_bg_fill = active_bg_color;
+            visuals.widgets.hovered.weak_bg_fill = if active {
+                active_bg_color
+            } else {
+                hover_bg_color
+            };
+            visuals.widgets.active.weak_bg_fill = press_bg_color;
             visuals.selection.bg_fill = active_bg_color;
             visuals.selection.stroke.color = visuals.widgets.active.fg_stroke.color;
             visuals.widgets.hovered.fg_stroke.color = visuals.widgets.active.fg_stroke.color;
@@ -732,11 +822,18 @@ impl Gui {
             } else if !active && tab.clicked() {
                 window.activate_webview(webview.id());
             }
+            // The frame only senses hover, so the press fill comes from the inner widgets.
+            tab_pressed =
+                tab.is_pointer_button_down_on() || close_button.is_pointer_button_down_on();
         }
 
         let response = tab_frame.allocate_space(ui);
-        let fill_color = if active || response.hovered() {
+        let fill_color = if tab_pressed {
+            press_bg_color
+        } else if active {
             active_bg_color
+        } else if response.hovered() {
+            hover_bg_color
         } else {
             inactive_bg_color
         };
@@ -773,12 +870,7 @@ impl Gui {
         );
         let hovered = response.hovered();
         let pressed = response.is_pointer_button_down_on();
-        if hovered || pressed {
-            let fill = if pressed {
-                ui.visuals().widgets.active.weak_bg_fill
-            } else {
-                ui.visuals().widgets.hovered.weak_bg_fill
-            };
+        if let Some(fill) = window_control_circle_fill(ui.visuals(), hovered, pressed) {
             ui.painter()
                 .circle_filled(rect.center(), WINDOW_CONTROL_SIZE / 2.0, fill);
         }
@@ -879,14 +971,18 @@ impl Gui {
                 let active_url = window.active_webview().and_then(|webview| webview.url());
                 let shows_bookmarks_bar = bar_visibility.shows_bar(active_url.as_ref());
                 let mut location_rect = egui::Rect::NOTHING;
-                let frame = egui::Frame::default()
-                    .fill(ctx.style().visuals.window_fill)
+                let chrome_style = ctx.global_style();
+                let tabs_frame = egui::Frame::default()
+                    .fill(tab_strip_fill(&chrome_style.visuals))
+                    .inner_margin(4.0);
+                let toolbar_frame = egui::Frame::default()
+                    .fill(toolbar_fill(&chrome_style.visuals))
                     .inner_margin(4.0);
 
                 // Tabs and window buttons share the top window frame.
                 let show_window_controls = !headed_window.is_fullscreen();
                 Panel::top("tabs")
-                    .frame(frame)
+                    .frame(tabs_frame)
                     .show_separator_line(false)
                     .show(ctx, |ui| {
                     ui.allocate_ui_with_layout(
@@ -983,7 +1079,7 @@ impl Gui {
                 });
 
                 let toolbar = Panel::top("toolbar")
-                    .frame(frame)
+                    .frame(toolbar_frame)
                     .show_separator_line(!shows_bookmarks_bar);
                 let toolbar = toolbar.show(ctx, |ui| {
                     ui.allocate_ui_with_layout(
@@ -1135,6 +1231,7 @@ impl Gui {
                                             .id(location_id)
                                             .margin(LOCATION_TEXT_MARGIN)
                                             .align(egui::Align2::LEFT_CENTER)
+                                            .background_color(location_bar_fill(ui.visuals()))
                                             .hint_text("Search or enter address"),
                                     );
 
@@ -1228,7 +1325,7 @@ impl Gui {
                 let mut chrome_bottom = toolbar.response.rect.max.y;
                 if shows_bookmarks_bar {
                     let frame = egui::Frame::default()
-                        .fill(ctx.style().visuals.window_fill)
+                        .fill(toolbar_fill(&ctx.global_style().visuals))
                         .inner_margin(BOOKMARKS_BAR_MARGIN);
                     let tree = state.bookmarks_bar().tree();
                     let bookmarks_bar_panel =
@@ -1826,6 +1923,39 @@ mod tests {
                 modifiers: egui::Modifiers::default(),
             },
         ]
+    }
+
+    #[test]
+    fn light_chrome_uses_the_specified_fills() {
+        let light = egui::Visuals::light();
+        assert_eq!(tab_strip_fill(&light), LIGHT_TAB_STRIP);
+        assert_eq!(toolbar_fill(&light), LIGHT_TOOLBAR);
+        assert_eq!(location_bar_fill(&light), LIGHT_LOCATION_BAR);
+        assert_eq!(tab_active_fill(&light), LIGHT_TAB_ACTIVE);
+        assert_eq!(tab_hover_fill(&light), LIGHT_CHROME_HOVER);
+        assert_eq!(tab_press_fill(&light), LIGHT_CHROME_PRESS);
+
+        let dark = egui::Visuals::dark();
+        assert_eq!(tab_strip_fill(&dark), dark.window_fill);
+        assert_eq!(toolbar_fill(&dark), dark.window_fill);
+        assert_eq!(location_bar_fill(&dark), dark.text_edit_bg_color());
+        assert_eq!(tab_active_fill(&dark), dark.widgets.active.weak_bg_fill);
+        assert_eq!(tab_hover_fill(&dark), dark.widgets.active.weak_bg_fill);
+        assert_eq!(tab_press_fill(&dark), dark.widgets.active.weak_bg_fill);
+    }
+
+    #[test]
+    fn caption_circles_appear_on_hover_and_press() {
+        let light = egui::Visuals::light();
+        assert_eq!(window_control_circle_fill(&light, false, false), None);
+        assert_eq!(
+            window_control_circle_fill(&light, true, false),
+            Some(LIGHT_CHROME_HOVER)
+        );
+        assert_eq!(
+            window_control_circle_fill(&light, true, true),
+            Some(LIGHT_CHROME_PRESS)
+        );
     }
 
     #[test]
