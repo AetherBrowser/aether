@@ -21,10 +21,9 @@ use url::Url;
 
 use self::drag::{BarItem, Drag, DropList, DropSpot};
 pub(crate) use self::state::{BarVisibility, BarVisibilitySetting, BookmarksBarState};
+use crate::desktop::chrome::apply_chrome_interactions;
 use crate::desktop::gui::truncate_with_ellipsis;
-use crate::desktop::icons::{
-    TOOLBAR_BUTTON_CORNER_RADIUS, ToolbarIcon, ToolbarIconCache, apply_light_chrome_interactions,
-};
+use crate::desktop::icons::{TOOLBAR_BUTTON_CORNER_RADIUS, ToolbarIcon, ToolbarIconCache};
 
 /// Height of a bar item, in egui points.
 const ITEM_HEIGHT: f32 = 24.0;
@@ -422,7 +421,7 @@ fn record_click(
 
 /// The items only show a square on hover, like the toolbar buttons.
 fn remove_hover_frame(ui: &mut egui::Ui) {
-    apply_light_chrome_interactions(ui.visuals_mut());
+    apply_chrome_interactions(ui.visuals_mut());
     let widgets = &mut ui.visuals_mut().widgets;
     for visuals in [&mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
         visuals.bg_stroke = Stroke::NONE;

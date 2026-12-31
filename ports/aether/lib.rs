@@ -7,6 +7,7 @@ use cfg_if::cfg_if;
 #[cfg(test)]
 mod test;
 
+mod appearance;
 #[cfg(not(target_os = "android"))]
 mod backtrace;
 mod bookmarks;

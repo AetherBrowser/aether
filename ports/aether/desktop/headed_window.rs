@@ -202,6 +202,8 @@ pub struct HeadedWindow {
     /// The last title set on this window. We need to store this value here, as `winit::Window::title`
     /// is not supported very many platforms.
     last_title: RefCell<String>,
+    /// Last resolved light or dark theme applied to the chrome and pages.
+    last_theme: Cell<Option<Theme>>,
     /// The current set of open dialogs.
     dialogs: RefCell<HashMap<WebViewId, Vec<Dialog>>>,
     /// The [`EmbedderControlId`] of the currently showing [`InputMethod`] interfaces,
@@ -347,6 +349,7 @@ impl HeadedWindow {
             pending_keyboard_events: Default::default(),
             rendering_context,
             last_title: RefCell::new(String::from(INITIAL_WINDOW_TITLE)),
+            last_theme: Cell::new(None),
             dialogs: Default::default(),
             visible_input_method: Default::default(),
             last_mouse_position: Default::default(),
@@ -362,6 +365,29 @@ impl HeadedWindow {
 
     pub(crate) fn winit_window(&self) -> &winit::window::Window {
         &self.winit_window
+    }
+
+    /// Applies the appearance preference to the window, chrome and pages.
+    fn sync_theme(&self, window: &ServoShellWindow) {
+        match crate::appearance::theme_preference() {
+            crate::appearance::ThemePreference::System => self.winit_window.set_theme(None),
+            crate::appearance::ThemePreference::Light => {
+                self.winit_window
+                    .set_theme(Some(winit::window::Theme::Light));
+            },
+            crate::appearance::ThemePreference::Dark => {
+                self.winit_window
+                    .set_theme(Some(winit::window::Theme::Dark));
+            },
+        }
+        let theme = self.theme();
+        if self.last_theme.get() == Some(theme) {
+            return;
+        }
+        self.last_theme.set(Some(theme));
+        for (_, webview) in window.webviews() {
+            webview.notify_theme_change(theme);
+        }
     }
 
     fn set_winit_window_cursor(&self, cursor: impl Into<WinitCursor>) {
@@ -858,6 +884,7 @@ impl HeadedWindow {
                     self.apply_cursor(event_loop);
                     self.cursor_updated.set(false);
                 }
+                self.sync_theme(&window);
                 gui.update(&state, &window, self);
                 gui.paint(&self.winit_window);
             }
@@ -1099,11 +1126,8 @@ impl HeadedWindow {
                 WindowEvent::CloseRequested => {
                     window.schedule_close();
                 },
-                WindowEvent::ThemeChanged(theme) => {
-                    webview.notify_theme_change(match theme {
-                        winit::window::Theme::Light => Theme::Light,
-                        winit::window::Theme::Dark => Theme::Dark,
-                    });
+                WindowEvent::ThemeChanged(_) => {
+                    self.winit_window.request_redraw();
                 },
                 WindowEvent::Ime(ime) => match ime {
                     Ime::Enabled => {},
@@ -1477,10 +1501,7 @@ impl PlatformWindow for HeadedWindow {
     }
 
     fn theme(&self) -> servo::Theme {
-        match self.winit_window.theme() {
-            Some(winit::window::Theme::Dark) => servo::Theme::Dark,
-            Some(winit::window::Theme::Light) | None => servo::Theme::Light,
-        }
+        crate::appearance::resolved_theme(self.winit_window.theme())
     }
 
     fn maximize(&self, _webview: &WebView) {

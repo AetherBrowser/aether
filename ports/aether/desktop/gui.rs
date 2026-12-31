@@ -56,14 +56,18 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::{ResizeDirection, Window};
 
 use crate::desktop::bookmarks_bar::{BookmarksBar, BookmarksBarAction};
+use crate::desktop::chrome::{
+    apply_chrome_interactions, chrome_hover_fill, chrome_press_fill, location_bar_fill,
+    tab_active_fill, tab_hover_fill, tab_press_fill, tab_strip_fill, toolbar_fill,
+};
 use crate::desktop::event_loop::AppEvent;
 use crate::desktop::find_bar::{
     FindBar, FindBarCommand, find_script, parse_find_count, step_match,
 };
 use crate::desktop::headed_window::{self, TOOLTIP_DELAY};
 use crate::desktop::icons::{
-    LIGHT_CHROME_HOVER, LIGHT_CHROME_PRESS, LOCATION_BUTTON_SIZE, NAVIGATION_CONTROL_SIZE,
-    TOOLBAR_BUTTON_CORNER_RADIUS, ToolbarIcon, ToolbarIconCache, apply_light_chrome_interactions,
+    LOCATION_BUTTON_SIZE, NAVIGATION_CONTROL_SIZE, TOOLBAR_BUTTON_CORNER_RADIUS, ToolbarIcon,
+    ToolbarIconCache,
 };
 use crate::desktop::menu::AppMenu;
 use crate::desktop::shortcuts::BrowserAction;
@@ -117,81 +121,16 @@ fn location_id() -> Id {
     Id::unique("location_input")
 }
 
-/// Light chrome: tab strip.
-const LIGHT_TAB_STRIP: egui::Color32 = egui::Color32::from_rgb(0xeb, 0xeb, 0xed);
-/// Light chrome: toolbar and bookmarks bar.
-const LIGHT_TOOLBAR: egui::Color32 = egui::Color32::from_rgb(0xfb, 0xfb, 0xfc);
-/// Light chrome: location bar.
-const LIGHT_LOCATION_BAR: egui::Color32 = egui::Color32::from_rgb(0xee, 0xee, 0xef);
-/// Light chrome: active tab, matching the toolbar.
-const LIGHT_TAB_ACTIVE: egui::Color32 = egui::Color32::from_rgb(0xfb, 0xfb, 0xfc);
-
-fn tab_strip_fill(visuals: &egui::Visuals) -> egui::Color32 {
-    if visuals.dark_mode {
-        visuals.window_fill
-    } else {
-        LIGHT_TAB_STRIP
-    }
-}
-
-fn toolbar_fill(visuals: &egui::Visuals) -> egui::Color32 {
-    if visuals.dark_mode {
-        visuals.window_fill
-    } else {
-        LIGHT_TOOLBAR
-    }
-}
-
-fn location_bar_fill(visuals: &egui::Visuals) -> egui::Color32 {
-    if visuals.dark_mode {
-        visuals.text_edit_bg_color()
-    } else {
-        LIGHT_LOCATION_BAR
-    }
-}
-
-fn tab_active_fill(visuals: &egui::Visuals) -> egui::Color32 {
-    if visuals.dark_mode {
-        visuals.widgets.active.weak_bg_fill
-    } else {
-        LIGHT_TAB_ACTIVE
-    }
-}
-
-fn tab_hover_fill(visuals: &egui::Visuals) -> egui::Color32 {
-    if visuals.dark_mode {
-        visuals.widgets.active.weak_bg_fill
-    } else {
-        LIGHT_CHROME_HOVER
-    }
-}
-
-fn tab_press_fill(visuals: &egui::Visuals) -> egui::Color32 {
-    if visuals.dark_mode {
-        visuals.widgets.active.weak_bg_fill
-    } else {
-        LIGHT_CHROME_PRESS
-    }
-}
-
 /// Circle fill of a caption button. Circles appear on hover and press.
 fn window_control_circle_fill(
     visuals: &egui::Visuals,
     hovered: bool,
     pressed: bool,
 ) -> Option<egui::Color32> {
-    if !visuals.dark_mode {
-        if pressed {
-            Some(LIGHT_CHROME_PRESS)
-        } else if hovered {
-            Some(LIGHT_CHROME_HOVER)
-        } else {
-            None
-        }
-    } else if pressed {
-        Some(visuals.widgets.active.weak_bg_fill)
+    if pressed {
+        Some(chrome_press_fill(visuals))
     } else if hovered {
-        Some(visuals.widgets.hovered.weak_bg_fill)
+        Some(chrome_hover_fill(visuals))
     } else {
         None
     }
@@ -560,8 +499,7 @@ impl Gui {
             // shortcuts as they don't work well with servoshell's `device-pixel-ratio` CLI argument.
             options.zoom_with_keyboard = false;
 
-            // On platforms where winit fails to obtain a system theme, fall back to a light theme
-            // since it is the more common default.
+            // Used only until the first frame applies the resolved appearance theme.
             options.fallback_theme = egui::Theme::Light;
 
             // Set the zoom before the first frame. egui otherwise uses a 10000² placeholder
@@ -572,7 +510,7 @@ impl Gui {
             });
         });
         context.egui_ctx.all_styles_mut(|style| {
-            apply_light_chrome_interactions(&mut style.visuals);
+            apply_chrome_interactions(&mut style.visuals);
         });
 
         Self {
@@ -960,6 +898,10 @@ impl Gui {
 
         let winit_window = headed_window.winit_window();
         context.run(winit_window, |ctx| {
+            ctx.set_theme(match crate::appearance::resolved_theme(winit_window.theme()) {
+                servo::Theme::Dark => egui::ThemePreference::Dark,
+                servo::Theme::Light => egui::ThemePreference::Light,
+            });
             load_pending_favicons(ctx, window, favicon_textures);
 
             // TODO: While in fullscreen add some way to mitigate the increased phishing risk
@@ -1926,35 +1868,16 @@ mod tests {
     }
 
     #[test]
-    fn light_chrome_uses_the_specified_fills() {
-        let light = egui::Visuals::light();
-        assert_eq!(tab_strip_fill(&light), LIGHT_TAB_STRIP);
-        assert_eq!(toolbar_fill(&light), LIGHT_TOOLBAR);
-        assert_eq!(location_bar_fill(&light), LIGHT_LOCATION_BAR);
-        assert_eq!(tab_active_fill(&light), LIGHT_TAB_ACTIVE);
-        assert_eq!(tab_hover_fill(&light), LIGHT_CHROME_HOVER);
-        assert_eq!(tab_press_fill(&light), LIGHT_CHROME_PRESS);
-
-        let dark = egui::Visuals::dark();
-        assert_eq!(tab_strip_fill(&dark), dark.window_fill);
-        assert_eq!(toolbar_fill(&dark), dark.window_fill);
-        assert_eq!(location_bar_fill(&dark), dark.text_edit_bg_color());
-        assert_eq!(tab_active_fill(&dark), dark.widgets.active.weak_bg_fill);
-        assert_eq!(tab_hover_fill(&dark), dark.widgets.active.weak_bg_fill);
-        assert_eq!(tab_press_fill(&dark), dark.widgets.active.weak_bg_fill);
-    }
-
-    #[test]
     fn caption_circles_appear_on_hover_and_press() {
         let light = egui::Visuals::light();
         assert_eq!(window_control_circle_fill(&light, false, false), None);
         assert_eq!(
             window_control_circle_fill(&light, true, false),
-            Some(LIGHT_CHROME_HOVER)
+            Some(chrome_hover_fill(&light))
         );
         assert_eq!(
             window_control_circle_fill(&light, true, true),
-            Some(LIGHT_CHROME_PRESS)
+            Some(chrome_press_fill(&light))
         );
     }
 

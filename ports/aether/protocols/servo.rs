@@ -16,6 +16,7 @@
 //! - about:downloads
 //! - about:settings
 //! - about:home
+//! - about:appearance
 //! - about:about
 //! - about:search-engines
 //! - about:content-filter
@@ -112,6 +113,16 @@ impl ProtocolHandler for ServoProtocolHandler {
                     return forbidden_response();
                 }
                 json_response(request, crate::home::handle_home_request(url.query()))
+            },
+
+            "appearance" => {
+                if !internal_json_request_is_allowed(request, url.query()) {
+                    return forbidden_response();
+                }
+                json_response(
+                    request,
+                    crate::appearance::handle_appearance_request(url.query()),
+                )
             },
 
             "about" => {

@@ -91,6 +91,13 @@ impl App {
             self.servoshell_preferences.config_directory.clone(),
             self.servoshell_preferences.home_settings.clone(),
         );
+        crate::appearance::install_appearance_settings(
+            self.servoshell_preferences.config_directory.clone(),
+            crate::appearance::load_appearance_settings(
+                self.servoshell_preferences.config_directory.as_deref(),
+            ),
+        );
+        crate::appearance::set_appearance_waker(self.waker.clone());
         let (content_filter, content_filter_page) =
             crate::content_filter::open_content_filter(self.opts.storage_directory.clone());
         let (places, history_page) = open_places(&self.opts, self.waker.clone());
@@ -286,7 +293,11 @@ impl ApplicationHandler<AppEvent> for App {
         };
 
         match app_event {
-            AppEvent::Waker => (),
+            AppEvent::Waker => {
+                for window in state.windows().iter() {
+                    window.set_needs_repaint();
+                }
+            },
             AppEvent::Accessibility(ref event) => {
                 if let Some(window) =
                     state.window(ServoShellWindowId::from(u64::from(event.window_id))) &&
