@@ -42,13 +42,15 @@
       #search-error,
       #home-error,
       #homepage-url-error,
-      #network-error {
+      #network-error,
+      #appearance-error {
         margin: 0;
         color: var(--error);
       }
 
       #home-error:empty,
-      #search-error:empty {
+      #search-error:empty,
+      #appearance-error:empty {
         display: none;
       }
 
@@ -240,8 +242,17 @@
         <section class="card" id="download" hidden>
           <h2>Downloads</h2>
         </section>
-        <section class="card" id="appearance" hidden>
+        <section id="appearance" hidden>
           <h2>Appearance</h2>
+          <p id="appearance-error" role="alert"></p>
+          <div class="card">
+            <label for="theme">Theme</label>
+            <select id="theme">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </div>
         </section>
         <section id="about" hidden>
           <h2>About</h2>
@@ -353,6 +364,31 @@
       const showLogo = document.getElementById("show-logo");
       const homeError = document.getElementById("home-error");
       const homePane = document.getElementById("home");
+      const appearancePane = document.getElementById("appearance");
+      const appearanceError = document.getElementById("appearance-error");
+      const themeSelect = document.getElementById("theme");
+
+      async function applyAppearance(query) {
+        const url = query ? "about:appearance?" + query : "about:appearance";
+        try {
+          const response = await fetch(url);
+          const data = await response.json();
+          if (data.error) {
+            appearanceError.textContent = data.error;
+            return;
+          }
+          appearanceError.textContent = "";
+          if (data.theme) {
+            themeSelect.value = data.theme;
+          }
+        } catch (error) {
+          appearanceError.textContent = "Could not update appearance settings.";
+        }
+      }
+
+      themeSelect.addEventListener("change", () => {
+        applyAppearance("theme=" + encodeURIComponent(themeSelect.value));
+      });
 
       function renderHome(data) {
         newWindows.value = data.newWindows;
@@ -728,6 +764,10 @@
         if (current === "network" && networkPane.dataset.loaded !== "1") {
           networkPane.dataset.loaded = "1";
           loadNetwork();
+        }
+        if (current === "appearance" && appearancePane.dataset.loaded !== "1") {
+          appearancePane.dataset.loaded = "1";
+          applyAppearance();
         }
         if (
           current === "about" &&
