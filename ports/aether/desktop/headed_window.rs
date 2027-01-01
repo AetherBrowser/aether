@@ -242,7 +242,7 @@ impl HeadedWindow {
         event_loop_proxy: EventLoopProxy<AppEvent>,
         initial_url: Url,
     ) -> Rc<Self> {
-        // Tabs and window buttons share the native window header.
+        // Tabs and window buttons share the top window frame.
         let inner_size = servoshell_preferences.initial_window_size;
         let window_attr = winit::window::Window::default_attributes()
             .with_title(INITIAL_WINDOW_TITLE.to_string())
@@ -271,13 +271,10 @@ impl HeadedWindow {
                 .with_has_shadow(true)
         };
 
-        // Wayland keeps the Adwaita frame with the titlebar hidden so the tabs sit
-        // in the header. X11 has no Adwaita CSD, so the window is undecorated.
+        // Linux hides the native titlebar so the tabs sit in the header.
+        // The top corners are clipped to match Firefox and Chrome.
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        let window_attr = {
-            let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-            window_attr.with_decorations(wayland).with_transparent(true)
-        };
+        let window_attr = window_attr.with_decorations(false).with_transparent(true);
 
         // Windows hides the native titlebar so the tabs sit in the header.
         // DWM still draws the system shadow, rounded corners and accent border.

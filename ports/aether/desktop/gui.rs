@@ -1009,7 +1009,7 @@ impl Gui {
                     .fill(toolbar_fill(&chrome_style.visuals))
                     .inner_margin(4.0);
 
-                // Tabs and window buttons share the native window header.
+                // Tabs and window buttons share the top window frame.
                 let show_window_controls = !headed_window.is_fullscreen();
                 Panel::top("tabs")
                     .frame(tabs_frame)
