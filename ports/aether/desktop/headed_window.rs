@@ -39,6 +39,10 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{Key as LogicalKey, ModifiersState, NamedKey as WinitNamedKey};
 #[cfg(target_os = "linux")]
 use winit::platform::wayland::WindowAttributesExtWayland;
+#[cfg(target_os = "windows")]
+use winit::platform::windows::{
+    Color as WindowsColor, CornerPreference, WindowAttributesExtWindows,
+};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use winit::window::Icon;
 use winit::window::{Cursor as WinitCursor, CursorIcon, CustomCursor, ResizeDirection};
@@ -242,8 +246,6 @@ impl HeadedWindow {
         let inner_size = servoshell_preferences.initial_window_size;
         let window_attr = winit::window::Window::default_attributes()
             .with_title(INITIAL_WINDOW_TITLE.to_string())
-            .with_decorations(false)
-            .with_transparent(true)
             .with_inner_size(LogicalSize::new(inner_size.width, inner_size.height))
             .with_min_inner_size(LogicalSize::new(
                 MIN_WINDOW_INNER_SIZE.width,
@@ -256,6 +258,33 @@ impl HeadedWindow {
         // Set a name so it can be pinned to taskbars in Linux.
         #[cfg(target_os = "linux")]
         let window_attr = window_attr.with_name("org.servo.Servo", "Servo");
+
+        // macOS keeps the native frame: rounded corners, shadow and traffic lights.
+        #[cfg(target_os = "macos")]
+        let window_attr = {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            window_attr
+                .with_decorations(true)
+                .with_titlebar_transparent(true)
+                .with_title_hidden(true)
+                .with_fullsize_content_view(true)
+                .with_has_shadow(true)
+        };
+
+        // Linux hides the native titlebar so the tabs sit in the header.
+        // The top corners are clipped to match Firefox and Chrome.
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let window_attr = window_attr.with_decorations(false).with_transparent(true);
+
+        // Windows hides the native titlebar so the tabs sit in the header.
+        // DWM still draws the system shadow, rounded corners and accent border.
+        #[cfg(target_os = "windows")]
+        let window_attr = window_attr
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_undecorated_shadow(true)
+            .with_corner_preference(CornerPreference::Round)
+            .with_border_color(Some(WindowsColor::SYSTEM_DEFAULT));
 
         #[allow(deprecated)]
         let winit_window = event_loop
@@ -1199,7 +1228,13 @@ impl HeadedWindow {
 
     /// Edge or corner that can resize the undecorated window at the current pointer.
     pub(crate) fn client_resize_direction(&self) -> Option<ResizeDirection> {
-        if self.fullscreen.get() || self.winit_window.is_maximized() {
+        if !cfg!(any(
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "freebsd"
+        )) || self.fullscreen.get() ||
+            self.winit_window.is_maximized()
+        {
             return None;
         }
         let position = self.last_mouse_position.get()?;
