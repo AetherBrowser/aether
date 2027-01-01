@@ -2,19 +2,29 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Linux/FreeBSD client frame. GNOME draws this through the Adwaita decorations.
+//! Linux window shape. Firefox and Chrome round the two top corners and leave the bottom square.
 
 use std::sync::Arc;
 
 use glow::HasContext as _;
 
-const RADIUS: f32 = 10.0;
+/// Matches the Adwaita / GTK titlebar radius used on GNOME.
+pub(crate) const RADIUS: f32 = 10.0;
 
 pub(crate) fn border_color(visuals: &egui::Visuals) -> egui::Color32 {
     if visuals.dark_mode {
         egui::Color32::from_rgb(0x3a, 0x3a, 0x3a)
     } else {
         egui::Color32::from_rgb(0xdc, 0xdc, 0xdc)
+    }
+}
+
+pub(crate) fn top_corner_radius() -> egui::CornerRadius {
+    egui::CornerRadius {
+        nw: RADIUS as u8,
+        ne: RADIUS as u8,
+        sw: 0,
+        se: 0,
     }
 }
 
@@ -29,7 +39,8 @@ impl WindowFramePainter {
 
     pub(crate) fn destroy(&self) {}
 
-    pub(crate) fn clip_corners(&self, width: u32, height: u32, scale: f32) {
+    /// Clear the pixels outside the two top corner arcs. Bottom corners stay square.
+    pub(crate) fn clip_top_corners(&self, width: u32, height: u32, scale: f32) {
         let radius = (RADIUS * scale)
             .round()
             .min(width as f32 / 2.0)
@@ -69,19 +80,12 @@ impl WindowFramePainter {
 
                 // glScissor origin is the bottom-left of the framebuffer.
                 let top = height - 1 - row;
-                let bottom = row;
                 self.clear_span(0, top, outside);
                 self.clear_span(width - outside, top, outside);
-                self.clear_span(0, bottom, outside);
-                self.clear_span(width - outside, bottom, outside);
             }
 
             self.gl.disable(glow::SCISSOR_TEST);
             self.gl.enable(glow::BLEND);
-
-            if std::env::var_os("AETHER_DUMP_CORNER").is_some() {
-                dump_corner(&self.gl, width, height);
-            }
         }
     }
 
@@ -90,38 +94,5 @@ impl WindowFramePainter {
             self.gl.scissor(x, y, width, 1);
             self.gl.clear(glow::COLOR_BUFFER_BIT);
         }
-    }
-}
-
-fn dump_corner(gl: &glow::Context, width: i32, height: i32) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static DUMPED: AtomicBool = AtomicBool::new(false);
-    if DUMPED.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    let size = 48.min(width).min(height);
-    let mut pixels = vec![0u8; (size * size * 4) as usize];
-    unsafe {
-        gl.read_pixels(
-            width - size,
-            height - size,
-            size,
-            size,
-            glow::RGBA,
-            glow::UNSIGNED_BYTE,
-            glow::PixelPackData::Slice(Some(&mut pixels)),
-        );
-    }
-    // read_pixels origin is bottom-left; flip so the saved image is top-down.
-    let mut flipped = vec![0u8; pixels.len()];
-    let stride = (size * 4) as usize;
-    for row in 0..size as usize {
-        let src = (size as usize - 1 - row) * stride;
-        let dst = row * stride;
-        flipped[dst..dst + stride].copy_from_slice(&pixels[src..src + stride]);
-    }
-    if let Some(image) = image::RgbaImage::from_raw(size as u32, size as u32, flipped) {
-        let _ = image.save("/tmp/aether-corner.png");
-        eprintln!("dumped /tmp/aether-corner.png");
     }
 }

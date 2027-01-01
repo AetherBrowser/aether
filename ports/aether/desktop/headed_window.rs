@@ -242,7 +242,7 @@ impl HeadedWindow {
         event_loop_proxy: EventLoopProxy<AppEvent>,
         initial_url: Url,
     ) -> Rc<Self> {
-        // Tabs and window buttons share the top window frame.
+        // Tabs and window buttons share the native window header.
         let inner_size = servoshell_preferences.initial_window_size;
         let window_attr = winit::window::Window::default_attributes()
             .with_title(INITIAL_WINDOW_TITLE.to_string())
@@ -259,7 +259,7 @@ impl HeadedWindow {
         #[cfg(target_os = "linux")]
         let window_attr = window_attr.with_name("org.servo.Servo", "Servo");
 
-        // macOS keeps native decorations: rounded corners, shadow and traffic lights.
+        // macOS keeps the native frame: rounded corners, shadow and traffic lights.
         #[cfg(target_os = "macos")]
         let window_attr = {
             use winit::platform::macos::WindowAttributesExtMacOS;
@@ -271,13 +271,20 @@ impl HeadedWindow {
                 .with_has_shadow(true)
         };
 
-        // Other platforms hide the native titlebar so the tabs can sit in the header.
-        #[cfg(not(target_os = "macos"))]
-        let window_attr = window_attr.with_decorations(false).with_transparent(true);
+        // Wayland keeps the Adwaita frame with the titlebar hidden so the tabs sit
+        // in the header. X11 has no Adwaita CSD, so the window is undecorated.
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let window_attr = {
+            let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+            window_attr.with_decorations(wayland).with_transparent(true)
+        };
 
-        // Undecorated Windows windows keep the DWM shadow, rounded corners and accent border.
+        // Windows hides the native titlebar so the tabs sit in the header.
+        // DWM still draws the system shadow, rounded corners and accent border.
         #[cfg(target_os = "windows")]
         let window_attr = window_attr
+            .with_decorations(false)
+            .with_transparent(true)
             .with_undecorated_shadow(true)
             .with_corner_preference(CornerPreference::Round)
             .with_border_color(Some(WindowsColor::SYSTEM_DEFAULT));
@@ -1224,7 +1231,13 @@ impl HeadedWindow {
 
     /// Edge or corner that can resize the undecorated window at the current pointer.
     pub(crate) fn client_resize_direction(&self) -> Option<ResizeDirection> {
-        if cfg!(target_os = "macos") || self.fullscreen.get() || self.winit_window.is_maximized() {
+        if !cfg!(any(
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "freebsd"
+        )) || self.fullscreen.get() ||
+            self.winit_window.is_maximized()
+        {
             return None;
         }
         let position = self.last_mouse_position.get()?;

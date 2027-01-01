@@ -68,7 +68,8 @@ use crate::desktop::icons::{
 use crate::desktop::menu::AppMenu;
 use crate::desktop::shortcuts::BrowserAction;
 use crate::desktop::webview_widget::WebViewWidget;
-use crate::desktop::window_frame::{WindowFramePainter, border_color};
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use crate::desktop::window_frame::{self, WindowFramePainter};
 use crate::home::{AETHER_HOME_URL, BLANK_URL};
 use crate::parser::complete_com_domain;
 use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
@@ -94,12 +95,15 @@ pub(crate) const LOCATION_CORNER_RADIUS: u8 =
 const BOOKMARKS_BAR_MARGIN: egui::Margin = egui::Margin::symmetric(4, 2);
 
 /// Size of a window button in the titlebar, matching the native caption controls.
+#[cfg(not(target_os = "macos"))]
 const WINDOW_CONTROL_SIZE: f32 = 24.0;
 
 /// Space between the close button and the right edge of the window frame.
+#[cfg(not(target_os = "macos"))]
 const WINDOW_CONTROLS_RIGHT_MARGIN: f32 = 8.0;
 
 /// Three window controls: minimize, maximize, close, plus the right margin.
+#[cfg(not(target_os = "macos"))]
 const WINDOW_CONTROLS_WIDTH: f32 = WINDOW_CONTROL_SIZE * 3.0 + 8.0 + WINDOW_CONTROLS_RIGHT_MARGIN;
 
 /// Empty titlebar space kept so the window can still be dragged when many tabs are open.
@@ -176,6 +180,7 @@ fn tab_press_fill(visuals: &egui::Visuals) -> egui::Color32 {
 }
 
 /// Circle fill of a caption button. Circles appear on hover and press.
+#[cfg(not(target_os = "macos"))]
 fn window_control_circle_fill(
     visuals: &egui::Visuals,
     hovered: bool,
@@ -300,10 +305,12 @@ pub struct Gui {
     /// regains system focus.
     webview_widget_focused: bool,
 
-    /// Clips rounded corners on Linux and FreeBSD, where hiding decorations drops the Adwaita frame.
+    /// Clips the two top window corners on Linux, matching Firefox and Chrome.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     window_frame: Option<WindowFramePainter>,
 
-    /// Whether the current frame should clip rounded window corners.
+    /// Whether the current frame should clip the top window corners.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     clip_window_corners: Cell<bool>,
 }
 
@@ -442,6 +449,7 @@ fn pointer_hits_browser_chrome(
 }
 
 /// A caption button in the window frame.
+#[cfg(not(target_os = "macos"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WindowControl {
     Minimize,
@@ -450,6 +458,7 @@ enum WindowControl {
     Close,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl WindowControl {
     fn label(self) -> &'static str {
         match self {
@@ -474,6 +483,7 @@ fn cursor_for_resize(direction: ResizeDirection) -> egui::CursorIcon {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn paint_window_control_icon(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -530,6 +540,7 @@ impl Drop for Gui {
         self.rendering_context
             .make_current()
             .expect("Could not make window RenderingContext current");
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let Some(window_frame) = &self.window_frame {
             window_frame.destroy();
         }
@@ -587,8 +598,6 @@ impl Gui {
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let window_frame = WindowFramePainter::new(rendering_context.glow_gl_api());
-        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-        let window_frame = None;
 
         Self {
             rendering_context,
@@ -618,7 +627,9 @@ impl Gui {
             sent_webview_accesskit_trees: Default::default(),
             pending_accesskit_updates: vec![],
             webview_widget_focused: false,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             window_frame,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             clip_window_corners: Cell::new(false),
         }
     }
@@ -859,6 +870,7 @@ impl Gui {
     }
 
     /// Minimize, maximize and close, on the same row as the tabs.
+    #[cfg(not(target_os = "macos"))]
     fn window_controls(ui: &mut egui::Ui, window: &ServoShellWindow, winit_window: &Window) {
         ui.spacing_mut().item_spacing.x = 2.0;
         ui.add_space(4.0);
@@ -880,6 +892,7 @@ impl Gui {
         ui.add_space(WINDOW_CONTROLS_RIGHT_MARGIN);
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn window_control_button(ui: &mut egui::Ui, control: WindowControl) -> egui::Response {
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(WINDOW_CONTROL_SIZE, WINDOW_CONTROL_SIZE),
@@ -996,7 +1009,7 @@ impl Gui {
                     .fill(toolbar_fill(&chrome_style.visuals))
                     .inner_margin(4.0);
 
-                // Tabs and window buttons share the top window frame.
+                // Tabs and window buttons share the native window header.
                 let show_window_controls = !headed_window.is_fullscreen();
                 Panel::top("tabs")
                     .frame(tabs_frame)
@@ -1012,12 +1025,19 @@ impl Gui {
                                 ui.add_space(70.0);
                             }
 
-                            let controls_width = if show_window_controls &&
-                                !cfg!(target_os = "macos")
-                            {
-                                WINDOW_CONTROLS_WIDTH
-                            } else {
-                                0.0
+                            let controls_width = {
+                                #[cfg(not(target_os = "macos"))]
+                                {
+                                    if show_window_controls {
+                                        WINDOW_CONTROLS_WIDTH
+                                    } else {
+                                        0.0
+                                    }
+                                }
+                                #[cfg(target_os = "macos")]
+                                {
+                                    0.0
+                                }
                             };
                             let tabs_width = (ui.available_width() -
                                 controls_width -
@@ -1591,21 +1611,26 @@ impl Gui {
                 ctx.set_cursor_icon(cursor_for_resize(direction));
             }
 
-            let clip_window_corners = cfg!(any(target_os = "linux", target_os = "freebsd")) &&
-                !winit_window.is_maximized() &&
-                !headed_window.is_fullscreen();
-            self.clip_window_corners.set(clip_window_corners);
-            if clip_window_corners {
-                ctx.layer_painter(LayerId::new(
-                    Order::Foreground,
-                    Id::unique("window_border"),
-                ))
-                .rect_stroke(
-                    ctx.ctx().viewport_rect(),
-                    10.0,
-                    egui::Stroke::new(1.0, border_color(&ctx.global_style().visuals)),
-                    egui::StrokeKind::Inside,
-                );
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            {
+                let clip_window_corners =
+                    !winit_window.is_maximized() && !headed_window.is_fullscreen();
+                self.clip_window_corners.set(clip_window_corners);
+                if clip_window_corners {
+                    ctx.layer_painter(LayerId::new(
+                        Order::Foreground,
+                        Id::unique("window_border"),
+                    ))
+                    .rect_stroke(
+                        ctx.ctx().viewport_rect(),
+                        window_frame::top_corner_radius(),
+                        egui::Stroke::new(
+                            1.0,
+                            window_frame::border_color(&ctx.global_style().visuals),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                }
             }
 
             window.repaint_webviews();
@@ -1661,6 +1686,7 @@ impl Gui {
             .parent_context()
             .prepare_for_rendering();
         self.context.paint(window);
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if self.clip_window_corners.get() &&
             let Some(window_frame) = &self.window_frame
         {
@@ -1668,7 +1694,7 @@ impl Gui {
                 .parent_context()
                 .prepare_for_rendering();
             let size = window.inner_size();
-            window_frame.clip_corners(size.width, size.height, window.scale_factor() as f32);
+            window_frame.clip_top_corners(size.width, size.height, window.scale_factor() as f32);
         }
         self.rendering_context.parent_context().present();
     }
@@ -1988,6 +2014,7 @@ mod tests {
         assert_eq!(tab_press_fill(&dark), dark.widgets.active.weak_bg_fill);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn caption_circles_appear_on_hover_and_press() {
         let light = egui::Visuals::light();

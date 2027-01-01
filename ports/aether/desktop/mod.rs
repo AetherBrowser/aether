@@ -25,4 +25,5 @@ mod tracing;
 mod webview_widget;
 #[cfg(feature = "webxr")]
 mod webxr;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod window_frame;
