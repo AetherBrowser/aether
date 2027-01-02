@@ -213,7 +213,14 @@ fn get_preferences(prefs_files: &[PathBuf], config_dir: &Option<PathBuf>) -> Pre
             }
         };
 
-    let mut preferences = Preferences::default();
+    let mut preferences = Preferences {
+        dom_pdf_viewer_module: if cfg!(any(target_os = "android", target_env = "ohos")) {
+            String::new()
+        } else {
+            "resource:///pdf/viewer.mjs".into()
+        },
+        ..Default::default()
+    };
     apply_preferences(&mut preferences, user_prefs_hash);
     for pref_file_path in prefs_files.iter() {
         apply_preferences(&mut preferences, read_prefs_file(pref_file_path))

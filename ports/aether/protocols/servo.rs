@@ -265,7 +265,7 @@ fn page_response(
     })
 }
 
-fn forbidden_response() -> Pin<Box<dyn Future<Output = Response> + Send>> {
+pub(super) fn forbidden_response() -> Pin<Box<dyn Future<Output = Response> + Send>> {
     Box::pin(std::future::ready(Response::network_error(
         NetworkError::ResourceLoadError("Forbidden".to_owned()),
     )))
