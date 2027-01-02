@@ -85,3 +85,6 @@ tests/wpt/meta/MANIFEST.json
 tests/wpt/webgpu/meta/MANIFEST.json
 tests/wpt/webgl/meta/MANIFEST.json
 tests/wpt/mozilla/meta/MANIFEST.json
+
+# pdf.js, installed by python/servo/pdfjs.py
+resources/resource_protocol/pdfjs/

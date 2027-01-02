@@ -129,3 +129,17 @@ updates:
     # default timezone is UTC
     # CI is usually busiest during european daytime.
     timezone: "Europe/Berlin"
+- package-ecosystem: npm
+  # pdf.js, for the PDF viewer.
+  directory: "/third_party/pdfjs"
+  schedule:
+    interval: "cron"
+    cronjob: "0 01 * * SAT"  # saturday at 1am
+    # default timezone is UTC
+    # CI is usually busiest during european daytime.
+    timezone: "Europe/Berlin"
+  cooldown:
+    default-days: 7
+    include: ["*"]
+  allow:
+  - dependency-type: direct

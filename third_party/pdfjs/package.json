@@ -1,0 +1,8 @@
+{
+  "name": "aether-pdfjs",
+  "description": "The pdf.js version of the PDF viewer, installed by python/servo/pdfjs.py and updated by Dependabot.",
+  "private": true,
+  "dependencies": {
+    "pdfjs-dist": "6.5.438"
+  }
+}

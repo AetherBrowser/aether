@@ -36,6 +36,7 @@ import servo.platform
 import servo.util as util
 from python.servo.platform.build_target import SanitizerKind
 from python.servo.util import get_target_dir
+from servo.pdfjs import ensure_pdfjs
 from servo.platform.build_target import AndroidTarget, BuildPort, BuildTarget, OpenHarmonyTarget
 from servo.util import get_default_cache_dir
 
@@ -950,6 +951,8 @@ class CommandBase(object):
             return
 
         servo.platform.get().passive_bootstrap()
+        if not isinstance(self.target, (AndroidTarget, OpenHarmonyTarget)):
+            ensure_pdfjs(self.context.topdir)
         self.context.bootstrapped = True
 
         # Toolchain installation is handled automatically for non cross compilation builds.
