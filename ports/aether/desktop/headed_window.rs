@@ -8,7 +8,7 @@
 #![deny(clippy::unwrap_used)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -171,6 +171,8 @@ pub struct HeadedWindow {
     gui: RefCell<Gui>,
     screen_size: Size2D<u32, DeviceIndependentPixel>,
     webview_relative_mouse_point: Cell<Point2D<f32, DevicePixel>>,
+    /// The mouse buttons pressed on the page. Until their release, the page gets all mouse events.
+    buttons_pressed_on_page: RefCell<HashSet<MouseButton>>,
     /// The inner size of the window in physical pixels which excludes OS decorations.
     /// It equals viewport size + (0, toolbar height).
     inner_size: Cell<PhysicalSize<u32>>,
@@ -331,6 +333,7 @@ impl HeadedWindow {
             gui,
             winit_window,
             webview_relative_mouse_point: Cell::new(Point2D::zero()),
+            buttons_pressed_on_page: Default::default(),
             fullscreen: Cell::new(false),
             fullscreen_from_document: Cell::new(false),
             inner_size: Cell::new(inner_size),
@@ -500,8 +503,14 @@ impl HeadedWindow {
         // `point` can be outside viewport, such as at toolbar with negative y-coordinate.
         let point = self.webview_relative_mouse_point.get();
         let webview_rect: Rect<_, _> = webview.size().into();
+        if action == ElementState::Released {
+            self.buttons_pressed_on_page.borrow_mut().remove(&button);
+        }
         if !webview_rect.contains(point) {
             return;
+        }
+        if action == ElementState::Pressed {
+            self.buttons_pressed_on_page.borrow_mut().insert(button);
         }
 
         // A primary or secondary mouse button event moves keyboard focus to the webview.
@@ -545,6 +554,9 @@ impl HeadedWindow {
     fn handle_mouse_move_event(&self, webview: &WebView, position: PhysicalPosition<f64>) {
         let mut point = winit_position_to_euclid_point(position).to_f32();
         point.y -= (self.toolbar_height() * self.hidpi_scale_factor()).0;
+        if !self.buttons_pressed_on_page.borrow().is_empty() {
+            point = nearest_point_in_page(point, webview.size());
+        }
 
         let previous_point = self.webview_relative_mouse_point.get();
         self.webview_relative_mouse_point.set(point);
@@ -894,9 +906,10 @@ impl HeadedWindow {
                 return true;
             }
             // Otherwise, if the cursor is over the egui interface, forward the event.
-            self.last_mouse_position
-                .get()
-                .is_none_or(|point| self.gui.borrow().is_in_egui_toolbar_rect(point))
+            self.buttons_pressed_on_page.borrow().is_empty() &&
+                self.last_mouse_position
+                    .get()
+                    .is_none_or(|point| self.gui.borrow().is_in_egui_toolbar_rect(point))
         };
 
         if let WindowEvent::KeyboardInput {
@@ -1029,6 +1042,16 @@ impl HeadedWindow {
                     }
                 }
             },
+        }
+
+        if let WindowEvent::MouseInput {
+            state: ElementState::Released,
+            button,
+            ..
+        } = event &&
+            self.buttons_pressed_on_page.borrow().contains(&button)
+        {
+            consumed = false;
         }
 
         if !consumed && let Some(webview) = window.active_webview() {
@@ -1646,6 +1669,16 @@ fn perform_bookmarks_bar_action(
     }
 }
 
+fn nearest_point_in_page(
+    point: Point2D<f32, DevicePixel>,
+    page_size: Size2D<f32, DevicePixel>,
+) -> Point2D<f32, DevicePixel> {
+    point.clamp(
+        Point2D::zero(),
+        Point2D::new(page_size.width - 1.0, page_size.height - 1.0),
+    )
+}
+
 fn winit_phase_to_touch_event_type(phase: TouchPhase) -> TouchEventType {
     match phase {
         TouchPhase::Started => TouchEventType::Down,
@@ -1861,7 +1894,7 @@ mod tests {
     use euclid::{Point2D, Size2D};
     use winit::window::ResizeDirection;
 
-    use super::resize_direction_for_point;
+    use super::{nearest_point_in_page, resize_direction_for_point};
 
     #[test]
     fn edges_and_corners_resize_the_undecorated_window() {
@@ -1896,5 +1929,16 @@ mod tests {
             resize_direction_for_point(Point2D::new(799.0, 599.0), size, border),
             Some(ResizeDirection::SouthEast)
         );
+    }
+
+    #[test]
+    fn mouse_outside_the_page_is_moved_to_its_edge() {
+        let nearest = |x, y| {
+            let point = nearest_point_in_page(Point2D::new(x, y), Size2D::new(800.0, 600.0));
+            (point.x, point.y)
+        };
+        assert_eq!(nearest(30.0, 40.0), (30.0, 40.0));
+        assert_eq!(nearest(-5.0, -70.0), (0.0, 0.0));
+        assert_eq!(nearest(800.0, 900.0), (799.0, 599.0));
     }
 }
