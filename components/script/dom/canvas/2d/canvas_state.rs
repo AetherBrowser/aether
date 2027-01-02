@@ -376,8 +376,10 @@ impl CanvasState {
         self.size.replace(adjust_canvas_size(size));
         // Discard buffered commands targeting the old canvas.
         self.buffered_sender.discard();
-        // Flushing is not required for correctness, but optimization heuristics for heavy command.
-        self.send_canvas_command_immediate(CanvasCommand::Recreate(Some(self.size.get())));
+        // Sent even if the canvas is now empty, to release the previous bitmap.
+        self.buffered_sender
+            .send_immediate(CanvasCommand::Recreate(Some(self.size.get())))
+            .unwrap();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#reset-the-rendering-context-to-its-default-state>

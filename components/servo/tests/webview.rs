@@ -48,6 +48,11 @@ use crate::common::{
 
 /// The size of the display lists WebRender is holding.
 fn retained_display_list_bytes(servo_test: &ServoTest) -> usize {
+    reported_memory_bytes(servo_test, |path| path == ["webrender", "display-list"])
+}
+
+/// The total size of the memory reports whose path matches.
+fn reported_memory_bytes(servo_test: &ServoTest, matches: impl Fn(&[String]) -> bool) -> usize {
     let report: Arc<Mutex<Option<MemoryReportResult>>> = Arc::default();
     let report_from_callback = report.clone();
     let callback = GenericCallback::new(move |result| {
@@ -70,7 +75,7 @@ fn retained_display_list_bytes(servo_test: &ServoTest) -> usize {
         .results
         .iter()
         .flat_map(|process| process.reports.iter())
-        .filter(|report| report.path == ["webrender", "display-list"])
+        .filter(|report| matches(&report.path))
         .map(|report| report.size)
         .sum()
 }
@@ -1882,4 +1887,25 @@ fn test_favicon_fallback_to_favicon_ico() {
     assert!(webview.favicon().is_some());
 
     let _ = server.close();
+}
+
+#[test]
+fn test_canvas_without_pixels_releases_its_bitmap() {
+    let servo_test = ServoTest::new();
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .url(Url::parse("data:text/html,<!DOCTYPE html><canvas width=1000 height=1000>").unwrap())
+        .build();
+    let canvas_bytes =
+        || reported_memory_bytes(&servo_test, |path| path.iter().any(|name| name == "canvas"));
+
+    let _ = evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "window.context = document.querySelector('canvas').getContext('2d'); \
+         context.fillRect(0, 0, 1000, 1000); context.getImageData(0, 0, 1, 1).width",
+    );
+    assert!(canvas_bytes() >= 4_000_000);
+
+    let _ = evaluate_javascript(&servo_test, webview.clone(), "context.canvas.width = 0");
+    assert!(canvas_bytes() < 1_000_000);
 }
