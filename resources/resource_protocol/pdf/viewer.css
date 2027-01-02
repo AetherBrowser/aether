@@ -179,6 +179,7 @@ body {
   height: 100%;
 }
 
+/* The text layer rules below are adapted from pdf.js's web/pdf_viewer.css (Apache-2.0). */
 .textLayer {
   position: absolute;
   inset: 0;
