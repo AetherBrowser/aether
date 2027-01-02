@@ -401,6 +401,7 @@ aether-places = { path = "components/aether_places" }
 
 [workspace.lints.clippy]
 manual_string_new = "warn"
+fn_params_excessive_bools = "warn"
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(crown)', 'cfg(coverage)', 'cfg(llvm_pgo)', 'cfg(ohos_mock)'] }
