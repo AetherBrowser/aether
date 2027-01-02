@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      // Servo sends the PDF in a message event without a source, which a page cannot send.
+      window.pdfData = new Promise((resolve, reject) => {
+        const receive = event => {
+          if (event.source === null && event.data instanceof ArrayBuffer) {
+            removeEventListener("message", receive);
+            resolve(event.data);
+          }
+        };
+        addEventListener("message", receive);
+        addEventListener("load", () => reject(new Error("The PDF could not be loaded.")));
+      });
+    </script>
+    <script type="module" async src="${module}"></script>
+  </head>
+  <body></body>
+</html>

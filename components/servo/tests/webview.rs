@@ -1883,3 +1883,140 @@ fn test_favicon_fallback_to_favicon_ico() {
 
     let _ = server.close();
 }
+
+/// Serves a PDF whose Content Security Policy forbids scripts.
+fn pdf_handler(
+    body: Vec<u8>,
+) -> impl Fn(HyperRequest<Incoming>, &mut HyperResponse<BoxBody<Bytes, hyper::Error>>)
++ Send
++ Sync
++ 'static {
+    move |_, response| {
+        let headers = response.headers_mut();
+        headers.insert(
+            hyper::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/pdf"),
+        );
+        headers.insert(
+            HeaderName::from_static("content-security-policy"),
+            HeaderValue::from_static("default-src 'none'; sandbox"),
+        );
+        *response.body_mut() = make_body(body.clone());
+    }
+}
+
+#[test]
+fn test_pdf_viewer_module_receives_the_pdf() {
+    let servo_test = ServoTest::new_with_builder(|builder| {
+        let mut preferences = Preferences::default();
+        preferences.dom_pdf_viewer_module =
+            "data:text/javascript,window.pdfSize=(await%20window.pdfData).byteLength;".into();
+        builder.preferences(preferences)
+    });
+
+    // Larger than the resource header, so the PDF arrives in several chunks.
+    let pdf: Vec<u8> = b"%PDF-1.4\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(100_000)
+        .collect();
+    let (server, url) = make_server(pdf_handler(pdf));
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .url(url.as_url().clone())
+        .build();
+
+    let result = evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "[window.pdfSize, location.href, self.origin, navigator.pdfViewerEnabled, \
+          typeof FontFace, navigator.plugins.length, \
+          navigator.mimeTypes['application/pdf'].enabledPlugin.name]",
+    );
+    let _ = server.close();
+
+    assert_eq!(
+        result,
+        Ok(JSValue::Array(vec![
+            JSValue::Number(100_000.0),
+            JSValue::String(url.as_url().to_string()),
+            JSValue::String("null".into()),
+            JSValue::Boolean(true),
+            JSValue::String("function".into()),
+            JSValue::Number(5.0),
+            JSValue::String("PDF Viewer".into()),
+        ]))
+    );
+}
+
+#[test]
+fn test_pdf_is_unknown_content_without_pdf_viewer_module() {
+    let servo_test = ServoTest::new();
+    let (server, url) = make_server(pdf_handler(b"%PDF-1.4\n".to_vec()));
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .url(url.as_url().clone())
+        .build();
+
+    let result = evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "[document.body.textContent, navigator.pdfViewerEnabled, typeof FontFace, \
+          navigator.plugins.length, navigator.mimeTypes.length]",
+    );
+    let _ = server.close();
+
+    assert_eq!(
+        result,
+        Ok(JSValue::Array(vec![
+            JSValue::String("Unknown content type (application/pdf).".into()),
+            JSValue::Boolean(false),
+            JSValue::String("undefined".into()),
+            JSValue::Number(0.0),
+            JSValue::Number(0.0),
+        ]))
+    );
+}
+
+#[test]
+fn test_pdf_viewer_in_a_frame_of_the_same_site() {
+    let servo_test = ServoTest::new_with_builder(|builder| {
+        let mut preferences = Preferences::default();
+        preferences.dom_pdf_viewer_module = "data:text/javascript,parent.postMessage(\
+            [self.origin,window.mark,typeof%20FontFace,typeof%20document.fonts.add].join(),'*');"
+            .into();
+        builder.preferences(preferences)
+    });
+
+    let (server, url) = make_server(|request, response| {
+        if request.uri().path() == "/document.pdf" {
+            response.headers_mut().insert(
+                hyper::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/pdf"),
+            );
+            *response.body_mut() = make_body(b"%PDF-1.4\n".to_vec());
+            return;
+        }
+        // The site uses the window of the empty frame before the frame loads the PDF.
+        let page = b"<!DOCTYPE html><iframe></iframe><script>\
+            onmessage = event => window.viewer = event.data;\
+            const frame = document.querySelector('iframe');\
+            frame.contentWindow.mark = frame.contentDocument.fonts;\
+            frame.src = '/document.pdf';\
+            </script>";
+        *response.body_mut() = make_body(page.to_vec());
+    });
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .url(url.as_url().clone())
+        .build();
+
+    let mut result = evaluate_javascript(&servo_test, webview.clone(), "window.viewer");
+    while result == Ok(JSValue::Undefined) {
+        result = evaluate_javascript(&servo_test, webview.clone(), "window.viewer");
+    }
+    let _ = server.close();
+
+    assert_eq!(
+        result,
+        Ok(JSValue::String("null,,function,function".into()))
+    );
+}

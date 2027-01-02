@@ -1320,6 +1320,13 @@ impl Document {
         self.window().update_jsprincipals_from_document(self);
     }
 
+    /// Gives the document the origin of the PDF viewer, which is not the one of the site.
+    pub(crate) fn mark_as_pdf_viewer(&self) {
+        *self.origin.borrow_mut() =
+            MutableOrigin::new(ImmutableOrigin::new_opaque_for_pdf_viewer());
+        self.window().update_jsprincipals_from_document(self);
+    }
+
     pub(crate) fn set_protocol_handler_automation_mode(&self, mode: CustomHandlersAutomationMode) {
         *self.protocol_handler_automation_mode.borrow_mut() = mode;
     }
@@ -3611,6 +3618,11 @@ impl Document {
     /// Returns true if the promise was fulfilled.
     pub(crate) fn maybe_fulfill_font_ready_promise(&self, cx: &mut JSContext) -> bool {
         if !self.is_fully_active() {
+            return false;
+        }
+
+        // The readiness is also "complete" before the first bytes of the document.
+        if self.get_current_parser().is_some() {
             return false;
         }
 

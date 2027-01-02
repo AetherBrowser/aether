@@ -7,7 +7,7 @@ dictionary FontFaceSetLoadEventInit : EventInit {
   sequence<FontFace> fontfaces = [];
 };
 
-[Exposed=(Window,Worker), Pref="dom_fontface_enabled"]
+[Exposed=(Window,Worker), Func="FontFace::is_exposed"]
 interface FontFaceSetLoadEvent : Event {
   constructor(DOMString type, optional FontFaceSetLoadEventInit eventInitDict = {});
   // WebIDL needs to support FrozenArray & SameObject
@@ -22,37 +22,37 @@ enum FontFaceSetLoadStatus { "loading" , "loaded" };
 interface FontFaceSet : EventTarget {
   // constructor(sequence<FontFace> initialFaces);
 
-  [Pref="dom_fontface_enabled"]
+  [Func="FontFace::is_exposed"]
   setlike<FontFace>;
-  [Pref="dom_fontface_enabled", Throws]
+  [Func="FontFace::is_exposed", Throws]
   FontFaceSet add(FontFace font);
-  [Pref="dom_fontface_enabled"]
+  [Func="FontFace::is_exposed"]
   boolean delete(FontFace font);
-  [Pref="dom_fontface_enabled"]
+  [Func="FontFace::is_exposed"]
   undefined clear();
 
   // events for when loading state changes
-  [Pref="dom_fontface_enabled"]
+  [Func="FontFace::is_exposed"]
   attribute EventHandler onloading;
-  [Pref="dom_fontface_enabled"]
+  [Func="FontFace::is_exposed"]
   attribute EventHandler onloadingdone;
-  [Pref="dom_fontface_enabled"]
+  [Func="FontFace::is_exposed"]
   attribute EventHandler onloadingerror;
 
   // check and start loads if appropriate
   // and fulfill promise when all loads complete
-  [Pref="dom_fontface_enabled"]
+  [Func="FontFace::is_exposed"]
   Promise<sequence<FontFace>> load(DOMString font, optional DOMString text = " ");
 
   // return whether all fonts in the fontlist are loaded
   // (does not initiate load if not available)
-  [Pref="dom_fontface_enabled",Throws]
+  [Func="FontFace::is_exposed",Throws]
   boolean check(DOMString font, optional DOMString text = " ");
 
   // async notification that font loading and layout operations are done
   readonly attribute Promise<FontFaceSet> ready;
 
   // loading state, "loading" while one or more fonts loading, "loaded" otherwise
-  [Pref="dom_fontface_enabled"]
+  [Func="FontFace::is_exposed"]
   readonly attribute FontFaceSetLoadStatus status;
 };

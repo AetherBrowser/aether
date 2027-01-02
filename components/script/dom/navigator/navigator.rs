@@ -409,7 +409,7 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-pdfviewerenabled>
     fn PdfViewerEnabled(&self) -> bool {
-        false
+        !pref!(dom_pdf_viewer_module).is_empty()
     }
 
     /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-attribute>

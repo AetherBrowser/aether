@@ -6,9 +6,9 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::mem;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::{mem, ptr};
 
 use base64::Engine as _;
 use base64::engine::general_purpose;
@@ -25,6 +25,10 @@ use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::{Attribute, ExpandedName, LocalName, QualName, local_name, ns};
 use hyper_serde::Serde;
 use js::context::{JSContext, NoGC};
+use js::conversions::ToJSValConvertible;
+use js::jsapi::JSObject;
+use js::jsval::UndefinedValue;
+use js::typedarray::ArrayBufferU8;
 use markup5ever::TokenizerResult;
 use mime::{self, Mime};
 use net_traits::mime_classifier::{ApacheBugFlag, MediaType, MimeClassifier, NoSniffFlag};
@@ -50,6 +54,7 @@ use tendril::stream::LossyDecoder;
 use tendril::{ByteTendril, TendrilSink};
 
 use crate::dom::SuppressObserver;
+use crate::dom::bindings::buffer_source::create_buffer_source;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
     DocumentMethods, DocumentReadyState,
 };
@@ -87,6 +92,7 @@ use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult};
 use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
 use crate::dom::iterators::ShadowIncluding;
+use crate::dom::messageevent::MessageEvent;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::vtable_for;
 use crate::dom::performance::performanceentry::PerformanceEntry;
@@ -994,6 +1000,10 @@ pub(crate) struct ParserContext {
     /// will be a non-aliased copy of the origin.
     source_origin: Option<MutableOrigin>,
     document: Option<Trusted<Document>>,
+    /// Whether the document comes from a GET request, which can be sent again.
+    is_get_request: bool,
+    /// The bytes of a PDF document, which go to the PDF viewer instead of the parser.
+    pdf_bytes: Option<Vec<u8>>,
 }
 
 impl ParserContext {
@@ -1028,6 +1038,8 @@ impl ParserContext {
             target_snapshot_params,
             source_origin,
             document: None,
+            is_get_request: false,
+            pdf_bytes: None,
         }
     }
 
@@ -1036,6 +1048,10 @@ impl ParserContext {
             return;
         };
         self.navigation_params.policy_container = policy_container;
+    }
+
+    pub(crate) fn set_is_get_request(&mut self, is_get_request: bool) {
+        self.is_get_request = is_get_request;
     }
 
     pub(crate) fn set_about_base_url(&mut self, about_base_url: Option<ServoUrl>) {
@@ -1143,6 +1159,10 @@ impl ParserContext {
             content_type,
             &self.navigation_params.resource_header,
         );
+        if self.is_for_pdf_viewer(&mime_type) {
+            self.load_pdf_document(cx, parser.expect("Must have a parser for PDF"));
+            return;
+        }
         // Step 2. If the user agent has been configured to process resources of the given type using
         // some mechanism other than rendering the content in a navigable, then skip this step.
         // Otherwise, if the type is one of the following types:
@@ -1338,6 +1358,58 @@ impl ParserContext {
         self.process_link_headers_in_media_phase_with_task(&parser.document);
     }
 
+    fn is_for_pdf_viewer(&self, mime_type: &Mime) -> bool {
+        matches!(mime_type.essence_str(), "application/pdf" | "text/pdf") &&
+            !pref!(dom_pdf_viewer_module).is_empty() &&
+            !self
+                .target_snapshot_params
+                .sandboxing_flags
+                .contains(SandboxingFlagSet::SANDBOXED_SCRIPTS_BROWSING_CONTEXT_FLAG)
+    }
+
+    fn load_pdf_document(&mut self, cx: &mut JSContext, parser: &ServoParser) {
+        let document = &parser.document;
+        self.initialize_document_object(cx, document);
+        // Without a `Content-Type` header, the type is only known now.
+        if !document.origin().immutable().is_pdf_viewer() {
+            document.mark_as_pdf_viewer();
+        }
+        // Going back loads the PDF again, rather than keeping its worker and canvases in memory.
+        // A form submission cannot be repeated, and a frame is kept with the page around it.
+        if self.is_get_request && document.window().is_top_level() {
+            document.make_document_unsalvageable();
+        }
+        // The Content Security Policy of the response does not apply to the viewer, nor do the
+        // sandboxing flags that come with it.
+        document.set_csp_list(None);
+        document.set_active_sandboxing_flag_set(self.target_snapshot_params.sandboxing_flags);
+        let module = pref!(dom_pdf_viewer_module);
+        let module = module.replace('&', "&amp;").replace('"', "&quot;");
+        let page = resources::read_string(Resource::PdfViewerHTML).replace("${module}", &module);
+        parser.push_string_input_chunk(cx, page);
+        parser.parse_sync(cx);
+        self.pdf_bytes = Some(mem::take(&mut self.navigation_params.resource_header));
+    }
+
+    fn send_pdf_bytes(cx: &mut JSContext, document: &Document, bytes: &[u8]) {
+        rooted!(&in(cx) let mut array_buffer = ptr::null_mut::<JSObject>());
+        if create_buffer_source::<ArrayBufferU8>(cx, bytes, array_buffer.handle_mut()).is_err() {
+            return;
+        }
+        rooted!(&in(cx) let mut message = UndefinedValue());
+        (*array_buffer).to_jsval(cx, message.handle_mut());
+        let window = document.window();
+        MessageEvent::dispatch_jsval(
+            cx,
+            window.upcast(),
+            window.upcast(),
+            message.handle(),
+            None,
+            None,
+            vec![],
+        );
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#navigate-ua-inline>
     fn load_inline_unknown_content(
         &mut self,
@@ -1439,18 +1511,29 @@ impl ParserContext {
         // Step 21.11. Set responseOrigin to the result of determining the origin
         // given response's URL, finalSandboxFlags, and entry's document state's
         // initiator origin.
-        let origin = determine_the_origin(
+        let response_origin = determine_the_origin(
             Some(&metadata.final_url),
             final_sandboxing_flag_set,
             self.source_origin.clone(),
         );
+
+        // The PDF viewer is not content of the site. Its document has another origin from the start,
+        // so it never reuses a window that the site has already used.
+        let origin = if content_type
+            .as_ref()
+            .is_some_and(|content_type| self.is_for_pdf_viewer(content_type))
+        {
+            MutableOrigin::new(ImmutableOrigin::new_opaque_for_pdf_viewer())
+        } else {
+            response_origin.clone()
+        };
 
         let Some(document) = script_thread.handle_page_headers_available(
             cx,
             self.webview_id,
             self.pipeline_id,
             &metadata,
-            origin.clone(),
+            origin,
             self.navigation_params.inherited_cookie_url.clone(),
         ) else {
             return;
@@ -1482,7 +1565,7 @@ impl ParserContext {
             cx,
             window,
             self.url.clone().into_url(),
-            &origin.immutable().clone().into_url_origin(),
+            &response_origin.immutable().clone().into_url_origin(),
         )
         // navigationParams's reserved environment is non-null and the result of
         // checking a navigation response's adherence to its embedder policy given navigationParams's response,
@@ -1494,7 +1577,7 @@ impl ParserContext {
         || !check_a_navigation_response_adherence_to_x_frame_options(
             window,
             policy_container.csp_list.as_ref(),
-            &origin,
+            &response_origin,
             metadata.headers.as_ref(),
         ) {
             // Step 4.1. Set entry's document state's document to the result of creating a document for inline content
@@ -1633,6 +1716,8 @@ impl ParserContext {
             if self.navigation_params.resource_header.len() >= 1445 {
                 self.load_document(cx, Some(&parser), &document);
             }
+        } else if let Some(pdf_bytes) = &mut self.pdf_bytes {
+            pdf_bytes.extend_from_slice(payload.as_ref());
         } else {
             parser.parse_bytes_chunk(cx, payload.as_ref());
         }
@@ -1672,6 +1757,12 @@ impl ParserContext {
 
         let mut realm = enter_auto_realm(cx, &*document);
         let cx = &mut realm;
+
+        if let Some(pdf_bytes) = self.pdf_bytes.take() &&
+            status.is_ok()
+        {
+            Self::send_pdf_bytes(cx, &document, &pdf_bytes);
+        }
 
         if status.is_ok() {
             // Step 15 of https://html.spec.whatwg.org/multipage/#initialise-the-document-object

@@ -138,6 +138,10 @@ pub trait ServoInternalsHelpers {
     fn is_servo_internal(cx: &mut JSContext, global: HandleObject) -> bool;
 }
 
+pub trait FontFaceHelpers {
+    fn is_exposed(cx: &mut JSContext, global: HandleObject) -> bool;
+}
+
 pub trait TestBindingHelpers {
     fn condition_satisfied(cx: &mut JSContext, global: HandleObject) -> bool;
     fn condition_unsatisfied(cx: &mut JSContext, global: HandleObject) -> bool;

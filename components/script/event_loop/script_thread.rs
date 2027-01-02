@@ -50,6 +50,7 @@ use embedder_traits::{
 use encoding_rs::Encoding;
 use fonts::{FontContext, SystemFontServiceProxy, WebFontLoadEvent};
 use headers::{HeaderMapExt, LastModified, ReferrerPolicy as ReferrerPolicyHeader};
+use http::Method;
 use http::header::REFRESH;
 use hyper_serde::Serde;
 use jiff::ZonedDateTime;
@@ -4318,7 +4319,7 @@ impl ScriptThread {
         }
 
         let source_origin = origin_from_snapshot();
-        let context = ParserContext::new(
+        let mut context = ParserContext::new(
             incomplete.webview_id(),
             incomplete.pipeline_id,
             incomplete.load_data.url.clone(),
@@ -4327,6 +4328,7 @@ impl ScriptThread {
             incomplete.target_snapshot_params,
             source_origin,
         );
+        context.set_is_get_request(incomplete.load_data.method == Method::GET);
         self.incomplete_parser_contexts
             .0
             .borrow_mut()

@@ -540,8 +540,10 @@ impl DedicatedWorkerGlobalScope {
                 // > scope`'s url's scheme is "data", and `inherited origin`
                 // > otherwise.
                 if worker_url.scheme() == "data" {
+                    if init.origin.is_pdf_viewer() {
+                        init.origin = ImmutableOrigin::new_opaque_for_pdf_viewer();
                     // Workers created from a data: url are secure if they were created from secure contexts
-                    if is_secure_context {
+                    } else if is_secure_context {
                         init.origin = ImmutableOrigin::new_opaque_data_url_worker();
                     } else {
                         init.origin = ImmutableOrigin::new_opaque();

@@ -10,11 +10,14 @@ use fonts::{
     FontContext, FontContextWebFontMethods, FontFaceRuleInfo, FontTemplate, LowercaseFontFamilyName,
 };
 use js::context::JSContext;
+use js::realm::CurrentRealm;
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
+use script_bindings::interfaces::FontFaceHelpers;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use servo_arc::Arc as ServoArc;
+use servo_config::pref;
 use style::error_reporting::ParseErrorReporter;
 use style::font_face::SourceList;
 use style::properties::font_face::Descriptors;
@@ -541,6 +544,18 @@ impl FontFace {
             None,
             &self.descriptors.borrow(),
         )
+    }
+}
+
+impl FontFaceHelpers for FontFace {
+    /// The PDF viewer draws text with this API, so it always has it.
+    fn is_exposed(cx: &mut JSContext, _global: HandleObject) -> bool {
+        if pref!(dom_fontface_enabled) {
+            return true;
+        }
+        let mut realm = CurrentRealm::assert(cx);
+        let global = GlobalScope::from_current_realm(&mut realm);
+        global.origin().immutable().is_pdf_viewer()
     }
 }
 

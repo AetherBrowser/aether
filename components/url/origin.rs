@@ -121,6 +121,7 @@ impl ImmutableOrigin {
             id: Uuid::new_v4(),
             is_for_data_worker_from_secure_context: false,
             is_file_origin: false,
+            is_pdf_viewer: false,
         })
     }
 
@@ -130,6 +131,7 @@ impl ImmutableOrigin {
             id: Uuid::new_v4(),
             is_for_data_worker_from_secure_context: true,
             is_file_origin: false,
+            is_pdf_viewer: false,
         })
     }
 
@@ -138,6 +140,17 @@ impl ImmutableOrigin {
             id: Uuid::new_v4(),
             is_for_data_worker_from_secure_context: false,
             is_file_origin: true,
+            is_pdf_viewer: false,
+        })
+    }
+
+    /// For the PDF viewer and its `data:` workers. Web content must never get this origin.
+    pub fn new_opaque_for_pdf_viewer() -> ImmutableOrigin {
+        ImmutableOrigin::Opaque(OpaqueOrigin {
+            id: Uuid::new_v4(),
+            is_for_data_worker_from_secure_context: false,
+            is_file_origin: false,
+            is_pdf_viewer: true,
         })
     }
 
@@ -182,6 +195,16 @@ impl ImmutableOrigin {
             self,
             ImmutableOrigin::Opaque(OpaqueOrigin {
                 is_file_origin: true,
+                ..
+            })
+        )
+    }
+
+    pub fn is_pdf_viewer(&self) -> bool {
+        matches!(
+            self,
+            ImmutableOrigin::Opaque(OpaqueOrigin {
+                is_pdf_viewer: true,
                 ..
             })
         )
@@ -268,6 +291,8 @@ pub struct OpaqueOrigin {
     ///
     /// See <https://github.com/whatwg/html/issues/3099>.
     is_file_origin: bool,
+    /// Whether this is the origin of the PDF viewer, or of one of its `data:` workers.
+    is_pdf_viewer: bool,
 }
 
 malloc_size_of_is_0!(OpaqueOrigin);

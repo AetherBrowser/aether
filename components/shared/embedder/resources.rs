@@ -144,6 +144,10 @@ pub enum Resource {
     DebuggerJS,
     /// A HTML page to display a pretty printed view of a json document.
     JsonViewerHTML,
+    /// A HTML page that hosts the PDF viewer module set by the `dom_pdf_viewer_module` preference.
+    /// The placeholder `${module}` is replaced by the module URL. Servo sends the PDF to the page in
+    /// a `message` event whose `source` is null and whose `data` is an `ArrayBuffer`.
+    PdfViewerHTML,
 }
 
 impl Resource {
@@ -160,6 +164,7 @@ impl Resource {
             Resource::AboutMemoryHTML => "about-memory.html",
             Resource::DebuggerJS => "debugger.js",
             Resource::JsonViewerHTML => "json-viewer.html",
+            Resource::PdfViewerHTML => "pdf-viewer.html",
         }
     }
 }
