@@ -606,10 +606,12 @@ impl Gui {
         }
     }
 
+    /// Whether a widget of the interface other than the page has keyboard focus.
     pub(crate) fn has_keyboard_focus(&self) -> bool {
-        self.context
-            .egui_ctx
-            .memory(|memory| memory.focused().is_some())
+        !self.webview_widget_focused &&
+            self.context
+                .egui_ctx
+                .memory(|memory| memory.focused().is_some())
     }
 
     /// Whether a text field of the interface has keyboard focus.
